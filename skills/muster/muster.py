@@ -9,6 +9,9 @@
                                               exit 3 refused (`only`), 5 dependency failed, 1 the worker reported
                                               BLOCKED or NEEDS_CONTEXT
     muster.py cancel <task-dir> [reason]      stop a queued or running task; status becomes "canceled: reason"
+    muster.py recheck <task-dir> [--check CMD]
+                                              rerun the done check of a check-failed task (defaults to meta's
+                                              check_cmd); updates status to done on pass
     muster.py watch <run-dir> [--stall-min N] wait until every task has finished or a running worker's log has been
                                               silent for N minutes (default 10), and say which; stops nothing
     muster.py usage <task-dir>                (re)compute <task-dir>/usage for a finished task
@@ -1104,7 +1107,10 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True)
             first_pass=ok and rounds == 1 and not claude_fixed and "Fixed in:" not in newest["review"],
             attempts=rounds, outside_failures=len(counted) - rounds, needs_fixes=sent_back, claude_fixed=claude_fixed,
             blocked=settled and any(a["meta"].get("failure") == "blocked" for a in counted),
-            check_failed=settled and any(a["status"].startswith("failed: done check failed") for a in counted),
+            check_failed=settled and any(
+                a["status"].startswith("failed: done check failed")
+                or a["meta"].get("check_before", "").startswith("fail")
+                for a in counted),
             tokens_in=tokens_in, tokens_out=tokens_out, lines_added=lines_added, lines_removed=lines_removed,
             usd=sum(costs) if costs else None, attempt_costs=costs, priced_partially=0 < len(costs) < len(counted),
             minutes=sum(minutes) if minutes else None, billing=stats_billing(billing),
@@ -1374,6 +1380,13 @@ def run_check(task, cwd, check, env, runs):
     return rc
 
 
+def record_check_failure(task, crc):
+    line, _ = last_error([os.path.join(task, "check.txt")])
+    reason = f"done check failed (exit {crc})" + (f": {short(line, 100)}" if line else "")
+    append_meta(task, last_error=reason, log_path=os.path.abspath(os.path.join(task, "check.txt")), failure="task")
+    return reason
+
+
 # The report's first line, decorated or not, as the pane reads a review's `Verdict:` line.
 REPORT_STOP = re.compile(r"\W*Status\W*:\W*(BLOCKED|NEEDS_CONTEXT)\W*", re.I)
 
@@ -1469,6 +1482,46 @@ def cancel(task, reason=""):
             time.sleep(0.1)
     finish(task, 0, f"canceled: {reason}" if reason else "canceled")
     return 0
+
+
+def recheck(cfg, task, check=None):
+    """Rerun the done check of a check-failed task; flip status to done only when the rerun passes."""
+    try:
+        status = read_text(os.path.join(task, "status")).strip()
+    except OSError:
+        status = ""
+    if not status.startswith("failed: done check failed"):
+        print(f"muster: {task} status is {status or 'missing'!r}; recheck requires 'failed: done check failed'",
+              file=sys.stderr)
+        return 2
+    m = read_meta(task)
+    cwd = m.get("cwd", "")
+    if not cwd or not os.path.isdir(cwd):
+        print(f"muster: {task} cwd {cwd or '<missing>'!r} does not exist", file=sys.stderr)
+        return 2
+    stored_cmd = m.get("check_cmd") or None
+    cmd = check or stored_cmd
+    if not cmd:
+        print(f"muster: {task} has no check_cmd in meta; pass --check CMD", file=sys.stderr)
+        return 64
+    env = dict(os.environ)
+    worker = (cfg.get("workers") or {}).get(m.get("worker", ""), {})
+    if m.get("type") == "codex" or (isinstance(worker, dict) and worker.get("type") == "codex"):
+        env["CODEX_HOME"] = expand(worker.get("codexHome", "~/.codex") if isinstance(worker, dict) else "~/.codex")
+    old_check = m.get("check") or "fail"
+    crc = run_check(task, cwd, cmd, env, expand(cfg.get("runsDir", "~/.muster/runs")))
+    if crc == 0:
+        extra = {"check_cmd": cmd} if not stored_cmd else {}
+        append_meta(task, check_before=old_check, check="pass (exit 0)", rechecked=now(),
+                    last_error="", log_path="", failure="", exit=0, **extra)
+        write_status(task, "done")
+        print("recheck: pass")
+        return 0
+    reason = record_check_failure(task, crc)
+    append_meta(task, exit=crc)
+    write_status(task, f"failed: {reason}")
+    print(f"recheck: fail (exit {crc})")
+    return 1
 
 
 def stalled_log(task, m, stall_min):
@@ -1577,6 +1630,8 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         f.write(f"workers={','.join(names)}\ncwd={cwd}\nsession={os.environ.get('CLAUDE_CODE_SESSION_ID', '')}\n"
                 f"pid={os.getpid()}\nqueued={now()}\nafter={','.join(after)}\npriority={priority}\nretry_of={retried}\n"
                 f"tier={tier or ''}\n")
+    if check and "\n" not in check:  # meta is one line per key; a multi-line check needs recheck --check
+        append_meta(task, check_cmd=check)
     write_status(task, "queued")
     on_stop(task)
     shown, name = "queued", None
@@ -1673,10 +1728,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
     if rc == 0 and check:
         crc = run_check(task, cwd, check, env, expand(cfg.get("runsDir", "~/.muster/runs")))
         if crc != 0:
-            line, _ = last_error([os.path.join(task, "check.txt")])
-            reason = f"done check failed (exit {crc})" + (f": {short(line, 100)}" if line else "")
-            append_meta(task, last_error=reason, log_path=os.path.abspath(os.path.join(task, "check.txt")),
-                        failure="task")
+            reason = record_check_failure(task, crc)
             finish(task, crc, f"failed: {reason}")
             return crc
     if rc == 0:
@@ -1756,6 +1808,8 @@ def main():
                      tier=opts.get("--tier") or None))
     if cmd == "cancel" and len(args) in (1, 2):
         sys.exit(cancel(args[0], args[1] if len(args) == 2 else ""))
+    if cmd == "recheck" and (len(args) == 1 or (len(args) == 3 and args[1] == "--check")):
+        sys.exit(recheck(cfg, args[0], args[2] if len(args) == 3 else None))
     if cmd == "usage" and len(args) == 1:
         print(json.dumps(write_usage(args[0], cfg)))
         return
