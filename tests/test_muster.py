@@ -186,15 +186,22 @@ class Run(unittest.TestCase):
             repo = self.git_repo(d, {"a.txt": "a\n"})
             rc, task = self.run_script(d, repo, "echo made > marker.txt", check="echo checking; test -f marker.txt")
             self.assertEqual((rc, M.read_meta(str(task))["check"]), (0, "pass"))
+            self.assertEqual(M.read_meta(str(task))["check_cmd"], "echo checking; test -f marker.txt")
             self.assertIn("checking", (task / "check.txt").read_text())
         with tempfile.TemporaryDirectory() as d:
             repo = self.git_repo(d, {"a.txt": "a\n"})
             rc, task = self.run_script(d, repo, "true", check="echo 'Error: 2 tests failed'; exit 3")
             self.assertEqual(rc, 3)
             self.assertEqual(M.read_meta(str(task))["check"], "fail (exit 3)")
+            self.assertEqual(M.read_meta(str(task))["check_cmd"], "echo 'Error: 2 tests failed'; exit 3")
             status = (task / "status").read_text()
             self.assertTrue(status.startswith("failed: done check failed (exit 3)"), status)
             self.assertIn("2 tests failed", status)
+        with tempfile.TemporaryDirectory() as d:
+            repo = self.git_repo(d, {"a.txt": "a\n"})
+            rc, task = self.run_script(d, repo, "true")
+            self.assertEqual(rc, 0)
+            self.assertNotIn("check_cmd", M.read_meta(str(task)))
 
     def test_tests_touched_names_test_files_and_what_the_check_runs(self):
         names = ["src/app.ts", "tests/runtime/a.test.mjs", "pkg/x_test.go", "Makefile", "scripts/check.sh",
@@ -1997,3 +2004,124 @@ class Stats(unittest.TestCase):
             row = next(row for row in tables[tab]["rows"] if row["cells"][0] == group[0])
             self.assertEqual(row["cells"][:len(group) + 2], group + [settled, rate])
             self.assertEqual((row["bar"], row["small"]), (bars, True))
+
+    def test_check_failed_still_counts_after_a_passing_recheck(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.add(d, "run", "rechecked", status="done", check_before="fail (exit 1)", check="pass (exit 0)",
+                     review="Verdict: Approved\nchanges-sha256: sha\nFixed by: Claude: fixed test\n")
+            self.add(d, "run", "clean", status="done", check="pass")
+            row = self.table(M.stats({"runsDir": d}))[0]
+            self.assertEqual((row["settled"], row["accepted"], row["check_failed"], row["claude_fixed"]),
+                             ("2", "2", "1", "1"))
+
+
+class Recheck(unittest.TestCase):
+    def make_failed_check_task(self, d, check="test -f fixed.txt || { echo 'Error: missing fixed.txt'; exit 3; }"):
+        repo = Run.git_repo(d, {"a.txt": "a\n"})
+        fake = fake_cli(d, "fake-claude", "cat >/dev/null\necho hi > work.txt\n"
+                                          "echo '{\"type\":\"result\",\"result\":\"Status: DONE\"}'\n")
+        task = pathlib.Path(d, "run/fix-check")
+        task.mkdir(parents=True)
+        (task / "prompt.md").write_text("# fix check\n")
+        cfg = {"runsDir": d, "workers": {"w": {"type": "claude", "command": fake}}}
+        rc = M.run(cfg, "w", str(task), str(repo), check=check)
+        self.assertEqual(rc, 3)
+        return cfg, repo, task
+
+    def test_recheck_pass_flips_status_records_meta_clears_failure_and_keeps_stats_check_failed(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, repo, task = self.make_failed_check_task(d)
+            before = M.read_meta(str(task))
+            self.assertTrue((task / "status").read_text().startswith("failed: done check failed (exit 3)"))
+            self.assertEqual(before["check"], "fail (exit 3)")
+            self.assertEqual(before["failure"], "task")
+            # Fix the underlying problem in the task's worktree, then recheck through the CLI.
+            (repo / "fixed.txt").write_text("ok\n")
+            res = Cli.run_cli(cfg, "recheck", str(task))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "recheck: pass")
+            self.assertEqual((task / "status").read_text().strip(), "done")
+            meta = M.read_meta(str(task))
+            self.assertEqual(meta["check_before"], "fail (exit 3)")
+            self.assertEqual(meta["check"], "pass (exit 0)")
+            self.assertRegex(meta["rechecked"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+            self.assertEqual((meta["last_error"], meta["log_path"], meta["failure"], meta["exit"]), ("", "", "", "0"))
+            self.assertEqual(meta["finished"], before["finished"])
+            self.assertEqual(meta["changes_sha256"], before["changes_sha256"])
+            # Once reviewed and approved, stats still remembers the initial check failure.
+            (task / "review.md").write_text(
+                f"Reviewer: Claude\nVerdict: Approved\nchanges-sha256: {meta['changes_sha256']}\n"
+                "Fixed by: Claude: added fixed.txt\nSummary: fixed\n")
+            row = Stats.table(M.stats(cfg))[0]
+            self.assertEqual((row["settled"], row["accepted"], row["check_failed"], row["claude_fixed"]),
+                             ("1", "1", "1", "1"))
+
+    def test_recheck_fail_updates_reason_and_exits_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, repo, task = self.make_failed_check_task(d)
+            res = Cli.run_cli(cfg, "recheck", str(task), "--check", "echo 'Error: still broken'; exit 4")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertEqual(res.stdout.strip(), "recheck: fail (exit 4)")
+            status = (task / "status").read_text().strip()
+            self.assertEqual(status, "failed: done check failed (exit 4): Error: still broken")
+            meta = M.read_meta(str(task))
+            self.assertEqual(meta["check"], "fail (exit 4)")
+            self.assertEqual(meta["last_error"], "done check failed (exit 4): Error: still broken")
+            self.assertEqual(meta["log_path"], os.path.abspath(task / "check.txt"))
+            self.assertEqual(meta["failure"], "task")
+            self.assertEqual(meta["exit"], "4")
+            self.assertNotIn("check_before", meta)
+            self.assertIn("still broken", (task / "check.txt").read_text())
+
+    def test_recheck_refused_on_non_check_failed_status_or_missing_cwd(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {"runsDir": d, "workers": {}}
+            for name, status in (("done-task", "done"), ("blocked-task", "failed: worker reported BLOCKED"),
+                                 ("running-task", "running"), ("canceled-task", "canceled: dropped")):
+                with self.subTest(status=status):
+                    t = pathlib.Path(d, "run", name)
+                    t.mkdir(parents=True)
+                    (t / "status").write_text(status + "\n")
+                    (t / "meta").write_text(f"cwd={d}\ncheck_cmd=true\n")
+                    res = Cli.run_cli(cfg, "recheck", str(t))
+                    self.assertEqual(res.returncode, 2)
+                    self.assertIn(status, res.stderr)
+                    self.assertEqual((t / "status").read_text().strip(), status)
+            gone = pathlib.Path(d, "run", "gone-cwd")
+            gone.mkdir(parents=True)
+            (gone / "status").write_text("failed: done check failed (exit 1)\n")
+            (gone / "meta").write_text(f"cwd={d}/no-such-dir\ncheck_cmd=true\n")
+            res = Cli.run_cli(cfg, "recheck", str(gone))
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("no-such-dir", res.stderr)
+
+    def test_recheck_missing_check_cmd_exits_64_and_explicit_check_stores_it_on_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {"runsDir": d, "workers": {}}
+            t = pathlib.Path(d, "run", "old-task")
+            t.mkdir(parents=True)
+            (t / "status").write_text("failed: done check failed (exit 2): Error: boom\n")
+            (t / "meta").write_text(f"cwd={d}\ncheck=fail (exit 2)\nlast_error=done check failed (exit 2)\n"
+                                    f"log_path={t / 'check.txt'}\nfailure=task\nexit=2\n")
+            res = Cli.run_cli(cfg, "recheck", str(t))
+            self.assertEqual(res.returncode, 64)
+            self.assertIn("--check", res.stderr)
+            res = Cli.run_cli(cfg, "recheck", str(t), "--check", "echo ok")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "recheck: pass")
+            meta = M.read_meta(str(t))
+            self.assertEqual(meta["check_cmd"], "echo ok")
+            self.assertEqual(meta["check_before"], "fail (exit 2)")
+            self.assertEqual(meta["check"], "pass (exit 0)")
+            self.assertEqual((t / "status").read_text().strip(), "done")
+
+    def test_run_does_not_store_a_multi_line_check_cmd(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = fake_cli(d, "fake-claude", "cat >/dev/null\n"
+                                              "echo '{\"type\":\"result\",\"result\":\"Status: DONE\"}'\n")
+            task = pathlib.Path(d, "run/multi")
+            task.mkdir(parents=True)
+            (task / "prompt.md").write_text("# multi\n")
+            cfg = {"runsDir": d, "workers": {"w": {"type": "claude", "command": fake}}}
+            self.assertEqual(M.run(cfg, "w", str(task), d, check="echo one\necho two"), 0)
+            self.assertNotIn("check_cmd", M.read_meta(str(task)))
