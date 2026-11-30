@@ -30,7 +30,7 @@ From what you found, draft workers:
 - a plain `claude` worker only if the user asks for one; it bills the same account this session uses
 - one `agy` worker if `agy` is found: `{ "type": "agy", "command": "<path>" }` (billing defaults to `subscription`; it must be signed in once by running `agy`; pick a model with `"args": ["--model", "<id>"]` from `agy models`)
 
-Then draft `routing` with a `*` fallback, `caps` (`codex` 3, `claude` 5, `agy` 3) and `runsDir` (`~/.muster/runs`, or keep the existing one). `ledger` is optional (defaults to `~/.muster/ledger.db`, outside `runsDir`).
+Then draft `routing` with a `*` fallback, `caps` (`codex` 3, `claude` 5, `agy` 3) and `runsDir` (`~/.muster/runs`, or keep the existing one). `ledger` (defaults to `~/.muster/ledger.db`) and `events` (defaults to `~/.muster/events.jsonl`) are optional, both outside `runsDir`.
 
 Tiers are optional; add them only when the user wants cheaper or stronger runs for some tasks. Only `low`, `standard` and `high` exist, each with:
 - `args`: extra CLI arguments keyed by worker name or type (`codex`, `claude`, `agy`), the name winning; they follow the worker's own `args`. Model: `["--model", "<model>"]` for Claude Code and agy (agy effort: `["--effort", "high"]`); `["-c", "model=\"<model>\""]` for Codex, which refuses `-m` twice, so leave `-m` out of a Codex worker's own `args` when tiers should pick its model. Codex effort: `["-c", "model_reasoning_effort=\"medium\""]` (`low`, `medium`, `high`, `xhigh`).

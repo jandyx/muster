@@ -21,6 +21,39 @@ def _guarded_ledger_path(cfg):
 
 M.ledger_path = _guarded_ledger_path
 
+REAL_DEFAULT_EVENTS = os.path.realpath(os.path.expanduser(M.DEFAULT_EVENTS))
+_real_events_path = M.events_path
+
+
+def _guarded_events_path(cfg=None):
+    path = _real_events_path(cfg)
+    if os.path.realpath(path) == REAL_DEFAULT_EVENTS:
+        raise AssertionError(f"test attempted to open the real default events log {path}")
+    return path
+
+
+M.events_path = _guarded_events_path
+
+_test_home = None
+_home_patch = None
+
+
+def setUpModule():
+    global _test_home, _home_patch
+    _test_home = tempfile.TemporaryDirectory()
+    _home_patch = unittest.mock.patch.dict(os.environ, {"HOME": _test_home.name})
+    _home_patch.start()
+
+
+def tearDownModule():
+    global _test_home, _home_patch
+    if _home_patch is not None:
+        _home_patch.stop()
+        _home_patch = None
+    if _test_home is not None:
+        _test_home.cleanup()
+        _test_home = None
+
 
 class TaskId(unittest.TestCase):
     def test_slug_rule(self):
@@ -1295,6 +1328,10 @@ class Cli(unittest.TestCase):
             if isinstance(cfg, dict) and not cfg.get("ledger"):
                 if os.path.realpath(os.path.expanduser(M.DEFAULT_LEDGER)) == REAL_DEFAULT_LEDGER:
                     raise AssertionError(f"CLI test for {args[0]!r} would open the real default ledger")
+        if args and args[0] in ("run", "cancel", "recheck", "wait", "watch"):
+            if isinstance(cfg, dict) and not cfg.get("events"):
+                if os.path.realpath(os.path.expanduser(M.DEFAULT_EVENTS)) == REAL_DEFAULT_EVENTS:
+                    raise AssertionError(f"CLI test for {args[0]!r} would open the real default events log")
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d, "config.json")
             p.write_text(cfg if isinstance(cfg, str) else json.dumps(cfg))
@@ -2733,3 +2770,309 @@ class DetachAndWait(unittest.TestCase):
             (lost_cancel / "meta").write_text("worker=w\npid=999999\nstarted=2026-11-05 10:00:00\n")
             self.assertEqual(M.cancel(str(lost_cancel), "dropped"), 0)
             self.assertEqual((lost_cancel / "status").read_text().strip(), "canceled: dropped")
+
+
+class Events(unittest.TestCase):
+    TS_RE = r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$"
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        patch = unittest.mock.patch.dict(os.environ, {"HOME": home.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def read_events(path, task=None):
+        rows = [json.loads(line) for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines() if line]
+        return [r for r in rows if task is None or r["task"] == task]
+
+    @staticmethod
+    def env(d, **extra_cfg):
+        runs = pathlib.Path(d, "runs")
+        events = pathlib.Path(d, "nested/events.jsonl")
+        ok = fake_cli(d, "ok", 'cat >/dev/null\necho \'{"type":"result","result":"Status: DONE"}\'\n')
+        cfg = {"runsDir": str(runs), "events": str(events),
+               "workers": {"w": {"type": "claude", "command": ok}}, **extra_cfg}
+        return runs, events, cfg, ok
+
+    @staticmethod
+    def mk_task(runs, run_name, tid, prompt="# task\n", status=None, meta=None):
+        t = pathlib.Path(runs, run_name, tid)
+        t.mkdir(parents=True, exist_ok=True)
+        (t / "prompt.md").write_text(prompt)
+        if status is not None:
+            (t / "status").write_text(status + "\n")
+        if meta is not None:
+            (t / "meta").write_text(meta)
+        return t
+
+    def test_successful_run_with_check_writes_exact_lifecycle_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, events, cfg, _ = self.env(d)
+            repo = Run.git_repo(d, {"a.txt": "a\n"})
+            task = self.mk_task(runs, "20261130-run", "alpha")
+            rc = M.run(cfg, "w", str(task), str(repo), priority=2, check="echo ok")
+            self.assertEqual(rc, 0)
+            rows = self.read_events(events, "20261130-run/alpha")
+            self.assertEqual([r["event"] for r in rows], ["queued", "started", "worker_exited", "check", "finished"])
+            for r in rows:
+                self.assertRegex(r["ts"], self.TS_RE)
+                self.assertEqual(r["task"], "20261130-run/alpha")
+
+            q, s, we, ch, fin = rows
+            self.assertEqual(set(q), {"ts", "task", "event", "workers", "after", "priority", "tier", "retry_of", "cwd"})
+            self.assertEqual((q["workers"], q["after"], q["priority"], q["tier"], q["retry_of"], q["cwd"]),
+                             (["w"], [], 2, None, None, str(repo)))
+
+            self.assertEqual(set(s), {"ts", "task", "event", "worker", "type", "model", "pid"})
+            self.assertEqual((s["worker"], s["type"], s["model"]), ("w", "claude", None))
+            self.assertIsInstance(s["pid"], int)
+
+            self.assertEqual(set(we), {"ts", "task", "event", "exit", "minutes"})
+            self.assertEqual(we["exit"], 0)
+            self.assertIsInstance(we["minutes"], float)
+
+            self.assertEqual(set(ch), {"ts", "task", "event", "result", "exit", "minutes"})
+            self.assertEqual((ch["result"], ch["exit"]), ("pass", 0))
+            self.assertIsInstance(ch["minutes"], float)
+
+            self.assertEqual(set(fin), {"ts", "task", "event", "status", "failure", "error"})
+            self.assertEqual((fin["status"], fin["failure"], fin["error"]), ("done", None, None))
+
+    def test_over_cap_logs_waiting_slot_once_then_started(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, events, cfg, _ = self.env(d, caps={"w": 1})
+            busy = self.mk_task(runs, "run", "busy", status="running",
+                                meta=f"worker=w\npid={os.getpid()}\nstarted=2026-11-30 10:00:00\n")
+            task = self.mk_task(runs, "run", "queued-a")
+            done = threading.Event()
+            rc_box = []
+
+            def run_task():
+                with unittest.mock.patch.object(M, "QUEUE_POLL_S", 0.05):
+                    rc_box.append(M.run(cfg, "w", str(task), d))
+                done.set()
+
+            th = threading.Thread(target=run_task)
+            th.start()
+            try:
+                self.assertTrue(DetachAndWait.wait_until(
+                    lambda: (task / "status").exists() and (task / "status").read_text().startswith("queued, w runs 1 of 1"),
+                    timeout=10,
+                ))
+                # Let several poll intervals pass before freeing the slot.
+                time.sleep(0.25)
+                (busy / "status").write_text("done\n")
+                self.assertTrue(done.wait(timeout=15))
+            finally:
+                (busy / "status").write_text("done\n")
+                th.join(timeout=15)
+
+            self.assertEqual(rc_box, [0])
+            rows = self.read_events(events, "run/queued-a")
+            waits = [r for r in rows if r["event"] == "waiting"]
+            self.assertEqual(len(waits), 1)
+            self.assertEqual(set(waits[0]), {"ts", "task", "event", "reason", "workers"})
+            self.assertEqual((waits[0]["reason"], waits[0]["workers"]), ("slot", ["w"]))
+            skips = [r for r in rows if r["event"] == "skipped"]
+            self.assertEqual(len(skips), 1)
+            self.assertEqual((skips[0]["worker"], skips[0]["reason"]), ("w", "cap"))
+            names = [r["event"] for r in rows]
+            self.assertLess(names.index("waiting"), names.index("started"))
+
+    def test_after_sibling_logs_waiting_after_and_cancels_when_sibling_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, events, cfg, _ = self.env(d)
+            dep = self.mk_task(runs, "run", "dep-a", status="running",
+                               meta=f"worker=w\npid={os.getpid()}\nstarted=2026-11-30 10:00:00\n")
+            task = self.mk_task(runs, "run", "child-b")
+            done = threading.Event()
+            rc_box = []
+
+            def run_task():
+                with unittest.mock.patch.object(M, "QUEUE_POLL_S", 0.05):
+                    rc_box.append(M.run(cfg, "w", str(task), d, after=["dep-a"]))
+                done.set()
+
+            th = threading.Thread(target=run_task)
+            th.start()
+            try:
+                self.assertTrue(DetachAndWait.wait_until(
+                    lambda: (task / "status").exists() and (task / "status").read_text().startswith("queued, waiting for dep-a"),
+                    timeout=10,
+                ))
+                time.sleep(0.25)
+                (dep / "status").write_text("failed: exit 1\n")
+                self.assertTrue(done.wait(timeout=15))
+            finally:
+                (dep / "status").write_text("failed: exit 1\n")
+                th.join(timeout=15)
+
+            self.assertEqual(rc_box, [5])
+            rows = self.read_events(events, "run/child-b")
+            waits = [r for r in rows if r["event"] == "waiting"]
+            self.assertEqual(len(waits), 1)
+            self.assertEqual((waits[0]["reason"], waits[0]["workers"]), ("after", ["w"]))
+            cancels = [r for r in rows if r["event"] == "canceled"]
+            self.assertEqual(len(cancels), 1)
+            self.assertEqual(set(cancels[0]), {"ts", "task", "event", "reason"})
+            self.assertEqual(cancels[0]["reason"], "dep-a failed")
+            fin = [r for r in rows if r["event"] == "finished"]
+            self.assertEqual(len(fin), 1)
+            self.assertEqual((fin[0]["status"], fin[0]["failure"], fin[0]["error"]),
+                             ("canceled: dep-a failed", None, None))
+
+    def test_cancel_refuse_lost_and_recheck_log_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, events, cfg, ok = self.env(d)
+            # cancel
+            c_task = self.mk_task(runs, "run", "to-cancel")
+            self.assertEqual(M.cancel(str(c_task), "no longer needed", cfg=cfg), 0)
+            c_rows = self.read_events(events, "run/to-cancel")
+            self.assertEqual([r["event"] for r in c_rows], ["canceled", "finished"])
+            self.assertEqual(set(c_rows[0]), {"ts", "task", "event", "reason"})
+            self.assertEqual(c_rows[0]["reason"], "no longer needed")
+            self.assertEqual(c_rows[1]["status"], "canceled: no longer needed")
+
+            # refuse (only violation)
+            cfg_only = {**cfg, "only": {"w": [os.path.join(d, "allowed")]}}
+            r_task = self.mk_task(runs, "run", "fenced-out")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(M.run(cfg_only, "w", str(r_task), d), 3)
+            r_rows = self.read_events(events, "run/fenced-out")
+            self.assertEqual([r["event"] for r in r_rows], ["refused"])
+            self.assertEqual(set(r_rows[0]), {"ts", "task", "event", "reason", "code"})
+            self.assertEqual(r_rows[0]["code"], 3)
+            self.assertIn("only", r_rows[0]["reason"])
+
+            # partial only fencing skips fenced worker with reason "only"
+            cfg_partial = {**cfg, "workers": {**cfg["workers"], "v": {"type": "claude", "command": ok}},
+                           "only": {"w": [os.path.join(d, "allowed")]}}
+            p_task = self.mk_task(runs, "run", "partial-only")
+            self.assertEqual(M.run(cfg_partial, "w,v", str(p_task), d), 0)
+            p_skips = [r for r in self.read_events(events, "run/partial-only") if r["event"] == "skipped"]
+            self.assertEqual([(r["worker"], r["reason"]) for r in p_skips], [("w", "only")])
+
+            # lost
+            l_task = self.mk_task(runs, "run", "gone", status="running",
+                                  meta="worker=w\npid=999999\nstarted=2026-11-30 10:00:00\n")
+            self.assertTrue(M.reap_lost(str(l_task), cfg=cfg))
+            l_rows = self.read_events(events, "run/gone")
+            self.assertEqual([r["event"] for r in l_rows], ["lost", "finished"])
+            self.assertEqual(set(l_rows[0]), {"ts", "task", "event"})
+
+            # check fail + recheck pass
+            rc_task = self.mk_task(runs, "run", "recheck-me")
+            self.assertEqual(M.run(cfg, "w", str(rc_task), d, check="exit 2"), 2)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(M.recheck(cfg, str(rc_task), check="true"), 0)
+            rc_rows = self.read_events(events, "run/recheck-me")
+            self.assertEqual([r["event"] for r in rc_rows],
+                             ["queued", "started", "worker_exited", "check", "finished", "recheck"])
+            self.assertEqual((rc_rows[3]["result"], rc_rows[3]["exit"]), ("fail", 2))
+            self.assertEqual(set(rc_rows[5]), {"ts", "task", "event", "result", "exit"})
+            self.assertEqual((rc_rows[5]["result"], rc_rows[5]["exit"]), ("pass", 0))
+
+    def test_worker_skipped_for_quota_logs_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, events, cfg, ok = self.env(d)
+            cfg["workers"]["v"] = {"type": "claude", "command": ok}
+            cfg["caps"] = {"v": 1}
+            runs.mkdir(parents=True, exist_ok=True)
+            (runs / ".quota.json").write_text(json.dumps({"w": {"until": time.time() + 3600, "reason": "usage limit"}}))
+            busy = self.mk_task(runs, "run", "busy-v", status="running",
+                                meta=f"worker=v\npid={os.getpid()}\nstarted=2026-11-30 10:00:00\n")
+            task = self.mk_task(runs, "run", "quota-skip")
+            done = threading.Event()
+            rc_box = []
+
+            def run_task():
+                with unittest.mock.patch.object(M, "QUEUE_POLL_S", 0.05):
+                    rc_box.append(M.run(cfg, "w,v", str(task), d))
+                done.set()
+
+            th = threading.Thread(target=run_task)
+            th.start()
+            try:
+                self.assertTrue(DetachAndWait.wait_until(
+                    lambda: (task / "status").exists() and "out of quota" in (task / "status").read_text(),
+                    timeout=10,
+                ))
+                time.sleep(0.25)
+                (busy / "status").write_text("done\n")
+                self.assertTrue(done.wait(timeout=15))
+            finally:
+                (busy / "status").write_text("done\n")
+                th.join(timeout=15)
+
+            self.assertEqual(rc_box, [0])
+            rows = self.read_events(events, "run/quota-skip")
+            quota_skips = [r for r in rows if r["event"] == "skipped" and r["reason"] == "quota"]
+            self.assertEqual(len(quota_skips), 1)
+            self.assertEqual(set(quota_skips[0]), {"ts", "task", "event", "worker", "reason"})
+            self.assertEqual(quota_skips[0]["worker"], "w")
+            started = [r for r in rows if r["event"] == "started"]
+            self.assertEqual(started[0]["worker"], "v")
+
+    def test_unwritable_events_path_does_not_fail_run_and_logs_to_stderr(self):
+        with tempfile.TemporaryDirectory() as d:
+            blocker = pathlib.Path(d, "not-a-dir")
+            blocker.write_text("blocks directory creation\n")
+            bad_events = blocker / "events.jsonl"
+            runs, _, cfg, _ = self.env(d, events=str(bad_events))
+            task = self.mk_task(runs, "run", "unwritable")
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = M.run(cfg, "w", str(task), d, check="true")
+            self.assertEqual(rc, 0)
+            self.assertEqual((task / "status").read_text().strip(), "done")
+            # Detached runner stderr lands in runner.log.
+            self.assertIn(f"muster: events {bad_events}:", (task / "runner.log").read_text())
+
+            # Non-detached stderr prints directly.
+            err = io.StringIO()
+            c_task = self.mk_task(runs, "run", "unwritable-cancel")
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(M.cancel(str(c_task), "bye", cfg=cfg), 0)
+            self.assertIn(f"muster: events {bad_events}:", err.getvalue())
+
+    def test_doctor_reports_non_string_events_and_events_inside_runs_dir(self):
+        worker = {"type": "claude", "command": sys.executable}
+        with tempfile.TemporaryDirectory() as d:
+            runs = os.path.join(d, "runs")
+            for bad in (os.path.join(runs, "events.jsonl"), os.path.join(runs, "sub", "events.jsonl"), runs):
+                probs = "\n".join(M.doctor({"runsDir": runs, "events": bad, "workers": {"w": worker}}))
+                self.assertIn("events:", probs, bad)
+                self.assertIn("must not sit inside runsDir", probs, bad)
+            for bad_type in (123, ["a"], None, "", "   "):
+                probs = "\n".join(M.doctor({"runsDir": runs, "events": bad_type, "workers": {"w": worker}}))
+                self.assertIn("events: expected a path string", probs, repr(bad_type))
+            for good in (os.path.join(d, "events.jsonl"), os.path.join(d, "runs-other", "events.jsonl")):
+                self.assertEqual(M.doctor({"runsDir": runs, "events": good, "workers": {"w": worker}}), [])
+            probs = "\n".join(M.doctor({"runsDir": "~/.muster", "workers": {"w": worker}}))
+            self.assertIn("events:", probs)
+            self.assertIn("must not sit inside runsDir", probs)
+
+    def test_events_never_contain_prompt_text_and_cap_error_length(self):
+        sentinel = "SENTINEL-SECRET-PROMPT-TEXT-9f8e7d6c"
+        with tempfile.TemporaryDirectory() as d:
+            runs, events, cfg, _ = self.env(d)
+            # Worker echoes the prompt back to stderr and fails, with a check configured (skipped).
+            noisy = fake_cli(d, "noisy", f"cat >&2\necho 'Error: {'x' * 400}' >&2\nexit 1\n")
+            cfg["workers"]["noisy"] = {"type": "claude", "command": noisy}
+            task = self.mk_task(runs, "run", "private", prompt=f"# secret\n{sentinel}\nError: {sentinel}\n")
+            self.assertEqual(M.run(cfg, "noisy", str(task), d, check="echo check-secret"), 1)
+            raw = events.read_text(encoding="utf-8")
+            self.assertNotIn(sentinel, raw)
+            self.assertNotIn("check-secret", raw)
+            rows = self.read_events(events, "run/private")
+            checks = [r for r in rows if r["event"] == "check"]
+            self.assertEqual(len(checks), 1)
+            self.assertEqual((checks[0]["result"], checks[0]["exit"], checks[0]["minutes"]), ("skipped", None, 0.0))
+
+            # Explicit >300-char last_error in meta is truncated to 300 chars in finished event.
+            long_task = self.mk_task(runs, "run", "long-err", meta=f"last_error={'E' * 450}\nfailure=infra\n")
+            M.finish(str(long_task), 1, "failed: long", cfg=cfg)
+            fin = self.read_events(events, "run/long-err")[-1]
+            self.assertEqual(fin["event"], "finished")
+            self.assertEqual(len(fin["error"]), 300)
