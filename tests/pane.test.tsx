@@ -778,9 +778,22 @@ test('a running task past its worker shows the done check instead of a silence w
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const rows = (await ui.findAll({ type: 'Text' })).map((r: any) => (r.text as string).trim())
   expect(rows.filter(r => r.startsWith('no output for'))).toEqual(['no output for 12m00s'])
+  expect((await ui.find({ type: 'Text', text: /no output for 12m00s/ }))?.props.color).toBe('error')
   expect(rows).toContain('running done check · 3m08s')
   expect(rows).toContain('waiting for done check · 2m00s')
   expect(rows).toContain('saving results · 10s')
+  await ui.unmount()
+})
+
+test('a short silence is dim and a long one red', async ($, on) => {
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, isLink: false, mtimeMs: new Date('2026-11-05T11:27:00').getTime() } }))
+  await mountWith($, on, tree('/h/.muster/runs', {
+    '20261118-1200-quiet': { quiet: { ...task('running', 'pid=0\n'), title: 'Building' } },
+  }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const row = await ui.find({ type: 'Text', text: /no output for 5m00s/ })
+  expect(row?.props.dimColor).toBe(true)
+  expect(row?.props.color).toBeUndefined()
   await ui.unmount()
 })
 
