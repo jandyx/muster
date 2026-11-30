@@ -1800,6 +1800,18 @@ class Stats(unittest.TestCase):
             self.add(d, "run", "task-r2", usage=self.usage(10, 5, 3.0))
             self.assertEqual(self.table(M.stats({"runsDir": d}))[0]["usd_per_accepted"], "≥3.00")
 
+    def test_cost_per_accepted_is_hidden_when_most_work_is_unpriced(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.add(d, "run", "priced", usage=self.usage(10, 5, 3.0))
+            for i in range(2):
+                self.add(d, "run", f"unpriced-{i}")
+            self.assertEqual(self.table(M.stats({"runsDir": d}))[0]["usd_per_accepted"], "-")
+            data = stats_view.view(*M.stats_records({"runsDir": d}), datetime.date(2026, 11, 23))
+            for table in data["ranges"][0]["tables"].values():
+                self.assertEqual(table["rows"][0]["cells"][-1], "-")
+            self.add(d, "run", "priced-2", usage=self.usage(10, 5, 3.0))
+            self.assertEqual(self.table(M.stats({"runsDir": d}))[0]["usd_per_accepted"], "≥1.50")
+
     def test_days_filters_runs_by_folder_date(self):
         with tempfile.TemporaryDirectory() as d:
             today = datetime.date.today()
@@ -1919,7 +1931,7 @@ class Stats(unittest.TestCase):
         as_of = datetime.date.fromisoformat(data["today"])
         self.assertLessEqual(today, as_of)
         self.assertLessEqual(as_of, datetime.date.today())
-        self.assertEqual((data["version"], data["days"]), (2, {str(day): 1}))
+        self.assertEqual((data["version"], data["days"]), (3, {str(day): 1}))
         self.assertEqual(data["legacy_note"], "1 pieces from before reviews were recorded are left out.")
         self.assertEqual([r["name"] for r in data["ranges"]], ["All time", "Last 7 days", "Last 30 days"])
         for r, span in zip(data["ranges"], ((as_of - day).days + 1, 7, 30)):
@@ -1929,13 +1941,14 @@ class Stats(unittest.TestCase):
                 ["Check failed", "0"], ["Outside failures", "0"], ["Active days", f"1/{span}"],
                 ["Busiest day", str(day)], ["Longest streak", "1"], ["Favorite worker type", "claude"],
                 ["Current streak", "1" if (as_of - day).days == 1 else "0"], ["Median minutes", "10.0"],
+                ["Tokens used", "1.5k"], ["Tokens per accepted", "1.5k"],
             ])
             self.assertEqual(r["usage"], "Input 1.2k · Output 250 · Cost ≈$0.25 · Lines +1 -0")
             self.assertEqual(r["types"], "claude 100% first pass (n=1)")
             self.assertEqual(r["fun"], "Workers added 1 of the ~9k lines in the original UNIX v6 kernel.")
             self.assertEqual(r["sample_note"], "* fewer than 30 settled: small sample")
             for tab, keys, group in (("Repos", ["Repo", "Type"], ["sample", "claude"]),
-                                     ("Workers", ["Tier", "Worker", "Model"], ["low", "w", "m"])):
+                                     ("Workers", ["Worker", "Model"], ["w", "m"])):
                 table = r["tables"][tab]
                 self.assertTrue(table["has_small"])
                 self.assertEqual(table["keys"], len(keys))
@@ -1943,7 +1956,12 @@ class Stats(unittest.TestCase):
                 self.assertEqual(table["columns"], keys + ["Settled", "First pass", "Sent back", "Claude fixed",
                                                           "Blocked", "Check failed", "Cost/accepted"])
                 self.assertEqual(table["rows"], [{"cells": group + ["1", "100%*", "0", "0", "0", "0", "$0.25"],
-                                                  "bar": 10, "small": True}])
+                                                  "bar": 10, "small": True, "section": None}])
+            models = r["tables"]["Models"]
+            self.assertEqual(models["columns"], ["Model", "Settled", "First pass", "Check failed", "Outside failures",
+                                                 "Median minutes", "Tokens/accepted", "Out tok/s (wall)", "Cost/accepted"])
+            self.assertEqual(models["rows"][0]["section"], "All work")
+            self.assertEqual(models["rows"][0]["cells"], ["  m", "1", "100%*", "0", "0", "10.0", "1.5k", "0", "$0.25"])
 
     def test_heat_levels_use_all_history_but_emit_only_the_last_371_days(self):
         today = datetime.date(2026, 11, 23)
@@ -1961,7 +1979,7 @@ class Stats(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             data = self.overview_fixture(d)
         labels = data["labels"]
-        self.assertEqual(labels["tabs"], ["Overview", "Repos", "Workers"])
+        self.assertEqual(labels["tabs"], ["Overview", "Repos", "Workers", "Models"])
         self.assertEqual(labels["weekdays"], ["Mon", "", "Wed", "", "Fri", "", ""])
         self.assertEqual((labels["less"], labels["shades"], labels["more"]), ("Less", "·░▒▓█", "More"))
         metrics = dict(data["ranges"][0]["metrics"])
@@ -2000,10 +2018,29 @@ class Stats(unittest.TestCase):
         self.assertEqual(overview["sample_note"], "* fewer than 30 settled: small sample")
         for tab, group, settled, rate, bars in (("Repos", ["recent", "claude"], "9", "100%*", 10),
                                                 ("Repos", ["older", "claude"], "1", "  0%*", 0),
-                                                ("Workers", ["low", "w", "m"], "10", " 90%*", 9)):
+                                                ("Workers", ["w", "m"], "10", " 90%*", 9)):
             row = next(row for row in tables[tab]["rows"] if row["cells"][0] == group[0])
             self.assertEqual(row["cells"][:len(group) + 2], group + [settled, rate])
             self.assertEqual((row["bar"], row["small"]), (bars, True))
+
+    def test_models_tab_compares_models_only_where_each_settled_enough(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d, "shared")
+            for model, count in (("fast", 10), ("slow", 10), ("rare", 3)):
+                for i in range(count):
+                    self.add(d, "run", f"{model}-{i}", model=model, tier="high", started="2026-11-20 10:00:00",
+                             finished="2026-11-20 10:10:00", repo=repo, main_repo=repo,
+                             usage=self.usage(1000, 6000 if model == "fast" else 600, 0.1))
+            self.add(d, "run", "old-model", worker="w", model="rare", tier="low")
+            data = stats_view.view(*M.stats_records({"runsDir": d}), datetime.date(2026, 11, 23))
+        tables = data["ranges"][0]["tables"]
+        self.assertEqual([r["cells"][:2] for r in tables["Workers"]["rows"]], [["w", "fast"]])
+        rows = [(r["section"], r["cells"][0].strip(), r["cells"][7]) for r in tables["Models"]["rows"]]
+        self.assertEqual(rows, [("All work", "fast", "10"), ("All work", "rare", "1"), ("All work", "slow", "1"),
+                                ("Same tier: high", "fast", "10"), ("Same tier: high", "slow", "1"),
+                                ("Same repo: shared", "fast", "10"), ("Same repo: shared", "slow", "1")])
+        self.assertEqual([r["hotkey"] for r in data["ranges"]], ["a", "w", "m"])
+        self.assertIn("≥10", tables["Models"]["note"])
 
     def test_check_failed_still_counts_after_a_passing_recheck(self):
         with tempfile.TemporaryDirectory() as d:

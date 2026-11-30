@@ -1054,16 +1054,16 @@ const statsPane = {
   ...PANE, surface: 'terminal', requestId: 'muster-stats',
   props: { ...PANE.props, title: 'Muster stats', bodyColumns: 116, isFocused: true },
 } as const
-const statsTable = (group: string[], groups: string[][]) => ({
+const statsTable = (group: string[], groups: string[][], section: string | null = null) => ({
   columns: [...group, 'Settled', 'First pass', 'Sent back', 'Claude fixed', 'Blocked', 'Check failed', 'Cost/accepted'],
   short: [...group, 'Set', 'First pass', 'Back', 'Fix', 'Blk', 'Chk', '$/ok'],
-  keys: group.length, has_small: true,
-  rows: groups.map(values => ({ cells: [...values, '4', ' 75%*', '1', '0', '0', '0', '≥$0.26'], bar: 8, small: true })),
+  keys: group.length, has_small: true, note: section && 'Matchup note from Python',
+  rows: groups.map(values => ({ cells: [...values, '4', ' 75%*', '1', '0', '0', '0', '≥$0.26'], bar: 8, small: true, section })),
 })
 const statsView = {
-  version: 2, today: '2026-11-27', legacy_note: '2 pieces from before reviews were recorded are left out.',
+  version: 3, today: '2026-11-27', legacy_note: '2 pieces from before reviews were recorded are left out.',
   labels: {
-    tabs: ['Overview', 'Repos', 'Workers'], weekdays: ['Mon', '', 'Wed', '', 'Fri', '', ''],
+    tabs: ['Overview', 'Repos', 'Workers', 'Models'], weekdays: ['Mon', '', 'Wed', '', 'Fri', '', ''],
     less: 'Less', more: 'More', shades: '·░▒▓█', pane_hint: 'Navigation hint from Python',
   },
   days: { '2026-11-23': 1, '2026-11-24': 2, '2026-11-25': 3, '2026-11-26': 4 },
@@ -1072,12 +1072,13 @@ const statsView = {
     month: 'Nov', starts_month: false, first_label: false,
   }],
   ranges: ['All time', 'Last 7 days', 'Last 30 days'].map((name, i) => ({
-    name, metrics: [['Pieces of work', i === 1 ? '2 (2 settled/0 open)' : '4 (4 settled/0 open)']],
+    name, hotkey: 'awm'[i], metrics: [['Pieces of work', i === 1 ? '2 (2 settled/0 open)' : '4 (4 settled/0 open)']],
     usage: 'Input 1.7b · Output 4.6m · Cost ≥$1 · Lines +8 -2',
     types: 'codex 75% first pass (n=4)', fun: 'Workers added 8 of the ~9k lines in the original UNIX v6 kernel.',
     tables: {
       Repos: statsTable(['Repo', 'Type'], ['project-a', 'project-b', 'project-c', 'project-d', 'project-e', 'project-f'].map(repo => [repo, 'codex'])),
-      Workers: statsTable(['Tier', 'Worker', 'Model'], [['low', 'worker-a', 'model-a']]),
+      Workers: statsTable(['Worker', 'Model'], [['worker-a', 'model-a']]),
+      Models: statsTable(['Model'], [['model-a'], ['model-b']], 'Repo: project-a'),
     },
     sample_note: '* fewer than 30 settled: small sample',
   })),
@@ -1106,12 +1107,51 @@ test('muster-stats runs the Python report and returns its summary when the pane 
   ])
 })
 
+test('muster-stats opens with a loading line before Python returns, then fills the overview', async ($, on) => {
+  const opened: string[] = []
+  let finishPython!: (reply: { value: ReturnType<typeof processReport> }) => void
+  let pythonStarted!: () => void
+  const started = new Promise<void>(resolve => { pythonStarted = resolve })
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/plugin' } }))
+  on('env.get', () => ({ value: undefined }))
+  on('process.run', () => {
+    pythonStarted()
+    return new Promise(resolve => { finishPython = resolve })
+  })
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
+  on('ui.focus', { plugin: 'muster' }, () => ({}))
+  const running = $.command.run(statsCommand)
+  await started
+  expect(opened).toEqual(['muster-stats'])
+  const ui = await $.ui.mount(statsPane)
+  const loading = await ui.find({ type: 'Text', text: 'Loading stats…' })
+  expect(loading).toBeDefined()
+  expect(loading?.props.dimColor).toBe(true)
+  for (const element of ['stats-tab-1', 'stats-range-1']) {
+    await $.ui.focus({
+      component: 'Pane', requestId: 'muster-stats', plugin: 'muster', element, origin: { kind: 'person' },
+    })
+  }
+  expect(await ui.find({ type: 'Text', text: 'Loading stats…' })).toBeDefined()
+
+  finishPython({ value: processReport(JSON.stringify(statsView)) })
+  const result = await running
+  expect(result.text).toContain('Pieces of work: 4 (4 settled/0 open)')
+  expect(await ui.find({ type: 'Text', text: 'Loading stats…' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /4 \(4 settled\/0 open\)/ })).toBeDefined()
+  expect(opened).toEqual(['muster-stats'])
+  await ui.unmount()
+})
+
 for (const [problem, reply, reason] of [
   ['Python exits with an error', { value: processReport('', 1, 'cannot read runs\nsecond line') }, /^Muster stats failed: cannot read runs$/],
   ['Python times out', { deny: 'process timed out' }, /^Muster stats failed: .*timed out/],
   ['Python returns invalid JSON', { value: processReport('{') }, /^Muster stats failed: .+/],
 ] as const) {
-  test(`muster-stats shows the error and opens nothing when ${problem}`, async ($, on) => {
+  test(`muster-stats opens the pane with the error when ${problem}`, async ($, on) => {
     const opened: string[] = []
     on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/plugin' } }))
     on('env.get', () => ({ value: undefined }))
@@ -1120,12 +1160,25 @@ for (const [problem, reply, reason] of [
       opened.push(e.id)
       return { value: { isPlaced: true } }
     })
+    on('ui.focus', { plugin: 'muster' }, () => ({}))
     expect((await $.command.run(statsCommand)).text).toMatch(reason)
-    expect(opened).toEqual([])
+    expect(opened).toEqual(['muster-stats'])
+    const ui = await $.ui.mount(statsPane)
+    const errorLine = await ui.find({ type: 'Text', text: reason })
+    expect(errorLine).toBeDefined()
+    expect(errorLine?.props.color).toBe('error')
+    expect(await ui.find({ type: 'Text', text: 'Loading stats…' })).toBeUndefined()
+    for (const element of ['stats-tab-1', 'stats-range-1']) {
+      await $.ui.focus({
+        component: 'Pane', requestId: 'muster-stats', plugin: 'muster', element, origin: { kind: 'person' },
+      })
+    }
+    expect(await ui.find({ type: 'Text', text: reason })).toBeDefined()
+    await ui.unmount()
   })
 }
 
-test('muster-stats rejects a malformed table without reopening a previous report', async ($, on) => {
+test('muster-stats replaces a previous report with the error when Python returns a malformed table', async ($, on) => {
   let stdout = JSON.stringify(statsView)
   const opened: string[] = []
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/plugin' } }))
@@ -1138,7 +1191,11 @@ test('muster-stats rejects a malformed table without reopening a previous report
   expect((await $.command.run(statsCommand)).text).toContain('Pieces of work: 4')
   stdout = JSON.stringify(statsView, (key, value) => key === 'bar' ? 15 : value)
   expect((await $.command.run(statsCommand)).text).toMatch(/^Muster stats failed: .+/)
-  expect(opened).toEqual(['muster-stats'])
+  expect(opened).toEqual(['muster-stats', 'muster-stats'])
+  const ui = await $.ui.mount(statsPane)
+  expect(await ui.find({ type: 'Text', text: /^Muster stats failed: .+/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Pieces of work/ })).toBeUndefined()
+  await ui.unmount()
 })
 
 test('the stats pane puts two metrics on a line only when both fit', async ($, on) => {
@@ -1178,7 +1235,7 @@ test('the stats pane lays out Python values and follows focus and supplies every
   await $.command.run(statsCommand)
   const ui = await $.ui.mount({ ...statsPane, props: { ...statsPane.props, scroll: { offset: 0, bodyRows: 7 } } })
   const line = async (text: RegExp | string) => (await ui.find({ type: 'Text', text }))?.text
-  for (const name of ['Overview', 'Repos', 'Workers']) expect(await ui.find({ text: name })).toBeDefined()
+  for (const name of ['Overview', 'Repos', 'Workers', 'Models']) expect(await ui.find({ text: name })).toBeDefined()
   expect(await line(/Mon\s+░░/)).toBeDefined()
   expect(await line(/▒▒/)).toBeDefined()
   expect(await line(/Wed\s+▓▓/)).toBeDefined()
@@ -1207,10 +1264,15 @@ test('the stats pane lays out Python values and follows focus and supplies every
   expect(await line(statsView.ranges[0]!.sample_note)).toBeDefined()
   expect(await line(/project-f/)).toBeDefined()
   await focus('stats-tab-2')
-  expect(await line(/low\s+worker-a\s+model-a/)).toBeDefined()
+  expect(await line(/worker-a\s+model-a/)).toBeDefined()
+  await focus('stats-tab-3')
+  expect((await ui.findAll({ type: 'Text', text: 'Repo: project-a' })).length).toBe(1)
+  expect(await line(/model-b.*75%\*/)).toBeDefined()
+  expect(await line('Matchup note from Python')).toBeDefined()
   await focus('stats-tab-1')
   expect(await line(/project-a/)).toBeDefined()
-  expect(landed).toEqual(['stats-range-1', 'stats-tab-1', 'stats-tab-2', 'stats-tab-1'])
+  expect(landed).toEqual(['stats-range-1', 'stats-tab-1', 'stats-tab-2', 'stats-tab-3', 'stats-tab-1'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.props.hotkey)).toEqual(['1', '2', '3', '4', 'a', 'w', 'm'])
   await ui.redraw({ ...statsPane.props, bodyColumns: 70 })
   expect(await line(/Repo\s+Type\s+Set\s+First pass.*\$\/ok/)).toBeDefined()
   await ui.press({ key: 'stats-tab-0' })

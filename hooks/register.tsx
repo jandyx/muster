@@ -9,7 +9,8 @@ const POLL_MS = 5000
 
 // Change a tag when its value's fields change, so a reload declines old values.
 const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-15' })
-const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shape: 'stats-3' })
+const STATS_TABLES = ['Repos', 'Workers', 'Models'] as const
+const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shape: 'stats-5' })
 // The session's own subagents (`$.agent.list()`), refreshed every poll. They are not Muster runs: no worker,
 // no cost; the list is already bound to this session, so it needs no session filter.
 const agentsAtom = atom({ plugin: 'muster', key: 'agents' } as const, [] as Agent[], { shape: 'agents-1' })
@@ -44,9 +45,9 @@ function parseStats(json: string): StatsView {
   const text = (v: unknown) => typeof v === 'string'
   const strings = (v: unknown) => Array.isArray(v) && v.every(text)
   const note = (v: unknown) => v === null || text(v)
-  if (view?.version !== 2 || !text(view.today) || !note(view.legacy_note)) throw new Error('Invalid stats view (expected version 2)')
+  if (view?.version !== 3 || !text(view.today) || !note(view.legacy_note)) throw new Error('Invalid stats view (expected version 3)')
   const { labels, days, weeks, ranges } = view
-  if (!labels || !strings(labels.tabs) || labels.tabs.length !== 3 ||
+  if (!labels || !strings(labels.tabs) || labels.tabs.length !== STATS_TABLES.length + 1 ||
       !strings(labels.weekdays) || labels.weekdays.length !== 7 || !text(labels.shades) || labels.shades.length !== 5 ||
       ![labels.less, labels.more, labels.pane_hint].every(text)) {
     throw new Error('Invalid stats labels')
@@ -60,13 +61,13 @@ function parseStats(json: string): StatsView {
   const validTable = (table: StatsTable) =>
     table && strings(table.columns) && strings(table.short) && table.columns.length === table.short.length &&
     Number.isInteger(table.keys) && table.keys > 0 && table.keys + 1 < table.columns.length &&
-    typeof table.has_small === 'boolean' && Array.isArray(table.rows) && table.rows.every(row =>
-      row && strings(row.cells) && row.cells.length === table.columns.length && typeof row.small === 'boolean' &&
+    typeof table.has_small === 'boolean' && note(table.note) && Array.isArray(table.rows) && table.rows.every(row =>
+      row && strings(row.cells) && note(row.section) && row.cells.length === table.columns.length && typeof row.small === 'boolean' &&
       Number.isInteger(row.bar) && row.bar >= 0 && row.bar <= 10)
   if (!Array.isArray(ranges) || !ranges.length || !ranges.every(range =>
-    range && text(range.name) && Array.isArray(range.metrics) && range.metrics.every(pair => strings(pair) && pair.length === 2) &&
+    range && text(range.name) && /^[a-z]$/.test(range.hotkey) && Array.isArray(range.metrics) && range.metrics.every(pair => strings(pair) && pair.length === 2) &&
     text(range.usage) && note(range.types) && text(range.fun) && note(range.sample_note) &&
-    range.tables && validTable(range.tables.Repos) && validTable(range.tables.Workers))) {
+    range.tables && STATS_TABLES.every(name => validTable(range.tables[name])))) {
     throw new Error('Invalid stats range or table')
   }
   return view
@@ -807,6 +808,8 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'muster-stats' }, async $ => {
+    await update($, statsAtom, () => ({ loading: true as const }))
+    await $.ui.open({ id: 'muster-stats', title: 'Muster stats', focus: true })
     let stderr = ''
     let view: StatsView
     try {
@@ -822,10 +825,11 @@ export const register: Register = on => {
       view = parseStats(report.stdout)
     } catch (error) {
       const reason = stderr || (error instanceof Error ? error.message : String(error))
-      return { text: `Muster stats failed: ${reason.split(/\r?\n/, 1)[0]}` }
+      const text = `Muster stats failed: ${reason.split(/\r?\n/, 1)[0]}`
+      await update($, statsAtom, () => ({ error: text }))
+      return { text }
     }
     await update($, statsAtom, () => ({ view, tab: 0, range: 0 }))
-    await $.ui.open({ id: 'muster-stats', title: 'Muster stats', focus: true })
     const range = view.ranges[0]!
     const metrics = range.metrics.map(([label, value]) => `${label}: ${value}`)
     return { text: [...metrics, range.usage, range.types, range.fun].filter(Boolean).join('\n') }
@@ -851,7 +855,7 @@ export const register: Register = on => {
   })
 
   const selectStats = (field: 'tab' | 'range', index: number) => (state: StatsState | null) =>
-    state && state[field] !== index ? { ...state, [field]: index } : state
+    state && 'view' in state && state[field] !== index ? { ...state, [field]: index } : state
 
   on('ui.focus', { requestId: 'muster-stats' }, async ($, e, next) => {
     const button = /^stats-(tab|range)-(\d+)$/.exec(e.element ?? '')
@@ -863,13 +867,15 @@ export const register: Register = on => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const state = await read($, statsAtom)
     if (!state) return <Box/>
+    if ('loading' in state) return <Box flexDirection="column"><Text dimColor>Loading stats…</Text></Box>
+    if ('error' in state) return <Box flexDirection="column"><Text color="error">{state.error}</Text></Box>
     const { view, tab } = state
     const { labels } = view
     const range = view.ranges[state.range]!
     const columns = e.props.bodyColumns
     const rangeLine = <Box flexDirection="row">{view.ranges.map((r, i) => [
       i > 0 && <Text dimColor> · </Text>,
-      <Button plain key={`stats-range-${i}`} onPress={() => void update($, statsAtom, selectStats('range', i))}>
+      <Button plain key={`stats-range-${i}`} hotkey={r.hotkey} onPress={() => void update($, statsAtom, selectStats('range', i))}>
         <Text bold={i === state.range} color={i === state.range ? 'claude' : undefined} dimColor={i !== state.range}>{r.name}</Text>
       </Button>,
     ])}</Box>
@@ -913,7 +919,7 @@ export const register: Register = on => {
       </Box>
     }
     const tableRows = () => {
-      const table = range.tables[tab === 1 ? 'Repos' : 'Workers']
+      const table = range.tables[STATS_TABLES[tab - 1]!]
       const rate = table.keys + 1
       const sizes = table.columns.map(() => 0)
       for (const row of table.rows) {
@@ -951,13 +957,18 @@ export const register: Register = on => {
       return <Box flexDirection="column">
         {rangeLine}
         {line(header)}
-        {table.rows.map(row => line(row.cells, row))}
+        {table.rows.map((row, i) => [
+          row.section && row.section !== table.rows[i - 1]?.section &&
+            <Box marginTop={i > 0 ? 1 : 0}><Text bold color="suggestion">{row.section}</Text></Box>,
+          line(row.cells, row),
+        ])}
         {table.has_small && range.sample_note && <Text dimColor>{range.sample_note}</Text>}
+        {table.note && <Text dimColor>{table.note}</Text>}
       </Box>
     }
     return <Box flexDirection="column">
       <Box flexDirection="row" gap={3}>{labels.tabs.map((name, i) =>
-        <Button plain key={`stats-tab-${i}`} autoFocus={i === tab || undefined} onPress={() => void update($, statsAtom, selectStats('tab', i))}>
+        <Button plain key={`stats-tab-${i}`} hotkey={String(i + 1)} autoFocus={i === tab || undefined} onPress={() => void update($, statsAtom, selectStats('tab', i))}>
           <Text bold={i === tab} inverse={i === tab}>{name}</Text>
         </Button>)}</Box>
       {tab === 0 ? overview() : tableRows()}
