@@ -27,6 +27,10 @@ const nudgedAtom = atom({ plugin: 'muster', key: 'nudged' } as const, [], { shap
 // A silent worker wakes its session after this long, then again each time the silence doubles. Later than `watch`'s
 // default 10 minutes, so it is the net for a session that never started `watch` or judged one stall and forgot it.
 const STALL_MS = 20 * 60_000
+// The pane shows a quiet log after this long, dim at first: a build or test run is quiet too.
+const QUIET_MS = 2 * 60_000
+// From here the quiet row turns red. Mirrors `watch`'s default stall_min=10 in muster.py.
+const RED_QUIET_MS = 10 * 60_000
 // A finished task still waiting for review this long wakes its session: one launched outside a background Bash call
 // sends no notice of its own, and the Stop hook waits for the whole run.
 const WAITING_MS = 3 * 60_000
@@ -1218,8 +1222,10 @@ export const register: Register = on => {
                   {isRunning(t) && t.phase !== '' && (
                     <Text dimColor>{'    '}{[t.phase, fmtElapsed(now - t.phaseMs)].filter(Boolean).join(' · ')}</Text>
                   )}
-                  {isRunning(t) && t.phase === '' && t.logMs > 0 && now - t.logMs > 120000 && (
-                    <Text color="error">{'    '}no output for {fmtElapsed(now - t.logMs)}</Text>
+                  {isRunning(t) && t.phase === '' && t.logMs > 0 && now - t.logMs > QUIET_MS && (
+                    <Text color={now - t.logMs >= RED_QUIET_MS ? 'error' : undefined} dimColor={now - t.logMs < RED_QUIET_MS}>
+                      {'    '}no output for {fmtElapsed(now - t.logMs)}
+                    </Text>
                   )}
                   {t.summary !== '' &&
                     isFinished(t) &&
