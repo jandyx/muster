@@ -273,7 +273,7 @@ class Run(unittest.TestCase):
                     break
                 t.sleep(0.1)
             self.assertTrue((task / "result.md").exists() and (task / "usage").exists())  # written before the check
-            p.send_signal(signal.SIGTERM)
+            os.kill(int(M.read_meta(str(task))["pid"]), signal.SIGTERM)
             self.assertEqual(p.wait(timeout=30), 128 + signal.SIGTERM)
             child = int(pidfile.read_text())
             t.sleep(0.3)
@@ -406,7 +406,7 @@ class Run(unittest.TestCase):
                     break
                 time.sleep(0.1)
             time.sleep(0.3)
-            p.send_signal(signal.SIGTERM)
+            os.kill(int(M.read_meta(str(task))["pid"]), signal.SIGTERM)
             self.assertEqual(p.wait(timeout=20), 128 + signal.SIGTERM)
             self.assertEqual((task / "status").read_text().strip(), "failed: interrupted (SIGTERM)")
             self.assertIn("finished=", (task / "meta").read_text())
@@ -2125,3 +2125,183 @@ class Recheck(unittest.TestCase):
             cfg = {"runsDir": d, "workers": {"w": {"type": "claude", "command": fake}}}
             self.assertEqual(M.run(cfg, "w", str(task), d, check="echo one\necho two"), 0)
             self.assertNotIn("check_cmd", M.read_meta(str(task)))
+
+
+class DetachAndWait(unittest.TestCase):
+    @staticmethod
+    def wait_until(pred, timeout=20.0, step=0.05):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return True
+            time.sleep(step)
+        return False
+
+    def gated_worker(self, d, started, release, extra_body=""):
+        return fake_cli(
+            d, "fake-claude",
+            f'cat >/dev/null\n'
+            f'touch "{started}"\n'
+            f'i=0; while [ ! -f "{release}" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n'
+            f'{extra_body}\n'
+            f'echo \'{{"type":"result","result":"Status: DONE","modelUsage":{{"deepseek-flash":'
+            f'{{"inputTokens":100,"outputTokens":20,"cacheReadInputTokens":0}}}}}}\'\n',
+        )
+
+    def test_killing_foreground_run_or_process_group_lets_task_finish(self):
+        import signal, subprocess
+        for mode in ("sigkill", "killpg"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                repo = Run.git_repo(d, {"a.txt": "a\n"})
+                started = pathlib.Path(d, "started")
+                release = pathlib.Path(d, "release")
+                fake = self.gated_worker(d, started, release, "echo edited >> a.txt")
+                cfg = pathlib.Path(d, "config.json")
+                cfg.write_text(json.dumps({"runsDir": d, "workers": {"w": {"type": "claude", "command": fake}}}))
+                task = pathlib.Path(d, "run/detach-task")
+                task.mkdir(parents=True)
+                (task / "prompt.md").write_text("# detach\n")
+                p = subprocess.Popen(
+                    [sys.executable, str(ROOT / "skills/muster/muster.py"), "run", "w", str(task), str(repo)],
+                    env=dict(os.environ, MUSTER_CONFIG=str(cfg)),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                try:
+                    self.assertTrue(self.wait_until(started.exists, timeout=15), "worker did not start")
+                    runner_pid = int(M.read_meta(str(task))["pid"])
+                    self.assertNotEqual(runner_pid, p.pid)
+                    if mode == "sigkill":
+                        p.kill()
+                    else:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    self.assertEqual(p.wait(timeout=10), -signal.SIGKILL)
+                    release.write_text("go\n")
+                    self.assertTrue(
+                        self.wait_until(lambda: "finished" in M.read_meta(str(task)), timeout=20),
+                        "detached runner did not finish",
+                    )
+                    self.assertEqual((task / "status").read_text().strip(), "done")
+                    meta = M.read_meta(str(task))
+                    self.assertEqual(meta["exit"], "0")
+                    self.assertIn("+edited", (task / "changes.diff").read_text())
+                    usage = json.loads((task / "usage").read_text())
+                    self.assertEqual((usage["input"], usage["output"]), (100, 20))
+                    self.assertEqual((task / "result.md").read_text(), "Status: DONE")
+                finally:
+                    release.write_text("go\n")
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+
+    def test_wait_reattaches_prints_runner_log_and_exits_with_task_code(self):
+        import signal, subprocess
+        for label, check, want_rc, want_prefix in (
+            ("done", None, 0, "done"),
+            ("failed-check", "exit 3", 3, "failed: done check failed (exit 3)"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as d:
+                repo = Run.git_repo(d, {"a.txt": "a\n"})
+                started = pathlib.Path(d, "started")
+                release = pathlib.Path(d, "release")
+                fake = self.gated_worker(d, started, release)
+                cfg = pathlib.Path(d, "config.json")
+                cfg.write_text(json.dumps({"runsDir": d, "workers": {"w": {"type": "claude", "command": fake}}}))
+                task = pathlib.Path(d, "run/wait-task")
+                task.mkdir(parents=True)
+                (task / "prompt.md").write_text("# wait\n")
+                cmd = [sys.executable, str(ROOT / "skills/muster/muster.py"), "run", "w", str(task), str(repo)]
+                if check:
+                    cmd += ["--check", check]
+                p = subprocess.Popen(cmd, env=dict(os.environ, MUSTER_CONFIG=str(cfg)),
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                w = None
+                try:
+                    self.assertTrue(self.wait_until(started.exists, timeout=15), "worker did not start")
+                    p.kill()
+                    self.assertEqual(p.wait(timeout=10), -signal.SIGKILL)
+                    with open(task / "runner.log", "a") as f:
+                        f.write(f"runner output for {label}\n")
+                    w = subprocess.Popen(
+                        [sys.executable, str(ROOT / "skills/muster/muster.py"), "wait", str(task)],
+                        env=dict(os.environ, MUSTER_CONFIG="/nonexistent/config.json"),
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    )
+                    time.sleep(0.15)
+                    self.assertIsNone(w.poll())
+                    release.write_text("go\n")
+                    out, err = w.communicate(timeout=20)
+                    self.assertEqual(w.returncode, want_rc, err)
+                    self.assertIn(f"runner output for {label}", out)
+                    self.assertTrue((task / "status").read_text().strip().startswith(want_prefix))
+                finally:
+                    release.write_text("go\n")
+                    for proc in (p, w):
+                        if proc is not None and proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+
+        with tempfile.TemporaryDirectory() as d:
+            empty = pathlib.Path(d, "run/no-meta")
+            empty.mkdir(parents=True)
+            (empty / "prompt.md").write_text("# empty\n")
+            r = subprocess.run([sys.executable, str(ROOT / "skills/muster/muster.py"), "wait", str(empty)],
+                               capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("no meta or status", r.stderr)
+
+    def test_lost_task_is_reaped_by_wait_watch_and_after_dependent(self):
+        import subprocess
+        want_status = "failed: lost (runner exited without a final status)"
+        with tempfile.TemporaryDirectory() as d:
+            lost_wait = pathlib.Path(d, "run/lost-wait")
+            lost_wait.mkdir(parents=True)
+            (lost_wait / "status").write_text("running\n")
+            (lost_wait / "meta").write_text("worker=w\npid=999999\nstarted=2026-11-05 10:00:00\n")
+            r = subprocess.run([sys.executable, str(ROOT / "skills/muster/muster.py"), "wait", str(lost_wait)],
+                               capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual((lost_wait / "status").read_text().strip(), want_status)
+            meta = M.read_meta(str(lost_wait))
+            self.assertEqual((meta["failure"], meta["exit"]), ("interrupted", "1"))
+            self.assertIn("finished", meta)
+
+            watch_run = pathlib.Path(d, "watch-run")
+            lost_watch = watch_run / "dead-task"
+            lost_watch.mkdir(parents=True)
+            (lost_watch / "status").write_text("running\n")
+            (lost_watch / "meta").write_text("worker=w\npid=999999\nstarted=2026-11-05 10:00:00\n")
+            rw = subprocess.run([sys.executable, str(ROOT / "skills/muster/muster.py"), "watch", str(watch_run)],
+                                capture_output=True, text=True, timeout=15)
+            self.assertEqual(rw.returncode, 0, rw.stderr)
+            self.assertEqual((lost_watch / "status").read_text().strip(), want_status)
+            self.assertEqual(M.read_meta(str(lost_watch))["failure"], "interrupted")
+            self.assertIn(f"dead-task: {want_status}", rw.stdout)
+
+            dep_run = pathlib.Path(d, "dep-run")
+            lost_dep = dep_run / "lost-dep"
+            lost_dep.mkdir(parents=True)
+            (lost_dep / "status").write_text("running\n")
+            (lost_dep / "meta").write_text("worker=w\npid=999999\nstarted=2026-11-05 10:00:00\n")
+            child = dep_run / "after-child"
+            child.mkdir(parents=True)
+            (child / "prompt.md").write_text("# child\n")
+            ok = fake_cli(d, "ok", "cat >/dev/null\n")
+            cfg = pathlib.Path(d, "config.json")
+            cfg.write_text(json.dumps({"runsDir": d, "workers": {"w": {"type": "claude", "command": ok}}}))
+            rc = subprocess.run(
+                [sys.executable, str(ROOT / "skills/muster/muster.py"), "run", "w", str(child), d, "--after", "lost-dep"],
+                env=dict(os.environ, MUSTER_CONFIG=str(cfg)),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(rc.returncode, 5, rc.stderr)
+            self.assertEqual((lost_dep / "status").read_text().strip(), want_status)
+            self.assertEqual(M.read_meta(str(lost_dep))["failure"], "interrupted")
+            self.assertEqual((child / "status").read_text().strip(), "canceled: lost-dep lost")
+
+            lost_cancel = pathlib.Path(d, "run/lost-cancel")
+            lost_cancel.mkdir(parents=True)
+            (lost_cancel / "status").write_text("running\n")
+            (lost_cancel / "meta").write_text("worker=w\npid=999999\nstarted=2026-11-05 10:00:00\n")
+            self.assertEqual(M.cancel(str(lost_cancel), "dropped"), 0)
+            self.assertEqual((lost_cancel / "status").read_text().strip(), "canceled: dropped")

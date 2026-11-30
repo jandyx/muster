@@ -8,6 +8,8 @@
                                               CMD (sh -c, in cwd) and fail the task if it fails;
                                               exit 3 refused (`only`), 5 dependency failed, 1 the worker reported
                                               BLOCKED or NEEDS_CONTEXT
+    muster.py wait <task-dir>                 wait for a detached task to finish (or mark it lost), print its
+                                              runner.log and exit with the task's exit code (2 if no meta/status)
     muster.py cancel <task-dir> [reason]      stop a queued or running task; status becomes "canceled: reason"
     muster.py recheck <task-dir> [--check CMD]
                                               rerun the done check of a check-failed task (defaults to meta's
@@ -411,9 +413,40 @@ def running_on(cfg, name):
     return n
 
 
+LOST_STATUS = "failed: lost (runner exited without a final status)"
+
+
+def meta_pid(m):
+    try:
+        return int(m.get("pid", "0") or 0)
+    except ValueError:
+        return 0
+
+
 def live(m, status):
     # A queued or running task whose runner process is still there.
-    return status.startswith(("queued", "running")) and "finished" not in m and pid_alive(int(m.get("pid", "0") or 0))
+    return status.startswith(("queued", "running")) and "finished" not in m and pid_alive(meta_pid(m))
+
+
+def _is_lost(task):
+    try:
+        status = read_text(os.path.join(task, "status")).strip()
+    except OSError:
+        return False
+    m = read_meta(task)
+    return status.startswith(("queued", "running")) and "finished" not in m and not pid_alive(meta_pid(m))
+
+
+def reap_lost(task):
+    """When a queued or running task's runner pid is gone without a final status, mark it failed: lost."""
+    if not _is_lost(task):
+        return False
+    time.sleep(0.05)  # re-read once after a short pause so a runner rewriting meta/status is not misread as lost
+    if not _is_lost(task):
+        return False
+    append_meta(task, failure="interrupted")
+    finish(task, 1, LOST_STATUS)
+    return True
 
 
 def dep_state(task, after):
@@ -421,12 +454,15 @@ def dep_state(task, after):
     waiting = []
     for dep in after:
         d = os.path.join(os.path.dirname(task), dep)
+        reap_lost(d)
         try:
             status = read_text(os.path.join(d, "status")).strip()
         except OSError:
             status = ""
         if status == "done":
             continue
+        if status.startswith("failed: lost"):
+            return f"broken: {dep} lost"
         if status.startswith(("failed", "canceled")):
             return f"broken: {dep} {status.split(':')[0]}"
         if status.startswith(("queued", "running")) and not live(read_meta(d), status):
@@ -1403,9 +1439,14 @@ def reported_stop(task):
 
 
 def finish(task, rc, status):
-    append_meta(task, finished=now(), exit=rc)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except OSError:
+            pass
     with open(os.path.join(task, "status"), "w") as f:
         f.write(status + "\n")
+    append_meta(task, finished=now(), exit=rc)
 
 
 def write_status(task, status):
@@ -1542,13 +1583,14 @@ def stalled_log(task, m, stall_min):
 
 def watch(run_dir, stall_min=10):
     """Wait for something the main agent must act on: a silent worker (one block per stall, each reported once through
-    meta's `stall_reported`) or the end of the run. Reports only: it never stops or changes a task."""
+    meta's `stall_reported`) or the end of the run. Reports only: it never stops a live task."""
     if not os.path.isdir(run_dir):
         sys.exit(f"muster: no run folder {run_dir}")
     grace = time.time() + WATCH_GRACE_S
     while True:
         tasks, waiting, stalls = [], False, []
         for task in sorted(d for d in glob.glob(os.path.join(run_dir, "*")) if os.path.isdir(d)):
+            reap_lost(task)
             m = read_meta(task)
             try:
                 status = read_text(os.path.join(task, "status")).strip()
@@ -1559,9 +1601,17 @@ def watch(run_dir, stall_min=10):
                 hit = stalled_log(task, m, stall_min) if status == "running" else None
                 if hit:
                     stalls.append((task, m, *hit))
-            elif not status and (time.time() < grace or pid_alive(int(m.get("pid", "0") or 0))):
+            elif status.startswith(("queued", "running")) and "finished" not in m:
+                if reap_lost(task):
+                    try:
+                        status = read_text(os.path.join(task, "status")).strip()
+                    except OSError:
+                        status = ""
+                else:
+                    waiting = True
+            elif not status and (time.time() < grace or pid_alive(meta_pid(m))):
                 waiting = True  # launched a moment ago, or caught while the runner rewrites `status`
-            tasks.append((task, "failed: lost" if status.startswith(("queued", "running")) and not live(m, status) else status))
+            tasks.append((task, status))
         for task, m, log, mtime in stalls:
             silent = int(time.time() - mtime)
             print(f"stalled: {os.path.basename(task)} on {m.get('worker', '?')}, silent for {silent // 60}m{silent % 60:02d}s")
@@ -1590,12 +1640,72 @@ def retry_ref(task, target):
     return f"{os.path.basename(os.path.dirname(old))}/{os.path.basename(old)}"
 
 
+def _print_runner_log(task):
+    try:
+        text = read_text(os.path.join(task, "runner.log"))
+    except OSError:
+        return
+    if text:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+
+def _meta_exit(m, default=0):
+    try:
+        return int(m.get("exit", str(default)) or default)
+    except ValueError:
+        return 1
+
+
+def wait_task(task, grace=0):
+    """Wait for a detached task to finish (or mark it lost), print its runner.log, and return its exit code."""
+    meta_path = os.path.join(task, "meta")
+    status_path = os.path.join(task, "status")
+    if grace <= 0 and not os.path.isfile(meta_path) and not os.path.isfile(status_path):
+        print(f"muster: {task}: no meta or status", file=sys.stderr)
+        return 2
+    deadline = time.time() + grace
+    poll = min(QUEUE_POLL_S, 1.0)
+    delay = min(0.05, poll)
+    while True:
+        m = read_meta(task)
+        if "finished" in m:
+            _print_runner_log(task)
+            return _meta_exit(m)
+        if reap_lost(task):
+            m = read_meta(task)
+            _print_runner_log(task)
+            return _meta_exit(m, 1)
+        try:
+            status = read_text(status_path).strip()
+        except OSError:
+            status = ""
+        if live(m, status) or pid_alive(meta_pid(m)):
+            pass
+        elif (not m or not status) and time.time() < deadline:
+            pass  # still starting after fork
+        elif status and not status.startswith(("queued", "running")):
+            m = read_meta(task)
+            _print_runner_log(task)
+            return _meta_exit(m) if "finished" in m else (0 if status == "done" else 1)
+        elif status.startswith(("queued", "running")):
+            pass  # runner may have exited between reap_lost and live; recheck on next poll
+        else:
+            print(f"muster: {task}: no meta or status", file=sys.stderr)
+            return 2
+        time.sleep(delay)
+        delay = min(delay * 2, poll)
+
+
 def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, tier=None):
     # `names`: one worker or several ("a,b"); the task waits for whichever frees a slot first.
     names = [n for n in (names.split(",") if isinstance(names, str) else names) if n]
     for name in names:
         if name not in cfg["workers"]:
             sys.exit(f"muster: unknown worker {name!r} (known: {', '.join(cfg['workers'])})")
+        kind = cfg["workers"][name].get("type")
+        if kind not in TYPES:
+            sys.exit(f"muster: worker {name!r} has unknown type {kind!r} ({', '.join(TYPES)})")
     t = tier_config(cfg, tier) if tier else None  # before anything is written
     prompt = os.path.join(task, "prompt.md")
     if not os.path.isfile(prompt) or not os.path.isdir(cwd):
@@ -1625,6 +1735,70 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         pass
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
     os.makedirs(runs, exist_ok=True)
+    # Double-fork into a new session so killing the launching process or its process group does not stop the task.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    ready_r, ready_w = os.pipe()
+    pid = os.fork()
+    if pid > 0:
+        os.close(ready_w)
+        try:
+            os.waitpid(pid, 0)
+            while os.read(ready_r, 64):
+                pass  # wait until the detached runner writes the new meta/status
+        finally:
+            os.close(ready_r)
+        return wait_task(task, grace=WATCH_GRACE_S)
+    os.close(ready_r)
+    try:
+        os.setsid()
+        pid2 = os.fork()
+    except BaseException:
+        os.close(ready_w)
+        os._exit(1)
+    if pid2 > 0:
+        os._exit(0)
+
+    def close_ready():
+        nonlocal ready_w
+        if ready_w is not None:
+            os.close(ready_w)
+            ready_w = None
+
+    rc = 1
+    try:
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        log_fd = os.open(os.path.join(task, "runner.log"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+        os.dup2(devnull, 0)
+        os.dup2(log_fd, 1)
+        os.dup2(log_fd, 2)
+        if devnull > 2:
+            os.close(devnull)
+        if log_fd > 2:
+            os.close(log_fd)
+        sys.stdin = open(0, "r", closefd=False)
+        sys.stdout = open(1, "w", closefd=False)
+        sys.stderr = open(2, "w", closefd=False)
+        rc = _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready)
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 1
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        rc = 1
+    finally:
+        close_ready()
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                pass
+        os._exit(rc)
+
+
+def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready):
     # `worker` and `type` are written when the task starts; until then `workers` lists where it may go.
     with open(os.path.join(task, "meta"), "w") as f:
         f.write(f"workers={','.join(names)}\ncwd={cwd}\nsession={os.environ.get('CLAUDE_CODE_SESSION_ID', '')}\n"
@@ -1634,6 +1808,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         append_meta(task, check_cmd=check)
     write_status(task, "queued")
     on_stop(task)
+    close_ready()
     shown, name = "queued", None
     while name is None:
         # The lock makes count-then-claim atomic, so queued tasks cannot all slip under a cap at once.
@@ -1768,6 +1943,8 @@ def main():
         return
     if cmd == "watch" and (len(args) == 1 or (len(args) == 3 and args[1] == "--stall-min")):  # reads only the run folder
         sys.exit(watch(args[0], float(args[2]) if len(args) == 3 else 10))
+    if cmd == "wait" and len(args) == 1:  # reads only the task folder
+        sys.exit(wait_task(args[0]))
     if cmd == "stats":
         opts = {}
         args = iter(args)
