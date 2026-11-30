@@ -17,9 +17,17 @@
     muster.py watch <run-dir> [--stall-min N] wait until every task has finished or a running worker's log has been
                                               silent for N minutes (default 10), and say which; stops nothing
     muster.py usage <task-dir>                (re)compute <task-dir>/usage for a finished task
-    muster.py clean [--days N]                write settled work to the stats ledger, then list what could be
-                                              removed (runs untouched for N days, default 14; task worktrees;
-                                              muster/* branches) with the command for each; deletes nothing
+    muster.py worktree <repo> <task-id> [--base REF]
+                                              pick or create a reusable slot worktree (<repo>-muster-<n>, up to
+                                              `slots`, default 3) on muster/<task-id> at REF (default HEAD), keeping
+                                              ignored build output; exit 4 when all slots are busy
+    muster.py clean [--days N] [--apply [--only PATH]]
+                                              write settled work to the stats ledger, then list what could be
+                                              removed (runs untouched for N days, default 14; task worktrees and
+                                              reusable slots with build output size; muster/* branches). Without
+                                              --apply deletes nothing; --apply removes only merged, clean non-slot
+                                              task worktrees and merged muster/* branches (--only limits it to one
+                                              worktree and its branch) and never removes slot worktrees
     muster.py stats [--days N] [--since D] [--until D] [--by FIELDS | --json]
                                               group work by repo, type, tier, worker or model; filter by run
                                               folder age and first attempt's start date or time. Use --json
@@ -732,7 +740,7 @@ def detect():
             "config_exists": os.path.isfile(CONFIG)}
 
 
-KEYS = {"": {"runsDir", "ledger", "events", "workers", "routing", "only", "caps", "tiers", "preamble"},
+KEYS = {"": {"runsDir", "ledger", "events", "slots", "workers", "routing", "only", "caps", "tiers", "preamble"},
         "worker": {"type", "command", "args", "codexHome", "billing", "role"},
         "route": {"match", "workers", "preamble", "tiers"}}
 
@@ -760,6 +768,10 @@ def doctor(cfg):
     events_ok = "events" not in cfg or (isinstance(cfg["events"], str) and bool(cfg["events"].strip()))
     if not events_ok:
         probs.append("events: expected a path string")
+    if "slots" in cfg:
+        v = cfg["slots"]
+        if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+            probs.append(f"slots: {v!r}, expected a whole number of at least 1")
     if runs_ok:
         runs_real = os.path.realpath(expand(cfg.get("runsDir") or "~/.muster/runs"))
         for key, ok, default in (("ledger", ledger_ok, DEFAULT_LEDGER), ("events", events_ok, DEFAULT_EVENTS)):
@@ -898,11 +910,46 @@ def doctor(cfg):
     return probs
 
 
-# ---------- clean (lists, never deletes) ----------
+# ---------- clean ----------
+
+BUILD_DIRS = ("target", "build", ".build", "node_modules", "DerivedData")
+
+
+def du_kb(paths):
+    if isinstance(paths, str):
+        paths = [paths]
+    existing = [p for p in paths if os.path.exists(p)]
+    if not existing:
+        return 0
+    try:
+        out = subprocess.run(["du", "-sk", *existing], capture_output=True, text=True).stdout
+    except OSError:
+        return 0
+    return sum(int(parts[0]) for line in out.splitlines() if (parts := line.split()) and parts[0].isdigit())
+
 
 def du_mb(path):
-    out = subprocess.run(["du", "-sk", path], capture_output=True, text=True).stdout.split()
-    return int(out[0]) // 1024 if out and out[0].isdigit() else 0
+    return du_kb(path) // 1024
+
+
+def build_output_kb(path):
+    existing = [d for name in BUILD_DIRS if os.path.isdir(d := os.path.join(path, name)) and not os.path.islink(d)]
+    return du_kb(existing) if existing else None
+
+
+def fmt_size(kb):
+    if kb >= 1024 * 1024:
+        return f"{kb / (1024 * 1024):.1f} GB"
+    if kb >= 1024:
+        return f"{kb // 1024} MB"
+    if kb > 0:
+        return "<1 MB"
+    return "0 MB"
+
+
+def path_in_use(wt_real, active_cwds):
+    prefix = wt_real.rstrip(os.sep) + os.sep
+    return any(c == wt_real or c.startswith(prefix) for c in active_cwds)
 
 
 def trunk_of(repo):
@@ -931,61 +978,460 @@ def unmerged(repo, trunk, branch):
     return sum(1 for line in out.splitlines() if line.startswith("+")) + len(merges.split())
 
 
-def clean(cfg, days=14):
-    """What could be removed: runs untouched for `days`, task worktrees and muster/* branches, each with the command
-    that would remove it. Writes settled work to the stats ledger first. Deletes nothing; the user picks."""
+def local_head_of(repo):
+    """The branch checked out in `repo`, or None when HEAD is detached."""
+    return (git(repo, "symbolic-ref", "-q", "--short", "HEAD") or "").strip() or None
+
+
+def unmerged_against(repo, ref, trunk, local_head=None):
+    """Commits of `ref` with no equivalent in `trunk` or `local_head` (the main checkout's current branch).
+    Returns (count, target) where count == 0 means merged into either target, or (None, target) when unknown."""
+    n, target = (unmerged(repo, trunk, ref), trunk) if trunk else (None, None)
+    if n == 0:
+        return 0, target
+    if local_head and local_head not in (trunk, ref):
+        n_local = unmerged(repo, local_head, ref)
+        if n_local == 0:
+            return 0, local_head
+        if n_local is not None:
+            return n_local, local_head
+    return n, target
+
+
+DEFAULT_SLOTS = 3
+LEASE_TTL_S = 30 * 60
+
+
+def slots_count(cfg):
+    v = cfg.get("slots", DEFAULT_SLOTS)
+    if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+        raise ValueError(f"slots: {v!r}, expected a whole number of at least 1")
+    return v
+
+
+def slot_path_for(repo_real, n):
+    return os.path.join(os.path.dirname(repo_real), f"{os.path.basename(repo_real)}-muster-{n}")
+
+
+def is_slot(repo_real, path):
+    wt_real = os.path.realpath(path)
+    if os.path.dirname(wt_real) != os.path.dirname(repo_real):
+        return False
+    prefix = os.path.basename(repo_real) + "-muster-"
+    base = os.path.basename(wt_real)
+    if not base.startswith(prefix):
+        return False
+    suffix = base[len(prefix):]
+    return suffix.isdigit() and not suffix.startswith("0")
+
+
+def worktree_blocks(repo):
+    porcelain = git(repo, "worktree", "list", "--porcelain") or ""
+    return [dict(line.split(" ", 1) for line in block.splitlines() if " " in line)
+            for block in porcelain.strip().split("\n\n") if block.strip()]
+
+
+def scan_run_tasks(runs):
+    """Return (active_cwds, tasks) across all runs in `runs`.
+    `active_cwds`: real paths of cwds used by a live queued or running task.
+    `tasks`: list of (real_cwd, task_id, meta, status) for every task with a cwd."""
+    active_cwds, tasks = set(), []
+    for name in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
+        d = os.path.join(runs, name)
+        if name.startswith(".") or not os.path.isdir(d):
+            continue
+        for t in sorted(glob.glob(os.path.join(d, "*"))):
+            if not os.path.isdir(t):
+                continue
+            m = read_meta(t)
+            cwd = m.get("cwd")
+            if not cwd:
+                continue
+            real_cwd = os.path.realpath(cwd)
+            st = os.path.join(t, "status")
+            status = read_text(st).strip() if os.path.isfile(st) else ""
+            tasks.append((real_cwd, os.path.basename(t), m, status))
+            if live(m, status):
+                active_cwds.add(real_cwd)
+    return active_cwds, tasks
+
+
+def lease_path(runs, slot_real):
+    return os.path.join(runs, ".slots", os.path.basename(slot_real))
+
+
+def write_lease(runs, slot_real, task_id, now_ts):
+    slots_dir = os.path.join(runs, ".slots")
+    os.makedirs(slots_dir, exist_ok=True)
+    path = lease_path(runs, slot_real)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"task": task_id, "time": now_ts, "cwd": slot_real}, f)
+    os.replace(path + ".tmp", path)
+
+
+def live_lease(runs, slot_real, tasks, now_ts):
+    """Return the lease dict if `slot_real` currently holds a live lease, else None.
+    A lease lives for LEASE_TTL_S unless a task dir whose meta `cwd` is that slot has taken over."""
+    lease = load_json(lease_path(runs, slot_real), None)
+    if not isinstance(lease, dict):
+        return None
+    lease_cwd = lease.get("cwd")
+    if isinstance(lease_cwd, str) and os.path.realpath(lease_cwd) != slot_real:
+        return None
+    lease_time = lease.get("time")
+    if not isinstance(lease_time, (int, float)) or isinstance(lease_time, bool):
+        return None
+    if now_ts - lease_time >= LEASE_TTL_S:
+        return None
+    lease_task = lease.get("task")
+    prefix = slot_real.rstrip(os.sep) + os.sep
+    for real_cwd, tid, m, _ in tasks:
+        if not (real_cwd == slot_real or real_cwd.startswith(prefix)):
+            continue
+        dt = stats_when(m.get("queued")) or stats_when(m.get("started"))
+        if dt is not None:
+            if dt.timestamp() >= lease_time - 1:
+                return None
+        elif lease_task and tid == lease_task:
+            return None
+    return lease
+
+
+def slot_state(repo_real, slot_path, branch, trunk, active_cwds, tasks, runs, now_ts, local_head=None):
+    """Return (state, detail) for an existing worktree slot of `repo_real`: free, busy, dirty or unmerged."""
+    wt_real = os.path.realpath(slot_path)
+    if not os.path.isdir(slot_path):
+        return "busy", "folder is gone"
+    if path_in_use(wt_real, active_cwds):
+        return "busy", "in use by a queued or running task"
+    lease = live_lease(runs, wt_real, tasks, now_ts)
+    if lease:
+        return "busy", f"leased by {lease.get('task') or 'unknown'}"
+    st_out = git(slot_path, "status", "--porcelain", "--untracked-files=normal")
+    if st_out is None:
+        return "dirty", "could not check git status"
+    dirty = len(st_out.splitlines())
+    if dirty:
+        return "dirty", f"{dirty} uncommitted changes"
+    if branch:
+        if not branch.startswith("muster/"):
+            return "busy", f"branch {branch} is not muster/*"
+        ref = branch
+    else:
+        ref = (git(slot_path, "rev-parse", "--verify", "-q", "HEAD^{commit}") or "").strip()
+    n, target = unmerged_against(repo_real, ref, trunk, local_head) if ref else (None, None)
+    if n != 0:
+        reason = f"{n} commits not in {target}" if n else "merge state unknown"
+        return "unmerged", reason
+    return "free", "free"
+
+
+def worktree(cfg, repo, task_id, base=None, *, now_fn=time.time):
+    """Pick or create a reusable slot worktree for `repo` on branch `muster/<task_id>` at `base` (default HEAD).
+    Returns (0, slot_path) on success, (4, reason) when no slot can be used, or (2, reason) on invalid input/git error."""
+    try:
+        max_slots = slots_count(cfg)
+    except ValueError as e:
+        return 2, f"muster: {e}"
+    repo_path = expand(repo)
+    if not os.path.isdir(repo_path):
+        return 2, f"muster: {repo} is not a directory"
+    repo_main = main_checkout(repo_path)
+    if not repo_main:
+        return 2, f"muster: {repo} is not a git repository"
+    repo_main = os.path.realpath(repo_main)
+    new_branch = f"muster/{task_id}"
+    if not task_id or git(repo_main, "check-ref-format", "--branch", new_branch) is None:
+        return 2, f"muster: invalid task id {task_id!r}"
+    ref = base if base is not None else "HEAD"
+    ref_sha = (git(repo_main, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") or "").strip()
+    if not ref_sha:
+        return 2, f"muster: cannot resolve base ref {ref!r} in {repo_main}"
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    os.makedirs(runs, exist_ok=True)
+    with open(os.path.join(runs, ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now_ts = now_fn()
+        blocks = worktree_blocks(repo_main)
+        by_real, checked_out = {}, {}
+        for kv in blocks:
+            p = kv.get("worktree", "")
+            if not p:
+                continue
+            p_real = os.path.realpath(p)
+            b = kv.get("branch", "").removeprefix("refs/heads/")
+            by_real[p_real] = b
+            if b:
+                checked_out.setdefault(b, set()).add(p_real)
+        active_cwds, tasks = scan_run_tasks(runs)
+        trunk = trunk_of(repo_main)
+        local_head = local_head_of(repo_main)
+
+        chosen_existing = None
+        chosen_new = None
+        reasons = []
+        for n in range(1, max_slots + 1):
+            slot = slot_path_for(repo_main, n)
+            slot_real = os.path.realpath(slot)
+            name = os.path.basename(slot)
+            if slot_real in by_real:
+                branch = by_real[slot_real]
+                state, detail = slot_state(repo_main, slot, branch, trunk, active_cwds, tasks, runs, now_ts, local_head)
+                if state == "free":
+                    if chosen_existing is None:
+                        chosen_existing = (slot, slot_real, branch)
+                else:
+                    reasons.append(f"  {name}: {state} ({detail})")
+            elif os.path.exists(slot):
+                reasons.append(f"  {name}: busy (path exists and is not a worktree of this repo)")
+            else:
+                lease = live_lease(runs, slot_real, tasks, now_ts)
+                if lease:
+                    reasons.append(f"  {name}: busy (leased by {lease.get('task') or 'unknown'})")
+                elif chosen_new is None:
+                    chosen_new = (slot, slot_real)
+
+        if chosen_existing is None and chosen_new is None:
+            header = f"muster: no free worktree slot for {repo_main} (slots={max_slots}):"
+            return 4, "\n".join([header, *reasons])
+
+        target_real = chosen_existing[1] if chosen_existing is not None else None
+        other_wts = checked_out.get(new_branch, set()) - ({target_real} if target_real else set())
+        if other_wts:
+            return 2, f"muster: branch {new_branch} is already checked out at {next(iter(sorted(other_wts)))}"
+        if git(repo_main, "rev-parse", "--verify", "-q", f"refs/heads/{new_branch}") is not None:
+            if unmerged_against(repo_main, new_branch, trunk, local_head)[0] != 0:
+                return 2, f"muster: branch {new_branch} exists with unmerged commits"
+
+        if chosen_existing is not None:
+            slot, slot_real, prev_branch = chosen_existing
+            if git(slot, "switch", "-C", new_branch, ref_sha) is None:
+                return 2, f"muster: git switch -C {new_branch} failed in {slot}"
+            if git(slot, "clean", "-fd") is None:
+                return 2, f"muster: git clean -fd failed in {slot}"
+            if prev_branch.startswith("muster/") and prev_branch != new_branch:
+                if unmerged_against(repo_main, prev_branch, trunk, local_head)[0] == 0 and \
+                        not (checked_out.get(prev_branch, set()) - {slot_real}):
+                    git(repo_main, "branch", "-D", prev_branch)
+            write_lease(runs, slot_real, task_id, now_ts)
+            return 0, slot_real
+
+        slot, slot_real = chosen_new
+        if git(repo_main, "worktree", "add", "--detach", slot, ref_sha) is None:
+            return 2, f"muster: git worktree add failed for {slot}"
+        if git(slot, "switch", "-C", new_branch, ref_sha) is None:
+            return 2, f"muster: git switch -C {new_branch} failed in {slot}"
+        write_lease(runs, slot_real, task_id, now_ts)
+        return 0, slot_real
+
+
+def clean(cfg, days=14, apply=False, only=None):
+    """What could be removed: runs untouched for `days`, task worktrees (with build output size) and muster/* branches.
+    Writes settled work to the stats ledger first. Without `apply`, deletes nothing; with `apply`, removes only merged,
+    clean non-slot task worktrees (not used by a queued or running task) and merged muster/* branches not checked out
+    anywhere. Reusable slot worktrees (<repo>-muster-<n>) are never removed and are listed with build size and state."""
     ledger_errors = []
     stats_records(cfg, ledger_errors=ledger_errors)
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
-    cutoff, lines = time.time() - days * 86400, []
+    now_ts = time.time()
+    cutoff, lines = now_ts - days * 86400, []
     if ledger_errors:
         lines.append(f"Warning: could not update stats ledger ({ledger_errors[0]}).")
-    old, total, repos, task_cwds = [], 0, {}, set()
+    old, total, repos, task_cwds, active_cwds, run_tasks = [], 0, {}, set(), set(), []
     for name in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
         d = os.path.join(runs, name)
-        if not os.path.isdir(d):
+        if name.startswith(".") or not os.path.isdir(d):
             continue
         tasks = [t for t in sorted(glob.glob(os.path.join(d, "*"))) if os.path.isdir(t)]
         busy = False
         for t in tasks:
             m = read_meta(t)
             st = os.path.join(t, "status")
-            busy = busy or live(m, read_text(st).strip() if os.path.isfile(st) else "")
+            status = read_text(st).strip() if os.path.isfile(st) else ""
+            is_live = live(m, status)
+            busy = busy or is_live
             cwd = m.get("cwd")
-            if cwd and os.path.isdir(cwd):
-                task_cwds.add(os.path.realpath(cwd))
-                common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-                if common:
-                    repos.setdefault(os.path.dirname(common.strip().rstrip("/")), set())
-        size = du_mb(d)
-        total += size
-        newest = max((os.path.getmtime(f) for f in glob.glob(os.path.join(d, "**"), recursive=True)), default=0)
-        if newest < cutoff and not busy:
-            old.append((name, int((time.time() - newest) // 86400), size, len(tasks)))
+            if cwd:
+                real_cwd = os.path.realpath(cwd)
+                run_tasks.append((real_cwd, os.path.basename(t), m, status))
+                if os.path.isdir(cwd):
+                    task_cwds.add(real_cwd)
+                    if is_live:
+                        active_cwds.add(real_cwd)
+            repo_probe = cwd if cwd and os.path.isdir(cwd) else m.get("main_repo")
+            if repo_probe and os.path.isdir(repo_probe):
+                repo = main_checkout(repo_probe)
+                if repo:
+                    repos.setdefault(os.path.realpath(repo), set())
+        if not apply:
+            size = du_mb(d)
+            total += size
+            newest = max((os.path.getmtime(f) for f in glob.glob(os.path.join(d, "**"), recursive=True)), default=0)
+            if newest < cutoff and not busy:
+                old.append((name, int((now_ts - newest) // 86400), size, len(tasks)))
+    slots_dir = os.path.join(runs, ".slots")
+    if os.path.isdir(slots_dir):
+        for name in sorted(os.listdir(slots_dir)):
+            if name.startswith(".") or name.endswith(".tmp"):
+                continue
+            lease = load_json(os.path.join(slots_dir, name), None)
+            cwd = lease.get("cwd") if isinstance(lease, dict) else None
+            if isinstance(cwd, str) and os.path.isdir(cwd):
+                repo = main_checkout(cwd)
+                if repo:
+                    repos.setdefault(os.path.realpath(repo), set())
+    if apply:
+        only_real = None
+        if only is not None:
+            only_expanded = expand(only)
+            only_real = os.path.realpath(only_expanded)
+            if os.path.isdir(only_real):
+                repo = main_checkout(only_real)
+                if repo:
+                    repos.setdefault(os.path.realpath(repo), set())
+        matched_only = False
+        for repo in sorted(repos):
+            trunk = trunk_of(repo)
+            local_head = local_head_of(repo)
+
+            blocks = worktree_blocks(repo)
+            checked_out = {}
+            for kv in blocks:
+                p, b = kv.get("worktree", ""), kv.get("branch", "").removeprefix("refs/heads/")
+                if b and p:
+                    checked_out.setdefault(b, set()).add(os.path.realpath(p))
+            repo_real = os.path.realpath(repo)
+            if only_real is not None:
+                if only_real == repo_real or (blocks and os.path.realpath(blocks[0].get("worktree", "")) == only_real):
+                    matched_only = True
+                    if lines:
+                        lines.append("")
+                    lines.append(f"{repo} (trunk {trunk or 'unknown'}):")
+                    lines.append(f"  kept worktree {only_real}: main checkout")
+                    continue
+                target_blocks = [kv for kv in blocks[1:] if os.path.realpath(kv.get("worktree", "")) == only_real]
+                if not target_blocks:
+                    continue
+                matched_only = True
+                work_blocks = target_blocks
+            else:
+                work_blocks = blocks[1:]
+            repo_lines, handled_branches = [], set()
+            for kv in work_blocks:
+                path, branch = kv.get("worktree", ""), kv.get("branch", "").removeprefix("refs/heads/")
+                wt_real = os.path.realpath(path)
+                slot = is_slot(repo_real, path)
+                if only_real is None and not (slot or branch.startswith("muster/") or wt_real in task_cwds):
+                    continue
+                if branch:
+                    handled_branches.add(branch)
+                if slot:
+                    state, detail = slot_state(repo_real, path, branch, trunk, active_cwds, run_tasks, runs, now_ts, local_head)
+                    build_kb = build_output_kb(path)
+                    extra = f" ({detail})" if detail and detail != state else ""
+                    repo_lines.append(f"  kept slot {path} [{branch or 'detached'}]: {state}{extra}, {fmt_size(build_kb or 0)} build")
+                    continue
+                label = f"worktree {path} [{branch or 'detached'}]"
+                if wt_real == repo_real:
+                    repo_lines.append(f"  kept {label}: main checkout")
+                    continue
+                if not os.path.isdir(path):
+                    repo_lines.append(f"  kept {label}: folder is gone")
+                    continue
+                if not branch.startswith("muster/"):
+                    reason = "detached HEAD" if not branch else f"branch {branch} is not muster/*"
+                    repo_lines.append(f"  kept {label}: {reason}")
+                    continue
+                if path_in_use(wt_real, active_cwds):
+                    repo_lines.append(f"  kept {label}: in use by a queued or running task")
+                    continue
+                st_out = git(path, "status", "--porcelain", "--untracked-files=normal")
+                if st_out is None:
+                    repo_lines.append(f"  kept {label}: could not check git status")
+                    continue
+                dirty = len(st_out.splitlines())
+                if dirty:
+                    repo_lines.append(f"  kept {label}: {dirty} uncommitted changes")
+                    continue
+                n, target = unmerged_against(repo, branch, trunk, local_head)
+                if n != 0:
+                    reason = f"{n} commits not in {target}" if n else "merge state unknown"
+                    repo_lines.append(f"  kept {label}: {reason}")
+                    continue
+                if git(repo, "worktree", "remove", "--force", path) is None:
+                    repo_lines.append(f"  kept {label}: git worktree remove failed")
+                    continue
+                repo_lines.append(f"  removed {label}")
+                if branch in checked_out:
+                    checked_out[branch].discard(wt_real)
+                if not checked_out.get(branch):
+                    if git(repo, "branch", "-D", branch) is not None:
+                        repo_lines.append(f"  removed branch {branch}")
+                    else:
+                        repo_lines.append(f"  kept branch {branch}: git branch -D failed")
+                else:
+                    repo_lines.append(f"  kept branch {branch}: checked out elsewhere")
+            if only_real is None:
+                refs = git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/muster/") or ""
+                for branch in refs.splitlines():
+                    if branch in handled_branches:
+                        continue
+                    if checked_out.get(branch):
+                        repo_lines.append(f"  kept branch {branch}: checked out")
+                        continue
+                    n, target = unmerged_against(repo, branch, trunk, local_head)
+                    if n == 0:
+                        if git(repo, "branch", "-D", branch) is not None:
+                            repo_lines.append(f"  removed branch {branch}")
+                        else:
+                            repo_lines.append(f"  kept branch {branch}: git branch -D failed")
+                    else:
+                        reason = f"{n} commits not in {target}" if n else "merge state unknown"
+                        repo_lines.append(f"  kept branch {branch}: {reason}")
+            if lines:
+                lines.append("")
+            lines.append(f"{repo} (trunk {trunk or 'unknown'}):")
+            lines += repo_lines or ["  nothing to clean"]
+        if only_real is not None and not matched_only:
+            reason = "not found" if not os.path.exists(expand(only)) else "not a git worktree"
+            lines.append(f"kept worktree {only}: {reason}")
+        elif not repos and only_real is None:
+            lines.append("Nothing to clean.")
+        return "\n".join(lines)
     lines.append(f"Runs in {runs}: {total} MB in all. Untouched for {days}+ days, none running:")
     lines += [f"  {n}  {age}d  {mb} MB  {k} tasks   rm -rf {shlex.quote(os.path.join(runs, n))}" for n, age, mb, k in old] \
         or ["  none"]
     for repo in sorted(repos):
         trunk = trunk_of(repo)
+        local_head = local_head_of(repo)
         lines.append(f"\n{repo} (trunk {trunk or 'unknown'}):")
         listed, seen_branches, merged = [], set(), []
-        porcelain = git(repo, "worktree", "list", "--porcelain") or ""
-        for block in porcelain.strip().split("\n\n")[1:]:  # the first one is the main checkout
-            kv = dict(line.split(" ", 1) for line in block.splitlines() if " " in line)
+        repo_real = os.path.realpath(repo)
+        for kv in worktree_blocks(repo)[1:]:  # the first one is the main checkout
             path, branch = kv.get("worktree", ""), kv.get("branch", "").removeprefix("refs/heads/")
-            if not (branch.startswith("muster/") or os.path.realpath(path) in task_cwds):
+            slot = is_slot(repo_real, path)
+            if not (slot or branch.startswith("muster/") or os.path.realpath(path) in task_cwds):
                 continue
             seen_branches.add(branch)
+            if slot:
+                state, detail = slot_state(repo_real, path, branch, trunk, active_cwds, run_tasks, runs, now_ts, local_head)
+                build_kb = build_output_kb(path)
+                extra = f" ({detail})" if detail and detail != state else ""
+                size_note = f", {du_mb(path)} MB ({fmt_size(build_kb or 0)} build)" if os.path.isdir(path) else ""
+                listed.append(f"  slot {path} [{branch or 'detached'}]: {state}{extra}{size_note}")
+                continue
             if not os.path.isdir(path):
                 listed.append(f"  worktree {path}: folder is gone   git -C {shlex.quote(repo)} worktree prune")
                 continue
-            dirty = len((git(path, "status", "--porcelain") or "").splitlines())
+            dirty = len((git(path, "status", "--porcelain", "--untracked-files=normal") or "").splitlines())
             n = unmerged(repo, trunk, branch) if trunk and branch else None
             state = ("merged" if n == 0 else f"{n} commits not in {trunk}" if n else "merge state unknown") + \
                 (f", {dirty} uncommitted changes" if dirty else "")
             cmd = f"git -C {shlex.quote(repo)} worktree remove {shlex.quote(path)}" + \
                 (f" && git -C {shlex.quote(repo)} branch -D {shlex.quote(branch)}" if n == 0 and branch else "")
-            listed.append(f"  worktree {path} [{branch or 'detached'}]: {state}, {du_mb(path)} MB   "
+            build_kb = build_output_kb(path)
+            build_note = f" ({fmt_size(build_kb)} build)" if build_kb is not None else ""
+            listed.append(f"  worktree {path} [{branch or 'detached'}]: {state}, {du_mb(path)} MB{build_note}   "
                           + (cmd if n == 0 and not dirty else f"# keep or check first: {cmd}"))
         refs = git(repo, "for-each-ref", "--format=%(refname:short)\t%(committerdate:unix)", "refs/heads/muster/") or ""
         for line in refs.splitlines():
@@ -993,7 +1439,7 @@ def clean(cfg, days=14):
             if branch in seen_branches:
                 continue
             n = unmerged(repo, trunk, branch) if trunk else None
-            age = int((time.time() - int(when)) // 86400)
+            age = int((now_ts - int(when)) // 86400)
             cmd = f"git -C {shlex.quote(repo)} branch -D {shlex.quote(branch)}"
             if n == 0:
                 merged.append(branch)
@@ -2203,6 +2649,48 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
     return rc
 
 
+def disk_warning(path, *, disk_usage=shutil.disk_usage):
+    """Warn when the volume holding `path` has under 10% or under 20 GiB free."""
+    probe = os.path.abspath(path)
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return None
+        probe = parent
+    try:
+        usage = disk_usage(probe)
+    except OSError:
+        return None
+    if usage.total <= 0:
+        return None
+    free_gib = usage.free / (1024 ** 3)
+    free_pct = 100 * usage.free / usage.total
+    if free_pct < 10 or free_gib < 20:
+        return f"disk: {free_gib:.1f} GiB free ({free_pct:.0f}%) — run `muster.py clean`"
+    return None
+
+
+def workers(cfg, *, disk_usage=shutil.disk_usage):
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    records = quota_records(runs)
+    lines = []
+    for name, w in cfg["workers"].items():
+        snapshot, until = worker_quota(w, records.get(name, {}))
+        quota = "-"
+        if until:
+            quota = f"OUT until {datetime.datetime.fromtimestamp(until):%m-%d %H:%M}"
+        elif snapshot:
+            reset = datetime.datetime.fromtimestamp(snapshot["resets_at"])
+            quota = f"{snapshot['used_percent']:g}% · resets {reset:%m-%d %H:%M}"
+            if snapshot["plan"]:
+                quota += f" · {snapshot['plan']}"
+        lines.append(f"{name}\t{w['type']}\t{w.get('codexHome') or w.get('command', '')}\t{quota}")
+    warn = disk_warning(runs, disk_usage=disk_usage)
+    if warn:
+        lines.append(warn)
+    return "\n".join(lines)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -2259,22 +2747,31 @@ def main():
     if cmd == "usage" and len(args) == 1:
         print(json.dumps(write_usage(args[0], cfg)))
         return
-    if cmd == "clean" and len(args) in (0, 2) and (not args or args[0] == "--days"):
-        print(clean(cfg, int(args[1]) if args else 14))
+    if cmd == "worktree" and (len(args) == 2 or (len(args) == 4 and args[2] == "--base")):
+        code, msg = worktree(cfg, args[0], args[1], base=args[3] if len(args) == 4 else None)
+        print(msg, file=sys.stdout if code == 0 else sys.stderr)
+        sys.exit(code)
+    if cmd == "clean":
+        opts = {}
+        it = iter(args)
+        for opt in it:
+            if opt in opts or opt not in ("--days", "--apply", "--only"):
+                sys.exit(__doc__)
+            opts[opt] = True if opt == "--apply" else next(it, None)
+            if opts[opt] is None:
+                sys.exit(__doc__)
+        if "--only" in opts and "--apply" not in opts:
+            sys.exit(__doc__)
+        try:
+            days = int(opts["--days"]) if "--days" in opts else 14
+        except ValueError:
+            sys.exit(__doc__)
+        print(clean(cfg, days, apply="--apply" in opts, only=opts.get("--only")))
         return
     if cmd == "workers":
-        records = quota_records(expand(cfg.get("runsDir", "~/.muster/runs")))
-        for name, w in cfg["workers"].items():
-            snapshot, until = worker_quota(w, records.get(name, {}))
-            quota = "-"
-            if until:
-                quota = f"OUT until {datetime.datetime.fromtimestamp(until):%m-%d %H:%M}"
-            elif snapshot:
-                reset = datetime.datetime.fromtimestamp(snapshot["resets_at"])
-                quota = f"{snapshot['used_percent']:g}% · resets {reset:%m-%d %H:%M}"
-                if snapshot["plan"]:
-                    quota += f" · {snapshot['plan']}"
-            print(f"{name}\t{w['type']}\t{w.get('codexHome') or w.get('command', '')}\t{quota}")
+        out = workers(cfg)
+        if out:
+            print(out)
         return
     sys.exit(__doc__)
 
