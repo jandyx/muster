@@ -8,7 +8,7 @@ Why Muster is built the way it is. [How it works](how-it-works.md) draws the par
 2. **Evidence over claims.** A worker's "tests pass" is a claim. The runner records what changed (`changes.diff`), runs the done check itself (`check.txt`) and flags edited tests (`tests_touched`). A task that changed code counts as Done only when `review.md` approves that exact diff (`changes-sha256`), or the user overrides; a read-only task is done once a review covers it, whatever the verdict, since its report is the result.
 3. **Hard limits in code, judgment in the skill.** What must never happen is enforced by `muster.py`. What needs taste is written in `SKILL.md` for Claude to follow.
 4. **Files are the interface.** The runner and the pane share nothing but files in a task folder. Either side can be rewritten, restarted or inspected with `cat`.
-5. **Nothing irreversible by default.** Muster never commits, pushes, merges or deletes on its own. `clean` lists commands; the user runs them.
+5. **Nothing irreversible by default.** Muster never pushes or opens pull requests on its own, and Claude merges only reviewed, approved work into the local branch. It deletes only what is provably safe: `clean --apply`, which the skill runs after each merge, removes merged, clean task worktrees and merged `muster/*` branches, and a reusable slot worktree is switched to a new task only when it is clean and its work is merged. Everything else `clean` lists for the user to run.
 6. **No dependencies.** The runner is one Python file on the standard library, and prices ship with the plugin. Nothing is installed or fetched while tasks run.
 
 ## Who enforces what

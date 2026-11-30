@@ -1319,6 +1319,275 @@ class Clean(unittest.TestCase):
             self.assertTrue(done_wt.is_dir() and (runs / "20260101-0000-old").is_dir())  # nothing deleted
             self.assertIn("muster/old-merged", subprocess.run(["git", "-C", str(repo), "branch"], capture_output=True, text=True).stdout)
 
+    @staticmethod
+    def _init_repo(root):
+        import subprocess
+        repo = pathlib.Path(root, "repo")
+        repo.mkdir()
+        def g(*args, cwd=repo):
+            return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                  check=True, capture_output=True, text=True)
+        g("init", "-q", "-b", "main")
+        (repo / "a.txt").write_text("a\n")
+        g("add", ".")
+        g("commit", "-qm", "base")
+        return repo, g
+
+    def test_apply_removes_merged_and_rebased_and_keeps_unmerged_dirty_running_and_main(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            # 1. Direct merge worktree (ancestor of main)
+            merged_wt = pathlib.Path(d, "repo-merged")
+            g("worktree", "add", "-q", str(merged_wt), "-b", "muster/merged")
+            (merged_wt / "m.txt").write_text("m\n")
+            g("add", ".", cwd=merged_wt)
+            g("commit", "-qm", "merged work", cwd=merged_wt)
+            g("merge", "-q", "--no-ff", "muster/merged")
+            # 2. Rebased/cherry-picked worktree (patch-equivalent, not ancestor)
+            rebased_wt = pathlib.Path(d, "repo-rebased")
+            g("worktree", "add", "-q", str(rebased_wt), "-b", "muster/rebased")
+            (rebased_wt / "r.txt").write_text("r\n")
+            g("add", ".", cwd=rebased_wt)
+            g("commit", "-qm", "rebased work", cwd=rebased_wt)
+            (repo / "main-only.txt").write_text("x\n")
+            g("add", ".")
+            g("commit", "-qm", "advance main")
+            g("cherry-pick", "muster/rebased")
+            # 3. Unmerged worktree
+            unmerged_wt = pathlib.Path(d, "repo-unmerged")
+            g("worktree", "add", "-q", str(unmerged_wt), "-b", "muster/unmerged")
+            (unmerged_wt / "u.txt").write_text("u\n")
+            g("add", ".", cwd=unmerged_wt)
+            g("commit", "-qm", "unmerged work", cwd=unmerged_wt)
+            # 4. Dirty (untracked file) merged worktree
+            dirty_wt = pathlib.Path(d, "repo-dirty")
+            g("worktree", "add", "-q", str(dirty_wt), "-b", "muster/dirty")
+            (dirty_wt / "scratch.txt").write_text("untracked\n")
+            # 5. Active running task worktree (merged and clean, but live pid)
+            running_wt = pathlib.Path(d, "repo-running")
+            g("worktree", "add", "-q", str(running_wt), "-b", "muster/running")
+            # 6. Non-muster worktree and standalone branches
+            other_wt = pathlib.Path(d, "repo-other")
+            g("worktree", "add", "-q", str(other_wt), "-b", "feature/keep")
+            g("branch", "muster/old-merged", "main~1")
+            g("branch", "muster/old-unmerged", "muster/unmerged")
+            g("branch", "feature/also-keep", "main~1")
+
+            runs = pathlib.Path(d, "runs")
+            done_task = runs / "20260101-0000-done" / "task-a"
+            done_task.mkdir(parents=True)
+            (done_task / "status").write_text("done\n")
+            (done_task / "meta").write_text(f"cwd={repo}\n")
+            live_task = runs / "20261130-0000-live" / "task-live"
+            live_task.mkdir(parents=True)
+            (live_task / "status").write_text("running\n")
+            (live_task / "meta").write_text(f"cwd={running_wt}\npid={os.getpid()}\n")
+            other_task = runs / "20261130-0000-live" / "task-other"
+            other_task.mkdir(parents=True)
+            (other_task / "status").write_text("done\n")
+            (other_task / "meta").write_text(f"cwd={other_wt}\n")
+
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db"))}
+            out = M.clean(cfg, days=14, apply=True)
+
+            # Merged, rebased, and standalone merged muster/* branch are removed
+            self.assertFalse(merged_wt.exists())
+            self.assertFalse(rebased_wt.exists())
+            branches = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines())
+            self.assertNotIn("muster/merged", branches)
+            self.assertNotIn("muster/rebased", branches)
+            self.assertNotIn("muster/old-merged", branches)
+
+            # Unmerged, dirty, running, non-muster, main checkout, and run folders are kept
+            self.assertTrue(unmerged_wt.is_dir())
+            self.assertTrue(dirty_wt.is_dir())
+            self.assertTrue(running_wt.is_dir())
+            self.assertTrue(other_wt.is_dir())
+            self.assertTrue(repo.is_dir())
+            self.assertTrue(done_task.is_dir())
+            for kept_branch in ("main", "muster/unmerged", "muster/dirty", "muster/running",
+                                "muster/old-unmerged", "feature/keep", "feature/also-keep"):
+                self.assertIn(kept_branch, branches)
+
+            # Output reports removals and kept reasons
+            self.assertRegex(out, r"removed worktree .*repo-merged \[muster/merged\]")
+            self.assertRegex(out, r"removed branch muster/merged")
+            self.assertRegex(out, r"removed worktree .*repo-rebased \[muster/rebased\]")
+            self.assertRegex(out, r"removed branch muster/rebased")
+            self.assertRegex(out, r"removed branch muster/old-merged")
+            self.assertRegex(out, r"kept worktree .*repo-unmerged \[muster/unmerged\]: 1 commits not in main")
+            self.assertRegex(out, r"kept worktree .*repo-dirty \[muster/dirty\]: 1 uncommitted changes")
+            self.assertRegex(out, r"kept worktree .*repo-running \[muster/running\]: in use by a queued or running task")
+            self.assertRegex(out, r"kept worktree .*repo-other \[feature/keep\]: branch feature/keep is not muster/\*")
+            self.assertRegex(out, r"kept branch muster/old-unmerged: 1 commits not in main")
+
+    def test_ignored_build_output_is_reported_and_does_not_block_removal(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            (repo / ".gitignore").write_text("target/\n")
+            g("add", ".gitignore")
+            g("commit", "-qm", "ignore target")
+            wt = pathlib.Path(d, "repo-rust")
+            g("worktree", "add", "-q", str(wt), "-b", "muster/rust")
+            (wt / "lib.rs").write_text("fn main() {}\n")
+            g("add", "lib.rs", cwd=wt)
+            g("commit", "-qm", "add lib", cwd=wt)
+            g("merge", "-q", "--no-ff", "muster/rust")
+            # Write 2 MB of ignored build output under target/
+            target = wt / "target"
+            target.mkdir()
+            (target / "artifact.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+
+            runs = pathlib.Path(d, "runs")
+            t = runs / "20261130-0000-r" / "rust"
+            t.mkdir(parents=True)
+            (t / "status").write_text("done\n")
+            (t / "meta").write_text(f"cwd={wt}\n")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db"))}
+
+            listing = M.clean(cfg, days=14)
+            self.assertRegex(listing, r"worktree .*repo-rust \[muster/rust\]: merged, \d+ MB \(\d+ MB build\)")
+            self.assertTrue(wt.is_dir())  # dry-run deletes nothing
+
+            applied = M.clean(cfg, days=14, apply=True)
+            self.assertFalse(wt.exists())
+            branches = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines())
+            self.assertNotIn("muster/rust", branches)
+            self.assertRegex(applied, r"removed worktree .*repo-rust \[muster/rust\]")
+            self.assertRegex(applied, r"removed branch muster/rust")
+
+    def test_apply_only_touches_only_named_worktree_and_protects_main(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            wt1, wt2 = pathlib.Path(d, "repo-one"), pathlib.Path(d, "repo-two")
+            g("worktree", "add", "-q", str(wt1), "-b", "muster/one")
+            g("worktree", "add", "-q", str(wt2), "-b", "muster/two")
+            g("branch", "muster/standalone", "main")
+            runs = pathlib.Path(d, "runs")
+            runs.mkdir()
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db"))}
+
+            out = M.clean(cfg, days=14, apply=True, only=str(wt1))
+            self.assertFalse(wt1.exists())
+            self.assertTrue(wt2.is_dir())
+            branches = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines())
+            self.assertNotIn("muster/one", branches)
+            self.assertIn("muster/two", branches)
+            self.assertIn("muster/standalone", branches)
+            self.assertRegex(out, r"removed worktree .*repo-one \[muster/one\]")
+            self.assertNotIn("repo-two", out)
+            self.assertNotIn("muster/standalone", out)
+
+            # --only pointing at the main checkout never deletes it
+            main_out = M.clean(cfg, days=14, apply=True, only=str(repo))
+            self.assertTrue(repo.is_dir())
+            self.assertRegex(main_out, r"kept worktree .*: main checkout")
+
+            # CLI supports --apply --only and rejects --only without --apply
+            r_bad = Cli.run_cli(cfg, "clean", "--only", str(wt2))
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertTrue(wt2.is_dir())
+            r_ok = Cli.run_cli(cfg, "clean", "--apply", "--only", str(wt2))
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertFalse(wt2.exists())
+            self.assertIn("removed branch muster/two", r_ok.stdout)
+
+    def test_workers_prints_disk_warning_below_threshold(self):
+        from collections import namedtuple
+        Usage = namedtuple("usage", "total used free")
+        gib = 1024 ** 3
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {"runsDir": d, "workers": {"alpha": {"type": "claude", "command": "x"}}}
+
+            # Plenty of space (>= 10% and >= 20 GiB): no disk line
+            ok = M.workers(cfg, disk_usage=lambda _: Usage(500 * gib, 400 * gib, 100 * gib))
+            self.assertNotIn("disk:", ok)
+
+            # Boundary (exactly 10% and 20 GiB): not under either threshold
+            edge = M.workers(cfg, disk_usage=lambda _: Usage(200 * gib, 180 * gib, 20 * gib))
+            self.assertNotIn("disk:", edge)
+
+            # Under 20 GiB free (even with >= 10% free)
+            low_gib = M.workers(cfg, disk_usage=lambda _: Usage(100 * gib, 85 * gib, 15 * gib))
+            self.assertIn("disk: 15.0 GiB free (15%) — run `muster.py clean`", low_gib)
+
+            # Under 10% free (even with >= 20 GiB free)
+            low_pct = M.workers(cfg, disk_usage=lambda _: Usage(1000 * gib, 950 * gib, 50 * gib))
+            self.assertIn("disk: 50.0 GiB free (5%) — run `muster.py clean`", low_pct)
+
+    def test_apply_accepts_local_branch_ahead_of_origin(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            origin = pathlib.Path(d, "origin.git")
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            repo, g = self._init_repo(d)
+            g("remote", "add", "origin", str(origin))
+            g("push", "-q", "-u", "origin", "main")
+            g("remote", "set-head", "origin", "main")
+            self.assertEqual(M.trunk_of(str(repo)), "origin/main")
+
+            # Merged into local main (not pushed to origin/main)
+            merged_wt = pathlib.Path(d, "repo-x")
+            g("worktree", "add", "-q", str(merged_wt), "-b", "muster/x")
+            (merged_wt / "x.txt").write_text("x\n")
+            g("add", ".", cwd=merged_wt)
+            g("commit", "-qm", "work x", cwd=merged_wt)
+            g("merge", "-q", "--no-ff", "muster/x")
+
+            # Unmerged worktree and standalone branches (one merged into local main, one unmerged)
+            open_wt = pathlib.Path(d, "repo-open")
+            g("worktree", "add", "-q", str(open_wt), "-b", "muster/open")
+            (open_wt / "o.txt").write_text("o\n")
+            g("add", ".", cwd=open_wt)
+            g("commit", "-qm", "work open", cwd=open_wt)
+            g("branch", "muster/local-merged", "main")
+            g("branch", "muster/local-open", "muster/open")
+
+            runs = pathlib.Path(d, "runs")
+            t = runs / "20261130-0000-r" / "task-x"
+            t.mkdir(parents=True)
+            (t / "status").write_text("done\n")
+            (t / "meta").write_text(f"cwd={merged_wt}\nmain_repo={repo}\n")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db"))}
+
+            # Listing without --apply keeps origin/main as the trunk and deletes nothing
+            listing = M.clean(cfg, days=14)
+            self.assertRegex(listing, r"worktree .*repo-x \[muster/x\]: 1 commits not in origin/main")
+            self.assertTrue(merged_wt.is_dir())
+
+            # --apply --only removes the locally merged worktree and its branch
+            out_only = M.clean(cfg, days=14, apply=True, only=str(merged_wt))
+            self.assertFalse(merged_wt.exists())
+            branches = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines())
+            self.assertNotIn("muster/x", branches)
+            self.assertRegex(out_only, r"removed worktree .*repo-x \[muster/x\]")
+            self.assertRegex(out_only, r"removed branch muster/x")
+            self.assertTrue(open_wt.is_dir())
+            self.assertIn("muster/local-merged", branches)
+
+            # --apply without --only removes locally merged standalone branch and keeps unmerged items (naming main)
+            out_all = M.clean(cfg, days=14, apply=True)
+            branches = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines())
+            self.assertNotIn("muster/local-merged", branches)
+            self.assertIn("muster/open", branches)
+            self.assertIn("muster/local-open", branches)
+            self.assertTrue(open_wt.is_dir())
+            self.assertRegex(out_all, r"removed branch muster/local-merged")
+            self.assertRegex(out_all, r"kept worktree .*repo-open \[muster/open\]: 1 commits not in main")
+            self.assertRegex(out_all, r"kept branch muster/local-open: 1 commits not in main")
+
+            # Detached main checkout skips the local-branch check and checks origin/main only
+            local_only_wt = pathlib.Path(d, "repo-local")
+            g("worktree", "add", "-q", str(local_only_wt), "-b", "muster/local", "main")
+            g("checkout", "-q", "--detach", "main")
+            out_detached = M.clean(cfg, days=14, apply=True, only=str(local_only_wt))
+            self.assertTrue(local_only_wt.is_dir())
+            self.assertRegex(out_detached, r"kept worktree .*repo-local \[muster/local\]: \d+ commits not in origin/main")
+
 
 class Cli(unittest.TestCase):
     @staticmethod
@@ -3076,3 +3345,406 @@ class Events(unittest.TestCase):
             fin = self.read_events(events, "run/long-err")[-1]
             self.assertEqual(fin["event"], "finished")
             self.assertEqual(len(fin["error"]), 300)
+
+
+class Worktree(unittest.TestCase):
+    @staticmethod
+    def _init_repo(root):
+        repo, g = Clean._init_repo(root)
+        (repo / ".gitignore").write_text("target/\n")
+        g("add", ".gitignore")
+        g("commit", "-qm", "ignore target")
+        return repo, g
+
+    def test_first_call_creates_slot_1_and_second_creates_slot_2_while_leased(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            base_sha = g("rev-parse", "HEAD").stdout.strip()
+            (repo / "second.txt").write_text("2\n")
+            g("add", "second.txt")
+            g("commit", "-qm", "second")
+            head_sha = g("rev-parse", "HEAD").stdout.strip()
+
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db")),
+                   "workers": {"w": {"type": "claude", "command": sys.executable}}}
+
+            r1 = Cli.run_cli(cfg, "worktree", str(repo), "task-a")
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            slot1 = pathlib.Path(r1.stdout.strip())
+            self.assertEqual(slot1, pathlib.Path(d, "repo-muster-1"))
+            self.assertTrue(slot1.is_dir())
+            self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot1).stdout.strip(), "muster/task-a")
+            self.assertEqual(g("rev-parse", "HEAD", cwd=slot1).stdout.strip(), head_sha)
+            lease1 = json.loads((runs / ".slots" / "repo-muster-1").read_text())
+            self.assertEqual(lease1["task"], "task-a")
+            self.assertIsInstance(lease1["time"], (int, float))
+
+            # Second call while slot 1 is leased creates slot 2, honoring --base REF.
+            r2 = Cli.run_cli(cfg, "worktree", str(repo), "task-b", "--base", base_sha)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            slot2 = pathlib.Path(r2.stdout.strip())
+            self.assertEqual(slot2, pathlib.Path(d, "repo-muster-2"))
+            self.assertTrue(slot2.is_dir())
+            self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot2).stdout.strip(), "muster/task-b")
+            self.assertEqual(g("rev-parse", "HEAD", cwd=slot2).stdout.strip(), base_sha)
+
+    def test_reuse_slot_deletes_merged_branch_and_keeps_ignored_build_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db")), "slots": 2}
+            t0 = 1_700_000_000.0
+
+            code, out = M.worktree(cfg, str(repo), "first", now_fn=lambda: t0)
+            self.assertEqual(code, 0, out)
+            slot1 = pathlib.Path(out)
+            self.assertEqual(slot1.name, "repo-muster-1")
+
+            # Do work on slot 1, leave ignored build output under target/, and merge into main.
+            (slot1 / "feat.txt").write_text("feat\n")
+            g("add", "feat.txt", cwd=slot1)
+            g("commit", "-qm", "feat", cwd=slot1)
+            g("merge", "-q", "--no-ff", "muster/first")
+            marker = slot1 / "target" / "marker"
+            marker.parent.mkdir()
+            marker.write_text("keep-me\n")
+
+            # After the 30-minute lease expires, the next call reuses slot 1.
+            code2, out2 = M.worktree(cfg, str(repo), "second", now_fn=lambda: t0 + 31 * 60)
+            self.assertEqual(code2, 0, out2)
+            self.assertEqual(pathlib.Path(out2), slot1)
+            self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot1).stdout.strip(), "muster/second")
+            branches = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines())
+            self.assertNotIn("muster/first", branches)
+            self.assertIn("muster/second", branches)
+            self.assertTrue(marker.is_file())
+            self.assertEqual(marker.read_text(), "keep-me\n")
+
+            # Once a task dir for "second" finishes (done), its status supersedes the live lease immediately.
+            task_dir = runs / "20261130-0000-r" / "second"
+            task_dir.mkdir(parents=True)
+            (task_dir / "meta").write_text(f"cwd={slot1}\n")
+            (task_dir / "status").write_text("done\n")
+            code3, out3 = M.worktree(cfg, str(repo), "third", now_fn=lambda: t0 + 31 * 60 + 5)
+            self.assertEqual(code3, 0, out3)
+            self.assertEqual(pathlib.Path(out3), slot1)
+            self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot1).stdout.strip(), "muster/third")
+            branches = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines())
+            self.assertNotIn("muster/second", branches)
+            self.assertTrue(marker.is_file())
+
+            # A stale finished task dir ("second") must NOT cancel the new lease for "third".
+            code4, out4 = M.worktree(cfg, str(repo), "fourth", now_fn=lambda: t0 + 31 * 60 + 10)
+            self.assertEqual(code4, 0, out4)
+            self.assertEqual(pathlib.Path(out4).name, "repo-muster-2")
+
+    def test_skips_dirty_unmerged_running_and_leased_slots_and_exits_4_when_full(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db")),
+                   "slots": 4, "workers": {"w": {"type": "claude", "command": sys.executable}}}
+            t0 = 1_700_000_000.0
+
+            # Allocate all 4 slots.
+            slots = []
+            for i in range(1, 5):
+                code, path = M.worktree(cfg, str(repo), f"t{i}", now_fn=lambda: t0)
+                self.assertEqual(code, 0, path)
+                slots.append(pathlib.Path(path))
+
+            # Slot 1: dirty (untracked non-ignored file), expired lease.
+            (slots[0] / "scratch.txt").write_text("dirty\n")
+            # Slot 2: unmerged commit, expired lease.
+            (slots[1] / "unmerged.txt").write_text("u\n")
+            g("add", "unmerged.txt", cwd=slots[1])
+            g("commit", "-qm", "unmerged work", cwd=slots[1])
+            # Slot 3: running task (live pid), expired lease.
+            live_task = runs / "20261130-0000-r" / "t3"
+            live_task.mkdir(parents=True)
+            (live_task / "meta").write_text(f"cwd={slots[2]}\npid={os.getpid()}\n")
+            (live_task / "status").write_text("running\n")
+            # Slot 4: still holds a fresh live lease (renewed at t0 + 25m).
+            (runs / ".slots" / "repo-muster-4").write_text(
+                json.dumps({"task": "t4", "time": t0 + 25 * 60, "cwd": str(slots[3])}))
+
+            # At t0 + 31m: slots 1-3 have expired leases (blocked by dirty/unmerged/running), slot 4 is leased.
+            code, err = M.worktree(cfg, str(repo), "t5", now_fn=lambda: t0 + 31 * 60)
+            self.assertEqual(code, 4)
+            for name in ("repo-muster-1", "repo-muster-2", "repo-muster-3", "repo-muster-4"):
+                self.assertIn(name, err)
+            self.assertIn("dirty", err)
+            self.assertIn("unmerged", err)
+            self.assertIn("queued or running", err)
+            self.assertIn("leased", err)
+
+            # Also verify exit code 4 on stderr via CLI when all slots are busy.
+            (runs / ".slots" / "repo-muster-4").write_text(
+                json.dumps({"task": "t4", "time": time.time(), "cwd": str(slots[3])}))
+            for n in (1, 2, 3):
+                (runs / ".slots" / f"repo-muster-{n}").write_text(
+                    json.dumps({"task": f"t{n}", "time": time.time() - 3600, "cwd": str(slots[n - 1])}))
+            r = Cli.run_cli(cfg, "worktree", str(repo), "t6")
+            self.assertEqual(r.returncode, 4)
+            self.assertEqual(r.stdout, "")
+            for name in ("repo-muster-1", "repo-muster-2", "repo-muster-3", "repo-muster-4"):
+                self.assertIn(name, r.stderr)
+
+            # Once slot 4's lease expires, it is picked while slots 1-3 are still skipped.
+            code_ok, picked = M.worktree(cfg, str(repo), "t7", now_fn=lambda: time.time() + 31 * 60)
+            self.assertEqual(code_ok, 0, picked)
+            self.assertEqual(pathlib.Path(picked), slots[3])
+
+    def test_concurrent_calls_never_return_the_same_slot(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, _ = self._init_repo(d)
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db")),
+                   "slots": 4, "workers": {"w": {"type": "claude", "command": sys.executable}}}
+
+            # Concurrent threads
+            barrier = threading.Barrier(2)
+            results = []
+            lock = threading.Lock()
+
+            def worker(tid):
+                barrier.wait()
+                res = M.worktree(cfg, str(repo), tid)
+                with lock:
+                    results.append(res)
+
+            threads = [threading.Thread(target=worker, args=(f"th-{i}",)) for i in range(2)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=30)
+            self.assertEqual(len(results), 2)
+            self.assertEqual([c for c, _ in results], [0, 0], results)
+            thread_paths = {p for _, p in results}
+            self.assertEqual(len(thread_paths), 2, results)
+
+            # Concurrent subprocesses
+            import subprocess
+            cfg_path = pathlib.Path(d, "config.json")
+            cfg_path.write_text(json.dumps(cfg))
+            env = dict(os.environ, MUSTER_CONFIG=str(cfg_path))
+            procs = [subprocess.Popen([sys.executable, str(ROOT / "skills/muster/muster.py"),
+                                       "worktree", str(repo), f"sub-{i}"],
+                                      env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                     for i in range(2)]
+            sub_out = [p.communicate(timeout=30) for p in procs]
+            self.assertEqual([p.returncode for p in procs], [0, 0], sub_out)
+            sub_paths = {out.strip() for out, _ in sub_out}
+            self.assertEqual(len(sub_paths), 2, sub_out)
+            self.assertTrue(thread_paths.isdisjoint(sub_paths))
+            self.assertEqual({pathlib.Path(p).name for p in thread_paths | sub_paths},
+                             {f"repo-muster-{i}" for i in range(1, 5)})
+
+    def test_clean_keeps_slots_and_lists_states_with_build_size(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db")), "slots": 4}
+            now_ts = time.time()
+
+            # Create 4 slots: free (with 2 MB build output), busy (leased), dirty, unmerged.
+            slots = []
+            for i in range(1, 5):
+                code, path = M.worktree(cfg, str(repo), f"s{i}", now_fn=lambda: now_ts)
+                self.assertEqual(code, 0, path)
+                slots.append(pathlib.Path(path))
+
+            # Expire leases for slots 1, 3, 4; keep slot 2 leased (busy).
+            for n in (1, 3, 4):
+                (runs / ".slots" / f"repo-muster-{n}").write_text(
+                    json.dumps({"task": f"s{n}", "time": now_ts - 3600, "cwd": str(slots[n - 1])}))
+            # Slot 1: free, with 2 MB ignored build output.
+            target = slots[0] / "target"
+            target.mkdir()
+            (target / "artifact.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+            # Slot 3: dirty.
+            (slots[2] / "untracked.txt").write_text("x\n")
+            # Slot 4: unmerged.
+            (slots[3] / "u.txt").write_text("u\n")
+            g("add", "u.txt", cwd=slots[3])
+            g("commit", "-qm", "unmerged", cwd=slots[3])
+            # Also add a non-slot merged worktree so we confirm clean --apply still removes non-slot ones.
+            non_slot = pathlib.Path(d, "repo-oneoff")
+            g("worktree", "add", "-q", str(non_slot), "-b", "muster/oneoff")
+
+            listing = M.clean(cfg, days=14)
+            self.assertNotIn(".slots", listing)
+            self.assertRegex(listing, r"slot .*repo-muster-1 \[muster/s1\]: free, \d+ MB \(\d+ MB build\)")
+            self.assertRegex(listing, r"slot .*repo-muster-2 \[muster/s2\]: busy \(leased by s2\)")
+            self.assertRegex(listing, r"slot .*repo-muster-3 \[muster/s3\]: dirty \(1 uncommitted changes\)")
+            self.assertRegex(listing, r"slot .*repo-muster-4 \[muster/s4\]: unmerged \(1 commits not in main\)")
+
+            # clean --apply removes the non-slot worktree and keeps every slot worktree.
+            applied = M.clean(cfg, days=14, apply=True)
+            self.assertFalse(non_slot.exists())
+            for s in slots:
+                self.assertTrue(s.is_dir(), f"slot {s} must never be removed by clean --apply")
+            self.assertTrue((target / "artifact.bin").is_file())
+            self.assertRegex(applied, r"kept slot .*repo-muster-1 \[muster/s1\]: free, \d+ MB build")
+            self.assertRegex(applied, r"kept slot .*repo-muster-2 \[muster/s2\]: busy")
+            self.assertRegex(applied, r"kept slot .*repo-muster-3 \[muster/s3\]: dirty")
+            self.assertRegex(applied, r"kept slot .*repo-muster-4 \[muster/s4\]: unmerged")
+            self.assertRegex(applied, r"removed worktree .*repo-oneoff \[muster/oneoff\]")
+
+            # Even clean --apply --only <slot> never removes a slot.
+            only_out = M.clean(cfg, days=14, apply=True, only=str(slots[0]))
+            self.assertTrue(slots[0].is_dir())
+            self.assertRegex(only_out, r"kept slot .*repo-muster-1 \[muster/s1\]: free")
+
+    def test_doctor_validates_slots(self):
+        base = {"workers": {"c": {"type": "claude", "command": sys.executable}},
+                "routing": [{"match": "*", "workers": ["c"]}]}
+        for good in (1, 3, 10):
+            self.assertEqual(M.doctor({**base, "slots": good}), [], good)
+        for bad in (0, -1, -5, True, False, 1.5, "3", None, [3]):
+            probs = "\n".join(M.doctor({**base, "slots": bad}))
+            self.assertIn("slots:", probs, repr(bad))
+
+    @classmethod
+    def _init_repo_with_origin(cls, root):
+        import subprocess
+        origin = pathlib.Path(root, "origin.git")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+        repo, g = cls._init_repo(root)
+        g("remote", "add", "origin", str(origin))
+        g("push", "-q", "-u", "origin", "main")
+        g("remote", "set-head", "origin", "main")
+        return repo, g
+
+    def test_reuses_slot_merged_into_local_branch_ahead_of_origin(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo_with_origin(d)
+            self.assertEqual(M.trunk_of(str(repo)), "origin/main")
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db")), "slots": 1}
+            t0 = 1_700_000_000.0
+
+            code1, out1 = M.worktree(cfg, str(repo), "first", now_fn=lambda: t0)
+            self.assertEqual(code1, 0, out1)
+            slot1 = pathlib.Path(out1)
+            self.assertEqual(slot1.name, "repo-muster-1")
+
+            # Commit work on slot 1 and merge into local main (ahead of origin/main, not pushed).
+            (slot1 / "feat.txt").write_text("feat\n")
+            g("add", "feat.txt", cwd=slot1)
+            g("commit", "-qm", "feat", cwd=slot1)
+            g("merge", "-q", "--no-ff", "muster/first")
+            self.assertGreater(M.unmerged(str(repo), "origin/main", "muster/first"), 0)
+
+            # Next call reuses slot 1 and deletes the old merged branch.
+            code2, out2 = M.worktree(cfg, str(repo), "second", now_fn=lambda: t0 + 31 * 60)
+            self.assertEqual(code2, 0, out2)
+            self.assertEqual(pathlib.Path(out2), slot1)
+            self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot1).stdout.strip(), "muster/second")
+            branches = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines())
+            self.assertNotIn("muster/first", branches)
+            self.assertIn("muster/second", branches)
+
+    def test_refuses_existing_unmerged_branch_and_allows_merged_branch(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo_with_origin(d)
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db")),
+                   "slots": 2, "workers": {"w": {"type": "claude", "command": sys.executable}}}
+            t0 = 1_700_000_000.0
+
+            # Create an existing unmerged muster/keep branch that is not checked out anywhere.
+            g("checkout", "-q", "-b", "muster/keep")
+            (repo / "keep.txt").write_text("keep\n")
+            g("add", "keep.txt")
+            g("commit", "-qm", "keep work")
+            keep_sha = g("rev-parse", "HEAD").stdout.strip()
+            g("checkout", "-q", "main")
+
+            # New-slot path: exits 2 via CLI, does not create a slot, and keeps the branch commit.
+            r = Cli.run_cli(cfg, "worktree", str(repo), "keep")
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("muster: branch muster/keep exists with unmerged commits", r.stderr)
+            self.assertEqual(g("rev-parse", "refs/heads/muster/keep").stdout.strip(), keep_sha)
+            self.assertFalse(pathlib.Path(d, "repo-muster-1").exists())
+
+            # Existing-slot path: also refuses and leaves both the slot and branch untouched.
+            code1, out1 = M.worktree(cfg, str(repo), "prev", now_fn=lambda: t0)
+            self.assertEqual(code1, 0, out1)
+            slot1 = pathlib.Path(out1)
+            code_bad, err_bad = M.worktree(cfg, str(repo), "keep", now_fn=lambda: t0 + 31 * 60)
+            self.assertEqual(code_bad, 2)
+            self.assertEqual(err_bad, "muster: branch muster/keep exists with unmerged commits")
+            self.assertEqual(g("rev-parse", "refs/heads/muster/keep").stdout.strip(), keep_sha)
+            self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot1).stdout.strip(), "muster/prev")
+
+            # Once merged into local main (ahead of origin/main), resetting muster/keep is allowed.
+            g("merge", "-q", "--no-ff", "muster/keep")
+            (repo / "after.txt").write_text("after\n")
+            g("add", "after.txt")
+            g("commit", "-qm", "after merge")
+            new_head = g("rev-parse", "HEAD").stdout.strip()
+
+            code_ok, out_ok = M.worktree(cfg, str(repo), "keep", now_fn=lambda: t0 + 31 * 60)
+            self.assertEqual(code_ok, 0, out_ok)
+            self.assertEqual(pathlib.Path(out_ok), slot1)
+            self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot1).stdout.strip(), "muster/keep")
+            self.assertEqual(g("rev-parse", "HEAD", cwd=slot1).stdout.strip(), new_head)
+
+    def test_detached_slot_skips_unmerged_and_reuses_merged(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo_with_origin(d)
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db")), "slots": 2}
+            t0 = 1_700_000_000.0
+
+            code1, out1 = M.worktree(cfg, str(repo), "first", now_fn=lambda: t0)
+            self.assertEqual(code1, 0, out1)
+            slot1 = pathlib.Path(out1)
+
+            # Detach slot 1 and add an unmerged commit on it.
+            g("checkout", "-q", "--detach", "HEAD", cwd=slot1)
+            (slot1 / "orphan.txt").write_text("orphan\n")
+            g("add", "orphan.txt", cwd=slot1)
+            g("commit", "-qm", "detached work", cwd=slot1)
+            detached_sha = g("rev-parse", "HEAD", cwd=slot1).stdout.strip()
+
+            # After lease expires, slot 1 is skipped as unmerged so slot 2 is allocated instead.
+            code2, out2 = M.worktree(cfg, str(repo), "second", now_fn=lambda: t0 + 31 * 60)
+            self.assertEqual(code2, 0, out2)
+            slot2 = pathlib.Path(out2)
+            self.assertEqual(slot2.name, "repo-muster-2")
+            self.assertEqual(g("rev-parse", "HEAD", cwd=slot1).stdout.strip(), detached_sha)
+
+            # With slot 2 leased and slot 1 detached+unmerged, the pool is full and reports slot 1 unmerged.
+            code_full, err_full = M.worktree(cfg, str(repo), "third", now_fn=lambda: t0 + 31 * 60 + 5)
+            self.assertEqual(code_full, 4)
+            self.assertRegex(err_full, r"repo-muster-1: unmerged \(1 commits not in main\)")
+
+            # Cherry-pick the detached commit into local main (ahead of origin/main); slot 1 is now merged and reused.
+            (repo / "advance.txt").write_text("a\n")
+            g("add", "advance.txt")
+            g("commit", "-qm", "advance local main")
+            g("cherry-pick", detached_sha)
+            code3, out3 = M.worktree(cfg, str(repo), "third", now_fn=lambda: t0 + 31 * 60 + 10)
+            self.assertEqual(code3, 0, out3)
+            self.assertEqual(pathlib.Path(out3), slot1)
+            self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot1).stdout.strip(), "muster/third")
+
+            # A detached slot at a merged ancestor commit (origin/main) is also reused.
+            g("checkout", "-q", "--detach", "origin/main", cwd=slot1)
+            code4, out4 = M.worktree(cfg, str(repo), "fourth", now_fn=lambda: t0 + 65 * 60)
+            self.assertEqual(code4, 0, out4)
+            self.assertEqual(pathlib.Path(out4), slot1)
+            self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot1).stdout.strip(), "muster/fourth")
+
