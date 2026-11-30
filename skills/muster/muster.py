@@ -17,13 +17,16 @@
     muster.py watch <run-dir> [--stall-min N] wait until every task has finished or a running worker's log has been
                                               silent for N minutes (default 10), and say which; stops nothing
     muster.py usage <task-dir>                (re)compute <task-dir>/usage for a finished task
-    muster.py clean [--days N]                list what could be removed (runs untouched for N days, default 14;
-                                              task worktrees; muster/* branches) with the command for each; deletes
-                                              nothing
+    muster.py clean [--days N]                write settled work to the stats ledger, then list what could be
+                                              removed (runs untouched for N days, default 14; task worktrees;
+                                              muster/* branches) with the command for each; deletes nothing
     muster.py stats [--days N] [--since D] [--until D] [--by FIELDS | --json]
                                               group work by repo, type, tier, worker or model; filter by run
                                               folder age and first attempt's start date or time. Use --json
-                                              for the stats screen's view model. Reads only.
+                                              for the stats screen's view model. Reads the ledger
+                                              (~/.muster/ledger.db, config `ledger`) so stats outlive deleted
+                                              runs; `stats --json`, `stats --by` with `repo`, and `clean` write
+                                              settled work to it.
     muster.py workers                         list configured workers and their Codex quota
     muster.py detect                          JSON: Codex homes and claude-like CLIs found on this machine
     muster.py doctor                          check the config; exit 1 when something is wrong
@@ -43,6 +46,7 @@ import re
 import shutil
 import shlex
 import signal
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -682,7 +686,7 @@ def detect():
             "config_exists": os.path.isfile(CONFIG)}
 
 
-KEYS = {"": {"runsDir", "workers", "routing", "only", "caps", "tiers", "preamble"},
+KEYS = {"": {"runsDir", "ledger", "workers", "routing", "only", "caps", "tiers", "preamble"},
         "worker": {"type", "command", "args", "codexHome", "billing", "role"},
         "route": {"match", "workers", "preamble", "tiers"}}
 
@@ -701,8 +705,20 @@ def doctor(cfg):
                 probs.append(f"{where}{k}: unknown key (expected one of {', '.join(sorted(KEYS[kind]))})")
 
     unknown("", cfg, "")
-    if not isinstance(cfg.get("runsDir", ""), str):
+    runs_ok = isinstance(cfg.get("runsDir", ""), str)
+    if not runs_ok:
         probs.append("runsDir: expected a path string")
+    ledger_ok = "ledger" not in cfg or (isinstance(cfg["ledger"], str) and bool(cfg["ledger"].strip()))
+    if not ledger_ok:
+        probs.append("ledger: expected a path string")
+    if runs_ok and ledger_ok:
+        runs_real = os.path.realpath(expand(cfg.get("runsDir") or "~/.muster/runs"))
+        ledger_real = os.path.realpath(expand(cfg.get("ledger") or DEFAULT_LEDGER))
+        try:
+            if os.path.commonpath([runs_real, ledger_real]) == runs_real:
+                probs.append(f"ledger: {ledger_real} must not sit inside runsDir ({runs_real})")
+        except ValueError:
+            pass
     workers = cfg.get("workers") or {}
     if not isinstance(workers, dict):
         probs.append("workers: expected an object of name -> worker")
@@ -865,9 +881,13 @@ def unmerged(repo, trunk, branch):
 
 def clean(cfg, days=14):
     """What could be removed: runs untouched for `days`, task worktrees and muster/* branches, each with the command
-    that would remove it. Deletes nothing; the user picks."""
+    that would remove it. Writes settled work to the stats ledger first. Deletes nothing; the user picks."""
+    ledger_errors = []
+    stats_records(cfg, ledger_errors=ledger_errors)
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
     cutoff, lines = time.time() - days * 86400, []
+    if ledger_errors:
+        lines.append(f"Warning: could not update stats ledger ({ledger_errors[0]}).")
     old, total, repos, task_cwds = [], 0, {}, set()
     for name in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
         d = os.path.join(runs, name)
@@ -1001,7 +1021,85 @@ def stats_billing(kinds):
     return "mixed" if kinds else "-"
 
 
-def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True):
+LEDGER_SCHEMA = 1
+DEFAULT_LEDGER = "~/.muster/ledger.db"
+LEDGER_TABLE = """
+CREATE TABLE IF NOT EXISTS pieces (
+  key     TEXT PRIMARY KEY,
+  run     TEXT NOT NULL,
+  started TEXT,
+  schema  INTEGER NOT NULL,
+  data    TEXT NOT NULL,
+  updated TEXT NOT NULL
+)
+"""
+RECORD_DEFAULTS = {
+    "tier": "-", "worker": "-", "type": "-", "model": "-", "repo": "-",
+    "started": None, "settled": False, "accepted": False, "open": False, "first_pass": False,
+    "attempts": 0, "outside_failures": 0, "needs_fixes": False, "claude_fixed": False,
+    "blocked": False, "check_failed": False, "tokens_in": 0, "tokens_out": 0,
+    "lines_added": 0, "lines_removed": 0, "usd": None, "attempt_costs": [],
+    "priced_partially": False, "minutes": None, "billing": "-",
+}
+
+
+def ledger_path(cfg):
+    raw = DEFAULT_LEDGER if "ledger" not in cfg else cfg["ledger"]
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"expected a path string, got {raw!r}")
+    return expand(raw)
+
+
+def open_ledger(path, *, create=True):
+    if create:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        if create:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute(LEDGER_TABLE)
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+def stats_when(value):
+    try:
+        return datetime.datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def run_in_days(run, days, today):
+    if days is None:
+        return True
+    hit = re.match(r"(\d{8})", run)
+    try:
+        date = datetime.datetime.strptime(hit[1], "%Y%m%d").date() if hit else None
+    except ValueError:
+        date = None
+    return date is not None and (today - date).days < days
+
+
+def decode_ledger_row(data_text, schema):
+    row = json.loads(data_text)
+    if not isinstance(row, dict):
+        raise ValueError("ledger row is not a JSON object")
+    row.pop("_attempts", None)
+    if row.get("legacy") is True:
+        return None
+    if schema != LEDGER_SCHEMA:
+        row = {k: (list(v) if isinstance(v, list) else v) if k not in row else row[k]
+               for k, v in RECORD_DEFAULTS.items()}
+    row["started"] = stats_when(row.get("started"))
+    return row
+
+
+def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True, ledger_errors=None):
     """Read one record per piece of work and count pieces that predate reviews.
     Attempts of one piece of work are joined as the pane joins them (`retry_of`, then `x`/`x-r2` naming)."""
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
@@ -1012,12 +1110,6 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True)
             return read_text(path)
         except OSError:
             return ""
-
-    def when(value):
-        try:
-            return datetime.datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
-        except (TypeError, ValueError):
-            return None
 
     def number(value):
         try:
@@ -1030,14 +1122,6 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True)
         d = os.path.join(runs, run)
         if not os.path.isdir(d):
             continue
-        if days is not None:
-            hit = re.match(r"(\d{8})", run)
-            try:
-                date = datetime.datetime.strptime(hit[1], "%Y%m%d").date() if hit else None
-            except ValueError:
-                date = None
-            if date is None or (today - date).days >= days:
-                continue
         for tid in sorted(os.listdir(d)):
             t = os.path.join(d, tid)
             if not os.path.isdir(t):
@@ -1050,108 +1134,208 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True)
                 "key": key, "id": tid, "run": run, "meta": meta, "status": status,
                 "usage": usage if isinstance(usage, dict) else None,
                 "review": text(os.path.join(t, "review.md")),
-                "started": when(meta.get("started")), "finished": when(meta.get("finished")),
+                "started": stats_when(meta.get("started")), "finished": stats_when(meta.get("finished")),
                 # A canceled attempt or one that never started is not part of the record.
                 "counted": not status.startswith("canceled") and bool(meta.get("started")),
             }
 
-    def trace(a, seen):
-        parent = attempts.get(a["meta"].get("retry_of", ""))
-        if parent and parent["key"] not in seen:  # `seen` stops a hand-edited retry_of loop
-            work, rnd = trace(parent, seen | {parent["key"]})
-            return work, rnd + 1
-        hit = re.match(r"^(.*)-r(\d+)$", a["id"])
-        return f"{a['run']}/{hit[1] if hit else a['id']}", int(hit[2]) if hit else 1
+    path = cfg.get("ledger", DEFAULT_LEDGER)
 
-    works = {}
-    for a in attempts.values():
-        work, a["round"] = trace(a, {a["key"]})
-        works.setdefault(work, []).append(a)
+    def ledger_fail(err):
+        msg = f"muster: ledger {path}: {err}"
+        if ledger_errors is not None:
+            ledger_errors.append(msg)
+        else:
+            print(msg, file=sys.stderr)
 
-    def last_verdict(a):
-        verdicts = VERDICT.findall(a["review"])
-        return (verdicts[-1] if verdicts else "").lower()
+    conn = None
+    ledger_rows = []
+    ledger_attempts = {}
+    owner = {}
+    try:
+        try:
+            path = ledger_path(cfg)
+            if resolve_repos or os.path.exists(path):
+                conn = open_ledger(path, create=resolve_repos)
+                rows = conn.execute("SELECT key, run, started, schema, data FROM pieces ORDER BY key").fetchall()
+                parsed_attempts = {}
+                parsed_owner = {}
+                for key, _, _, _, row_data in rows:
+                    obj = json.loads(row_data)
+                    if not isinstance(obj, dict):
+                        raise ValueError("ledger row is not a JSON object")
+                    att = obj.get("_attempts")
+                    att = [k for k in att if isinstance(k, str) and k] if isinstance(att, list) else []
+                    parsed_attempts[key] = att
+                    for ak in att:
+                        parsed_owner[ak] = key
+                ledger_rows = rows
+                ledger_attempts = parsed_attempts
+                owner = parsed_owner
+        except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+            if conn is not None:
+                conn.close()
+                conn = None
+            ledger_fail(e)
 
-    def accepted(a):
-        # The pane's rules: the last Verdict line counts, and only when review.md names the current diff.
-        if a["status"] != "done" or "changes" not in a["meta"]:
-            return False
-        verdict = last_verdict(a)
-        m = a["meta"]
-        covers = not m.get("changes_sha256") or m["changes_sha256"] in a["review"]
-        fixes = verdict == "needs fixes" and covers
-        return (verdict in ("approved", "user override") and covers) or \
-            (fixes and (m.get("changes") or "").startswith("0 files"))
+        def trace(a, seen):
+            retry_of = a["meta"].get("retry_of", "")
+            parent = attempts.get(retry_of)
+            if parent and parent["key"] not in seen:  # `seen` stops a hand-edited retry_of loop
+                work, rnd = trace(parent, seen | {parent["key"]})
+                return work, rnd + 1
+            if not parent and retry_of in owner:
+                return owner[retry_of], 2
+            hit = re.match(r"^(.*)-r(\d+)$", a["id"])
+            return f"{a['run']}/{hit[1] if hit else a['id']}", int(hit[2]) if hit else 1
 
-    if resolve_repos:
-        resolve_stats_repos(attempts.values())
-    records = []
-    legacy = 0
-    for items in works.values():
-        counted = [a for a in items if a["counted"]]
-        if not counted:
-            continue
-        first = min(counted, key=lambda a: (a["started"] or datetime.datetime.min, a["round"]))
-        started = first["started"]
-        if since and (started is None or started < since):
-            continue
-        if until and (started is None or started >= until):
-            continue
-        newest = max(counted, key=lambda a: (a["round"], a["started"] or datetime.datetime.min))
-        if newest["status"] == "done" and "changes" not in newest["meta"]:
-            legacy += 1
-            continue
-        meta = first["meta"]
-        fields = {field: meta.get(field) for field in ("tier", "worker", "type", "model")}
-        fields["repo"] = first.get("repo_name")
-        if not fields["model"]:
-            fields["model"] = (first["usage"] or {}).get("model")
-        if not fields["type"]:
-            workers = cfg.get("workers")
-            worker = workers.get(meta.get("worker")) if isinstance(workers, dict) else None
-            fields["type"] = worker.get("type") if isinstance(worker, dict) else None
-        record = {k: v if isinstance(v, str) and v else "-" for k, v in fields.items()}
-        rounds = sum(a["meta"].get("failure") not in NOT_TASK for a in counted)
-        ok = accepted(newest)
-        # An outside failure leaves the work open until its rerun.
-        settled = ok or (newest["status"].startswith("failed:") and newest["meta"].get("failure") not in NOT_TASK)
-        claude_fixed = settled and any(re.search(r"^Fixed by:[^\S\n]*Claude", a["review"], re.I | re.M)
-                                       for a in counted)
-        sent_back = settled and (bool(re.search(r"^Fixed in:", newest["review"], re.M)) or any(
-            re.match(r"[1-9]\d* files?\b", a["meta"].get("changes", "")) and last_verdict(a) == "needs fixes"
-            for a in counted))
+        works = {}
+        for a in attempts.values():
+            work, a["round"] = trace(a, {a["key"]})
+            works.setdefault(work, []).append(a)
 
-        costs, minutes, billing = [], [], set()
-        tokens_in = tokens_out = lines_added = lines_removed = 0
-        for a in counted:
-            u = a["usage"] or {}
-            tokens_in += number(u.get("input"))
-            tokens_out += number(u.get("output"))
-            if isinstance(u.get("usd"), (int, float)) and not isinstance(u.get("usd"), bool):
-                costs.append(u["usd"])
-            if u.get("billing") in ("metered", "subscription"):
-                billing.add(u["billing"])
-            if a["started"] and a["finished"]:
-                minutes.append((a["finished"] - a["started"]).total_seconds() / 60)
-            changes = re.match(r"\d+ files? \+(\d+) -(\d+)\b", a["meta"].get("changes", ""))
-            if changes:
-                lines_added += int(changes[1])
-                lines_removed += int(changes[2])
+        # A live piece whose ledger row records attempts no longer on disk is incomplete; use the ledger row.
+        works = {work: items for work, items in works.items()
+                 if all(k in attempts for k in ledger_attempts.get(work, ()))}
 
-        record.update(
-            started=started, settled=settled, accepted=ok, open=not settled,
-            first_pass=ok and rounds == 1 and not claude_fixed and "Fixed in:" not in newest["review"],
-            attempts=rounds, outside_failures=len(counted) - rounds, needs_fixes=sent_back, claude_fixed=claude_fixed,
-            blocked=settled and any(a["meta"].get("failure") == "blocked" for a in counted),
-            check_failed=settled and any(
-                a["status"].startswith("failed: done check failed")
-                or a["meta"].get("check_before", "").startswith("fail")
-                for a in counted),
-            tokens_in=tokens_in, tokens_out=tokens_out, lines_added=lines_added, lines_removed=lines_removed,
-            usd=sum(costs) if costs else None, attempt_costs=costs, priced_partially=0 < len(costs) < len(counted),
-            minutes=sum(minutes) if minutes else None, billing=stats_billing(billing),
-        )
-        records.append(record)
+        # Unfiltered live keys: a piece whose folder exists in runsDir is never pulled back from the ledger.
+        live_keys = set(works)
+        if days is not None:
+            works = {work: items for work, items in works.items()
+                     if run_in_days(work.split("/", 1)[0], days, today)}
+
+        def last_verdict(a):
+            verdicts = VERDICT.findall(a["review"])
+            return (verdicts[-1] if verdicts else "").lower()
+
+        def accepted(a):
+            # The pane's rules: the last Verdict line counts, and only when review.md names the current diff.
+            if a["status"] != "done" or "changes" not in a["meta"]:
+                return False
+            verdict = last_verdict(a)
+            m = a["meta"]
+            covers = not m.get("changes_sha256") or m["changes_sha256"] in a["review"]
+            fixes = verdict == "needs fixes" and covers
+            return (verdict in ("approved", "user override") and covers) or \
+                (fixes and (m.get("changes") or "").startswith("0 files"))
+
+        if resolve_repos:
+            resolve_stats_repos([a for items in works.values() for a in items])
+        records = []
+        legacy = 0
+        to_write = []
+        for work, items in works.items():
+            counted = [a for a in items if a["counted"]]
+            if not counted:
+                continue
+            first = min(counted, key=lambda a: (a["started"] or datetime.datetime.min, a["round"]))
+            started = first["started"]
+            if since and (started is None or started < since):
+                continue
+            if until and (started is None or started >= until):
+                continue
+            started_str = started.strftime("%Y-%m-%d %H:%M:%S") if started else None
+            run_name = work.split("/", 1)[0]
+            attempt_keys = sorted(a["key"] for a in items)
+            newest = max(counted, key=lambda a: (a["round"], a["started"] or datetime.datetime.min))
+            if newest["status"] == "done" and "changes" not in newest["meta"]:
+                legacy += 1
+                if resolve_repos:
+                    data = json.dumps({"legacy": True, "_attempts": attempt_keys}, ensure_ascii=False)
+                    to_write.append((work, run_name, started_str, LEDGER_SCHEMA, data))
+                continue
+            meta = first["meta"]
+            fields = {field: meta.get(field) for field in ("tier", "worker", "type", "model")}
+            fields["repo"] = first.get("repo_name")
+            if not fields["model"]:
+                fields["model"] = (first["usage"] or {}).get("model")
+            if not fields["type"]:
+                workers = cfg.get("workers")
+                worker = workers.get(meta.get("worker")) if isinstance(workers, dict) else None
+                fields["type"] = worker.get("type") if isinstance(worker, dict) else None
+            record = {k: v if isinstance(v, str) and v else "-" for k, v in fields.items()}
+            rounds = sum(a["meta"].get("failure") not in NOT_TASK for a in counted)
+            ok = accepted(newest)
+            # An outside failure leaves the work open until its rerun.
+            settled = ok or (newest["status"].startswith("failed:") and newest["meta"].get("failure") not in NOT_TASK)
+            claude_fixed = settled and any(re.search(r"^Fixed by:[^\S\n]*Claude", a["review"], re.I | re.M)
+                                           for a in counted)
+            sent_back = settled and (bool(re.search(r"^Fixed in:", newest["review"], re.M)) or any(
+                re.match(r"[1-9]\d* files?\b", a["meta"].get("changes", "")) and last_verdict(a) == "needs fixes"
+                for a in counted))
+
+            costs, minutes, billing = [], [], set()
+            tokens_in = tokens_out = lines_added = lines_removed = 0
+            for a in counted:
+                u = a["usage"] or {}
+                tokens_in += number(u.get("input"))
+                tokens_out += number(u.get("output"))
+                if isinstance(u.get("usd"), (int, float)) and not isinstance(u.get("usd"), bool):
+                    costs.append(u["usd"])
+                if u.get("billing") in ("metered", "subscription"):
+                    billing.add(u["billing"])
+                if a["started"] and a["finished"]:
+                    minutes.append((a["finished"] - a["started"]).total_seconds() / 60)
+                changes = re.match(r"\d+ files? \+(\d+) -(\d+)\b", a["meta"].get("changes", ""))
+                if changes:
+                    lines_added += int(changes[1])
+                    lines_removed += int(changes[2])
+
+            record.update(
+                started=started, settled=settled, accepted=ok, open=not settled,
+                first_pass=ok and rounds == 1 and not claude_fixed and "Fixed in:" not in newest["review"],
+                attempts=rounds, outside_failures=len(counted) - rounds, needs_fixes=sent_back, claude_fixed=claude_fixed,
+                blocked=settled and any(a["meta"].get("failure") == "blocked" for a in counted),
+                check_failed=settled and any(
+                    a["status"].startswith("failed: done check failed")
+                    or a["meta"].get("check_before", "").startswith("fail")
+                    for a in counted),
+                tokens_in=tokens_in, tokens_out=tokens_out, lines_added=lines_added, lines_removed=lines_removed,
+                usd=sum(costs) if costs else None, attempt_costs=costs, priced_partially=0 < len(costs) < len(counted),
+                minutes=sum(minutes) if minutes else None, billing=stats_billing(billing),
+            )
+            records.append(record)
+            if resolve_repos and settled:
+                data = json.dumps({**record, "started": started_str, "_attempts": attempt_keys}, ensure_ascii=False)
+                to_write.append((work, run_name, started_str, LEDGER_SCHEMA, data))
+
+        if conn is not None and resolve_repos and to_write:
+            try:
+                ts = now()
+                with conn:
+                    conn.executemany(
+                        "INSERT INTO pieces (key, run, started, schema, data, updated) "
+                        "VALUES (?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "run=excluded.run, started=excluded.started, schema=excluded.schema, "
+                        "data=excluded.data, updated=excluded.updated",
+                        [(k, r, s, sc, d, ts) for k, r, s, sc, d in to_write],
+                    )
+            except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+                ledger_fail(e)
+
+        extra_records, extra_legacy = [], 0
+        try:
+            for key, row_run, row_started, row_schema, row_data in ledger_rows:
+                if key in live_keys or not run_in_days(row_run, days, today):
+                    continue
+                row_dt = stats_when(row_started)
+                if since and (row_dt is None or row_dt < since):
+                    continue
+                if until and (row_dt is None or row_dt >= until):
+                    continue
+                rec = decode_ledger_row(row_data, row_schema)
+                if rec is None:
+                    extra_legacy += 1
+                else:
+                    extra_records.append(rec)
+            records.extend(extra_records)
+            legacy += extra_legacy
+        except (ValueError, TypeError) as e:
+            ledger_fail(e)
+    finally:
+        if conn is not None:
+            conn.close()
     return records, legacy
 
 
