@@ -52,10 +52,11 @@ export type StatsTable = {
   short: string[]
   keys: number
   has_small: boolean
-  rows: { cells: string[]; bar: number; small: boolean }[]
+  note: string | null
+  rows: { cells: string[]; bar: number; small: boolean; section: string | null }[]
 }
 export type StatsView = {
-  version: 2
+  version: 3
   today: string
   legacy_note: string | null
   days: Record<string, number>
@@ -70,15 +71,16 @@ export type StatsView = {
   weeks: { days: string[]; month: string; starts_month: boolean; first_label: boolean }[]
   ranges: {
     name: string
+    hotkey: string
     metrics: [string, string][]
     usage: string
     types: string | null
     fun: string
-    tables: { Repos: StatsTable; Workers: StatsTable }
+    tables: { Repos: StatsTable; Workers: StatsTable; Models: StatsTable }
     sample_note: string | null
   }[]
 }
-export type StatsState = { view: StatsView; tab: number; range: number }
+export type StatsState = { loading: true } | { error: string } | { view: StatsView; tab: number; range: number }
 
 // One subagent the session spawned (the Agent tool), as `$.agent.list()` reports it.
 export type Agent = {

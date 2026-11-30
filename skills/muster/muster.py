@@ -1172,6 +1172,8 @@ def stats_summary(records):
     minutes = [r["minutes"] for r in settled if r["minutes"] is not None]
     totals.update(
         usd=usd if priced else None,
+        # Cost per accepted piece divides by every accepted piece, so it only means something when most are priced.
+        per_accepted_priced=2 * len(priced) >= len(settled),
         priced_partially=bool(priced) and (len(priced) < len(settled) or any(r["priced_partially"] for r in priced)),
         median_minutes=statistics.median(minutes) if minutes else None,
         billing=stats_billing({r["billing"] for r in settled if r["billing"] != "-"}),
@@ -1208,7 +1210,7 @@ def stats(cfg, days=None, since=None, until=None, by=DEFAULT_STATS_FIELDS):
         small_sample |= g["settled"] < 30
         ok = g["accepted"]
         usd = "-"
-        if ok and g["usd"] is not None:
+        if ok and g["usd"] is not None and g["per_accepted_priced"]:
             usd = ("≥" if g["priced_partially"] else "") + f"{g['usd'] / ok:.2f}"
         lines.append("\t".join([
             *key, str(g["settled"]), str(ok), str(g["open"]),

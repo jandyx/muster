@@ -261,7 +261,7 @@ Finished runs fold to one line with their totals; a run with work left to review
 
 ### Open stats in Claude Code
 
-`/muster-stats` opens with Overview focused. Press Tab or Shift+Tab to move through Overview, Repos, Workers and the date ranges. Each selection takes effect immediately. Use ↑/↓ to scroll one row at a time, Page Down to see the next page, and Esc to return to the prompt. The command runs `muster.py stats --json` once and also returns the overview as text, including in sessions without panes.
+`/muster-stats` opens immediately with a loading line while stats load, then shows Overview focused. Press `1`–`4` for Overview, Repos, Workers and Models, and `a`, `w` or `m` for All time, Last 7 days or Last 30 days; Tab and Shift+Tab also move through them. Each selection takes effect immediately. Workers has one row per worker. Models compares models overall, then by tier and by repo wherever two or more models each settled at least 10 pieces of work there; its Out tok/s divides output tokens by wall time, so tool and build time count too. Cost per accepted piece shows `-` when fewer than half of the settled pieces carry a price, since it divides by every accepted piece. Use ↑/↓ to scroll one row at a time, Page Down to see the next page, and Esc to return to the prompt. The command runs `muster.py stats --json` once and also returns the overview as text, including in sessions without panes.
 
 ## Tokens and cost
 
