@@ -1,12 +1,25 @@
 """Self-check for skills/muster/muster.py: usage math and a full run with a fake claude worker.
 Run: python3 -m unittest discover -s tests"""
-import contextlib, datetime, io, threading, time, unittest.mock, json, os, pathlib, re, stat, sys, tempfile, unittest
+import contextlib, datetime, io, shutil, sqlite3, threading, time, unittest.mock, json, os, pathlib, re, stat, sys, tempfile, unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "skills/muster"))
 import muster as M
 import stats_view
 PRICES = json.loads((ROOT / "prices.json").read_text())
+
+REAL_DEFAULT_LEDGER = os.path.realpath(os.path.expanduser(M.DEFAULT_LEDGER))
+_real_ledger_path = M.ledger_path
+
+
+def _guarded_ledger_path(cfg):
+    path = _real_ledger_path(cfg)
+    if os.path.realpath(path) == REAL_DEFAULT_LEDGER:
+        raise AssertionError(f"test attempted to open the real default ledger {path}")
+    return path
+
+
+M.ledger_path = _guarded_ledger_path
 
 
 class TaskId(unittest.TestCase):
@@ -1252,7 +1265,8 @@ class Clean(unittest.TestCase):
                 (t / "meta").write_text(f"cwd={cwd}\n")
                 for f in (t / "status", t / "meta", t, t.parent):
                     os.utime(f, (time.time() - age * 86400,) * 2)
-            out = M.clean({"runsDir": str(runs)}, days=14)
+            clean_cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db"))}
+            out = M.clean(clean_cfg, days=14)
             self.assertIn("20260101-0000-old", out)
             self.assertNotIn("20261117-0000-new", out)
             self.assertRegex(out, r"worktree .*repo-done \[muster/done\]: merged, .*   git -C .* worktree remove")
@@ -1268,7 +1282,7 @@ class Clean(unittest.TestCase):
             g("merge", "-q", "--no-ff", "-m", "merge side", "side")
             g("branch", "-D", "side")
             g("checkout", "-q", "main")
-            self.assertRegex(M.clean({"runsDir": str(runs)}, days=14), r"branch muster/with-merge: \d+ commits not in main")
+            self.assertRegex(M.clean(clean_cfg, days=14), r"branch muster/with-merge: \d+ commits not in main")
             self.assertTrue(done_wt.is_dir() and (runs / "20260101-0000-old").is_dir())  # nothing deleted
             self.assertIn("muster/old-merged", subprocess.run(["git", "-C", str(repo), "branch"], capture_output=True, text=True).stdout)
 
@@ -1277,6 +1291,10 @@ class Cli(unittest.TestCase):
     @staticmethod
     def run_cli(cfg, *args):
         import subprocess
+        if args and args[0] in ("stats", "clean"):
+            if isinstance(cfg, dict) and not cfg.get("ledger"):
+                if os.path.realpath(os.path.expanduser(M.DEFAULT_LEDGER)) == REAL_DEFAULT_LEDGER:
+                    raise AssertionError(f"CLI test for {args[0]!r} would open the real default ledger")
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d, "config.json")
             p.write_text(cfg if isinstance(cfg, str) else json.dumps(cfg))
@@ -1526,6 +1544,13 @@ class FailureKind(unittest.TestCase):
 
 
 class Stats(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        patch = unittest.mock.patch.dict(os.environ, {"HOME": home.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def add(self, root, run, tid, *, tier="low", worker="w", model="m", status="done",
             started="2026-11-18 10:00:00", finished="2026-11-18 10:10:00", changes="1 files +1 -0",
             sha="sha", review=None, usage=None, retry_of="", failure="", worker_type="claude", **meta):
@@ -2052,6 +2077,371 @@ class Stats(unittest.TestCase):
                              ("2", "2", "1", "1"))
 
 
+class Ledger(unittest.TestCase):
+    add = Stats.add
+    usage = staticmethod(Stats.usage)
+    table = staticmethod(Stats.table)
+    rows = Stats.rows
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        patch = unittest.mock.patch.dict(os.environ, {"HOME": home.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def env(d):
+        runs = pathlib.Path(d, "runs")
+        ledger = pathlib.Path(d, "ledger.db")
+        return runs, ledger, {"runsDir": str(runs), "ledger": str(ledger)}
+
+    @staticmethod
+    def db_rows(ledger):
+        with contextlib.closing(sqlite3.connect(ledger)) as conn:
+            return conn.execute("SELECT key, run, started, schema, data FROM pieces ORDER BY key").fetchall()
+
+    def test_settled_piece_survives_deleting_its_run_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            repo = pathlib.Path(d, "sample")
+            run = "20261118-1000-one"
+            self.add(runs, run, "task", failure="provider", status="failed: usage limit", repo=repo, main_repo=repo,
+                     changes="1 files +5 -2", usage=self.usage(10, 5, 0.5))
+            self.add(runs, run, "task-r2", repo=repo, main_repo=repo, changes="2 files +8 -3",
+                     started="2026-11-18 10:15:00", finished="2026-11-18 10:25:00", usage=self.usage(20, 10, 0.75))
+            today = datetime.date(2026, 11, 23)
+            records_before, legacy_before = M.stats_records(cfg)
+            text_before = M.stats(cfg, by=("repo", "tier", "worker", "model"))
+            default_before = M.stats(cfg)
+            view_before = stats_view.view(records_before, legacy_before, today)
+
+            shutil.rmtree(runs / run)
+
+            records_after, legacy_after = M.stats_records(cfg)
+            self.assertEqual(records_after, records_before)
+            self.assertEqual(legacy_after, legacy_before)
+            self.assertEqual(M.stats(cfg, by=("repo", "tier", "worker", "model")), text_before)
+            self.assertEqual(M.stats(cfg), default_before)
+            self.assertEqual(stats_view.view(records_after, legacy_after, today), view_before)
+
+    def test_open_piece_is_not_written_and_disappears_on_delete(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            run = "20261118-1000-one"
+            self.add(runs, run, "settled", worker="settled")
+            self.add(runs, run, "running", worker="open-run", status="running", sha="", review="")
+            self.add(runs, run, "unreviewed", worker="open-rev", status="done", sha="s1", review="")
+            self.add(runs, run, "provider", worker="open-prov", status="failed: usage limit",
+                     failure="provider", sha="", review="")
+            records_before, _ = M.stats_records(cfg)
+            self.assertEqual(sorted(r["worker"] for r in records_before),
+                             ["open-prov", "open-rev", "open-run", "settled"])
+            self.assertEqual([r[0] for r in self.db_rows(ledger)], [f"{run}/settled"])
+
+            shutil.rmtree(runs / run)
+
+            records_after, _ = M.stats_records(cfg)
+            self.assertEqual([r["worker"] for r in records_after], ["settled"])
+            self.assertEqual(sorted(self.rows(M.stats(cfg))), ["settled"])
+
+    def test_legacy_piece_still_counts_after_deleting_its_run_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            run = "20261118-1000-legacy"
+            self.add(runs, run, "good", usage=self.usage(10, 5, 1.0))
+            self.add(runs, run, "old", changes=None, sha="")
+            today = datetime.date(2026, 11, 23)
+            records_before, legacy_before = M.stats_records(cfg)
+            text_before = M.stats(cfg)
+            view_before = stats_view.view(records_before, legacy_before, today)
+            self.assertEqual(legacy_before, 1)
+            self.assertIn("1 pieces of work from before reviews were recorded are left out.", text_before)
+            stored = {k: json.loads(data) for k, _, _, _, data in self.db_rows(ledger)}
+            self.assertEqual(stored[f"{run}/old"], {"legacy": True, "_attempts": [f"{run}/old"]})
+
+            shutil.rmtree(runs / run)
+
+            records_after, legacy_after = M.stats_records(cfg)
+            self.assertEqual(legacy_after, 1)
+            self.assertEqual(M.stats(cfg), text_before)
+            self.assertEqual(stats_view.view(records_after, legacy_after, today)["legacy_note"],
+                             view_before["legacy_note"])
+
+    def test_live_wins_when_review_verdict_changes_and_updates_ledger(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            run = "20261118-1000-live"
+            task = self.add(runs, run, "a", sha="s1", review="Verdict: Approved\nchanges-sha256: s1\n")
+            first = self.table(M.stats(cfg, by=("repo", "worker")))[0]
+            self.assertEqual((first["settled"], first["accepted"], first["first_pass"], first["claude_fixed"]),
+                             ("1", "1", "100%", "0"))
+
+            # Changing the review to Needs fixes makes the piece open: live wins over the settled ledger row.
+            (task / "review.md").write_text("Verdict: Needs fixes\nchanges-sha256: s1\n")
+            opened = self.table(M.stats(cfg, by=("repo", "worker")))[0]
+            self.assertEqual((opened["settled"], opened["open"]), ("0", "1"))
+
+            # Updating review.md to an approved Claude-fixed verdict updates both live stats and the ledger row.
+            (task / "review.md").write_text("Verdict: Approved\nchanges-sha256: s1\nFixed by: Claude: patched\n")
+            updated = self.table(M.stats(cfg, by=("repo", "worker")))[0]
+            self.assertEqual((updated["settled"], updated["accepted"], updated["first_pass"], updated["claude_fixed"]),
+                             ("1", "1", "0%", "1"))
+
+            shutil.rmtree(runs / run)
+            after_delete = self.table(M.stats(cfg, by=("repo", "worker")))[0]
+            self.assertEqual(after_delete, updated)
+
+    def test_filters_match_live_behavior_and_unfiltered_live_keys_block_ledger(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            today = datetime.date.today()
+            recent_run = today.strftime("%Y%m%d") + "-1000-recent"
+            old_run = (today - datetime.timedelta(days=10)).strftime("%Y%m%d") + "-1000-old"
+            for name, started in (("before", "2026-01-01 23:59:59"), ("early", "2026-01-02 00:00:00"),
+                                  ("exact", "2026-01-02 12:34:00"), ("last", "2026-01-02 23:59:59"),
+                                  ("next", "2026-01-03 00:00:00"), ("missing", "")):
+                self.add(runs, recent_run, name, worker=name, started=started)
+            self.add(runs, old_run, "old-del", worker="old-del", started="2026-01-02 12:34:00")
+            self.add(runs, old_run, "old-live", worker="old-live", started="2026-01-02 12:34:00")
+            self.add(runs, "undated", "nodate", worker="nodate", started="2026-01-02 12:34:00")
+
+            # Populate the ledger with all pieces, then capture live filtered results.
+            M.stats_records(cfg)
+            queries = (
+                ("--days", "5", "--by", "worker"),
+                ("--days", "5", "--since", "2026-01-02", "--until", "2026-01-02", "--by", "worker"),
+                ("--days", "5", "--since", "2026-01-02 12:34", "--until", "2026-01-03 00:00", "--by", "worker"),
+                ("--since", "2026-01-02", "--until", "2026-01-02", "--by", "worker"),
+            )
+            before = {}
+            for q in queries:
+                res = Cli.run_cli(cfg, "stats", *q)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                before[q] = [r["worker"] for r in self.table(res.stdout)]
+
+            # Delete recent_run, undated, and old-del, keeping old-live on disk outside --days 5.
+            shutil.rmtree(runs / recent_run)
+            shutil.rmtree(runs / "undated")
+            shutil.rmtree(runs / old_run / "old-del")
+
+            for q in queries:
+                res = Cli.run_cli(cfg, "stats", *q)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual([r["worker"] for r in self.table(res.stdout)], before[q], q)
+
+            # Even if the ledger row for a live piece has a run date inside --days, the unfiltered live key blocks it.
+            with contextlib.closing(sqlite3.connect(ledger)) as conn:
+                with conn:
+                    conn.execute("UPDATE pieces SET run = ? WHERE key = ?", (recent_run, f"{old_run}/old-live"))
+            res = Cli.run_cli(cfg, "stats", "--days", "5", "--by", "worker")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("old-live", [r["worker"] for r in self.table(res.stdout)])
+
+    def test_resolve_repos_false_does_not_overwrite_stored_repo(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            repo = pathlib.Path(d, "myrepo")
+            run = "20261118-1000-repo"
+            self.add(runs, run, "a", repo=repo, main_repo=repo)
+            records, _ = M.stats_records(cfg, resolve_repos=True)
+            self.assertEqual(records[0]["repo"], "myrepo")
+
+            # Calls without repo resolution must not overwrite the stored repo with "-".
+            M.stats_records(cfg, resolve_repos=False)
+            M.stats(cfg)
+
+            shutil.rmtree(runs / run)
+            after, _ = M.stats_records(cfg, resolve_repos=True)
+            self.assertEqual(after[0]["repo"], "myrepo")
+            rows = self.table(M.stats(cfg, by=("repo",)))
+            self.assertEqual([(r["repo"], r["accepted"]) for r in rows], [("myrepo", "1")])
+
+    def test_unwritable_or_corrupt_ledger_still_exits_zero_with_live_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs = pathlib.Path(d, "runs")
+            self.add(runs, "20261118-1000-run", "a", worker="live")
+
+            corrupt = pathlib.Path(d, "corrupt.db")
+            corrupt.write_text("not a sqlite database\n")
+            blocker = pathlib.Path(d, "a-file")
+            blocker.write_text("blocks directory creation\n")
+            unwritable = blocker / "ledger.db"
+
+            for bad, args in ((corrupt, ("stats",)), (corrupt, ("stats", "--json")),
+                              (unwritable, ("stats", "--json")), (unwritable, ("stats", "--by", "repo,worker"))):
+                with self.subTest(bad=bad.name, args=args):
+                    res = Cli.run_cli({"runsDir": str(runs), "ledger": str(bad)}, *args)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn(f"muster: ledger {bad}:", res.stderr)
+                    if "--json" in args:
+                        data = json.loads(res.stdout)
+                        self.assertEqual(dict(data["ranges"][0]["metrics"])["Accepted"], "1")
+                    else:
+                        self.assertEqual(self.table(res.stdout)[0]["accepted"], "1")
+
+    def test_older_schema_row_fills_missing_fields_with_zero_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            conn = M.open_ledger(str(ledger))
+            try:
+                old_payload = {
+                    "tier": "standard", "worker": "w", "type": "claude", "model": "m", "repo": "sample",
+                    "started": "2026-11-18 10:00:00", "settled": True, "accepted": True, "open": False,
+                    "first_pass": True, "attempts": 1, "tokens_in": 100, "tokens_out": 50,
+                    "obsolete_field": "drop me",
+                }
+                with conn:
+                    conn.execute(
+                        "INSERT INTO pieces (key, run, started, schema, data, updated) VALUES (?, ?, ?, ?, ?, ?)",
+                        ("20261118-1000-old/a", "20261118-1000-old", "2026-11-18 10:00:00", 0,
+                         json.dumps(old_payload), "2026-11-18 10:05:00"),
+                    )
+            finally:
+                conn.close()
+
+            records, legacy = M.stats_records(cfg)
+            self.assertEqual((len(records), legacy), (1, 0))
+            r = records[0]
+            self.assertNotIn("obsolete_field", r)
+            self.assertEqual(r["started"], datetime.datetime(2026, 11, 18, 10, 0, 0))
+            self.assertEqual((r["outside_failures"], r["lines_added"], r["lines_removed"]), (0, 0, 0))
+            self.assertEqual((r["needs_fixes"], r["claude_fixed"], r["blocked"], r["check_failed"],
+                              r["priced_partially"]), (False, False, False, False, False))
+            self.assertEqual((r["usd"], r["minutes"]), (None, None))
+            self.assertEqual(r["attempt_costs"], [])
+            self.assertEqual(r["billing"], "-")
+            self.assertEqual(self.table(M.stats(cfg))[0]["accepted"], "1")
+            view = stats_view.view(records, legacy, datetime.date(2026, 11, 23))
+            self.assertEqual(dict(view["ranges"][0]["metrics"])["Accepted"], "1")
+
+    def test_clean_writes_ledger_before_listing_and_warns_on_ledger_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            old_run = "20260101-0000-old"
+            t = self.add(runs, old_run, "a", worker="saved", usage=self.usage(50, 25, 0.5))
+            old_time = time.time() - 40 * 86400
+            for p in (*t.iterdir(), t, t.parent):
+                os.utime(p, (old_time, old_time))
+            self.assertFalse(ledger.exists())
+
+            out = M.clean(cfg, days=14)
+            self.assertIn(old_run, out)
+            self.assertTrue(ledger.exists())
+
+            shutil.rmtree(runs / old_run)
+            rows = self.rows(M.stats(cfg))
+            self.assertEqual((rows["saved"]["settled"], rows["saved"]["accepted"]), ("1", "1"))
+
+            # When the ledger write fails, clean says so on its first line and still lists runs.
+            t2 = self.add(runs, "20260102-0000-old2", "b", worker="w2")
+            for p in (*t2.iterdir(), t2, t2.parent):
+                os.utime(p, (old_time, old_time))
+            corrupt = pathlib.Path(d, "corrupt.db")
+            corrupt.write_text("not sqlite\n")
+            bad_out = M.clean({"runsDir": str(runs), "ledger": str(corrupt)}, days=14)
+            self.assertIn(f"muster: ledger {corrupt}:", bad_out.splitlines()[0])
+            self.assertIn("20260102-0000-old2", bad_out)
+
+    def test_doctor_reports_ledger_inside_runs_dir_and_non_string_ledger(self):
+        worker = {"type": "claude", "command": sys.executable}
+        with tempfile.TemporaryDirectory() as d:
+            runs = os.path.join(d, "runs")
+            for bad in (os.path.join(runs, "ledger.db"), os.path.join(runs, "sub", "ledger.db"), runs):
+                probs = "\n".join(M.doctor({"runsDir": runs, "ledger": bad, "workers": {"w": worker}}))
+                self.assertIn("must not sit inside runsDir", probs, bad)
+            for bad_type in (123, ["a"], None, ""):
+                probs = "\n".join(M.doctor({"runsDir": runs, "ledger": bad_type, "workers": {"w": worker}}))
+                self.assertIn("ledger: expected a path string", probs, repr(bad_type))
+            # Sibling directories with a shared prefix or outside runsDir are valid.
+            for good in (os.path.join(d, "ledger.db"), os.path.join(d, "runs-other", "ledger.db")):
+                self.assertEqual(M.doctor({"runsDir": runs, "ledger": good, "workers": {"w": worker}}), [])
+            # Default ledger (~/.muster/ledger.db) inside runsDir (~/.muster) is also caught.
+            probs = "\n".join(M.doctor({"runsDir": "~/.muster", "workers": {"w": worker}}))
+            self.assertIn("must not sit inside runsDir", probs)
+
+    def test_cross_run_retry_does_not_double_count_after_deleting_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            repo = pathlib.Path(d, "sample")
+            run_a = "20261118-1000-run-a"
+            run_b = "20261119-1100-run-b"
+            self.add(runs, run_a, "task", status="done", sha="s1",
+                     review="Verdict: Needs fixes\nchanges-sha256: s1\n",
+                     repo=repo, main_repo=repo, changes="1 files +5 -2",
+                     started="2026-11-18 10:00:00", finished="2026-11-18 10:10:00",
+                     usage=self.usage(10, 5, 0.5))
+            self.add(runs, run_b, "task-canceled", retry_of=f"{run_a}/task",
+                     status="canceled: superseded", started="", sha="", review="",
+                     repo=repo, main_repo=repo)
+            self.add(runs, run_b, "task-retry", retry_of=f"{run_a}/task",
+                     status="done", sha="s2", review="Verdict: Approved\nchanges-sha256: s2\n",
+                     repo=repo, main_repo=repo, changes="2 files +8 -3",
+                     started="2026-11-19 11:00:00", finished="2026-11-19 11:20:00",
+                     usage=self.usage(20, 10, 0.75))
+
+            records_before, legacy_before = M.stats_records(cfg)
+            text_before = M.stats(cfg, by=("repo", "tier", "worker", "model"))
+            default_before = M.stats(cfg)
+            self.assertEqual((len(records_before), legacy_before), (1, 0))
+            self.assertNotIn("_attempts", records_before[0])
+
+            stored = {k: json.loads(data) for k, _, _, _, data in self.db_rows(ledger)}
+            self.assertEqual(list(stored), [f"{run_a}/task"])
+            self.assertEqual(stored[f"{run_a}/task"]["_attempts"],
+                             sorted([f"{run_a}/task", f"{run_b}/task-canceled", f"{run_b}/task-retry"]))
+
+            # Deleting run A leaves the retry in run B orphaned on disk: still one piece, no new ledger row.
+            shutil.rmtree(runs / run_a)
+            records_after_a, legacy_after_a = M.stats_records(cfg)
+            self.assertEqual((len(records_after_a), legacy_after_a), (1, 0))
+            self.assertEqual(records_after_a, records_before)
+            self.assertNotIn("_attempts", records_after_a[0])
+            self.assertEqual(M.stats(cfg, by=("repo", "tier", "worker", "model")), text_before)
+            self.assertEqual(M.stats(cfg), default_before)
+            self.assertEqual([r[0] for r in self.db_rows(ledger)], [f"{run_a}/task"])
+
+            # Deleting run B too still leaves exactly one piece with the same record.
+            shutil.rmtree(runs / run_b)
+            records_after_both, legacy_after_both = M.stats_records(cfg)
+            self.assertEqual((len(records_after_both), legacy_after_both), (1, 0))
+            self.assertEqual(records_after_both, records_before)
+            self.assertNotIn("_attempts", records_after_both[0])
+            self.assertEqual(M.stats(cfg, by=("repo", "tier", "worker", "model")), text_before)
+            self.assertEqual(M.stats(cfg), default_before)
+
+        # Deleting the later run while keeping the root attempt also uses the ledger row instead of partial live data.
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            run_a = "20261118-1000-run-a"
+            run_b = "20261119-1100-run-b"
+            self.add(runs, run_a, "task", status="done", sha="s1",
+                     review="Verdict: Needs fixes\nchanges-sha256: s1\n",
+                     usage=self.usage(10, 5, 0.5))
+            self.add(runs, run_b, "task-retry", retry_of=f"{run_a}/task",
+                     status="done", sha="s2", review="Verdict: Approved\nchanges-sha256: s2\n",
+                     usage=self.usage(20, 10, 0.75))
+            records_before, _ = M.stats_records(cfg)
+
+            shutil.rmtree(runs / run_b)
+            records_after_b, _ = M.stats_records(cfg)
+            self.assertEqual(records_after_b, records_before)
+            self.assertNotIn("_attempts", records_after_b[0])
+
+            # A round-one ledger row without _attempts is treated as unknown attempts, so live still wins.
+            with contextlib.closing(sqlite3.connect(ledger)) as conn:
+                row_data = json.loads(conn.execute("SELECT data FROM pieces WHERE key = ?",
+                                                   (f"{run_a}/task",)).fetchone()[0])
+                row_data.pop("_attempts", None)
+                with conn:
+                    conn.execute("UPDATE pieces SET data = ? WHERE key = ?",
+                                 (json.dumps(row_data), f"{run_a}/task"))
+            live_records, _ = M.stats_records(cfg)
+            self.assertEqual(len(live_records), 1)
+            self.assertTrue(live_records[0]["open"])
+            self.assertNotIn("_attempts", live_records[0])
+
+
 class Recheck(unittest.TestCase):
     def make_failed_check_task(self, d, check="test -f fixed.txt || { echo 'Error: missing fixed.txt'; exit 3; }"):
         repo = Run.git_repo(d, {"a.txt": "a\n"})
@@ -2089,7 +2479,8 @@ class Recheck(unittest.TestCase):
             (task / "review.md").write_text(
                 f"Reviewer: Claude\nVerdict: Approved\nchanges-sha256: {meta['changes_sha256']}\n"
                 "Fixed by: Claude: added fixed.txt\nSummary: fixed\n")
-            row = Stats.table(M.stats(cfg))[0]
+            with tempfile.TemporaryDirectory() as ld:
+                row = Stats.table(M.stats({**cfg, "ledger": os.path.join(ld, "ledger.db")}))[0]
             self.assertEqual((row["settled"], row["accepted"], row["check_failed"], row["claude_fixed"]),
                              ("1", "1", "1", "1"))
 
