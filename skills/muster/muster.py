@@ -32,7 +32,8 @@
     muster.py doctor                          check the config; exit 1 when something is wrong
 
 Config: ~/.muster/config.json (MUSTER_CONFIG overrides). Prices: prices.json at the repo
-root, overridden key by key by ~/.muster/prices.json. Standard library only.
+root, overridden key by key by ~/.muster/prices.json. Events: ~/.muster/events.jsonl
+(config `events`, append-only). Standard library only.
 """
 import datetime
 import fcntl
@@ -144,6 +145,49 @@ def append_meta(task, **kv):
     with open(os.path.join(task, "meta"), "a") as f:
         for k, v in kv.items():
             f.write(f"{k}={v}\n")
+
+
+DEFAULT_EVENTS = "~/.muster/events.jsonl"
+
+
+def events_path(cfg=None):
+    if cfg is None:
+        cfg_file = expand(os.environ.get("MUSTER_CONFIG", "~/.muster/config.json"))
+        try:
+            with open(cfg_file, encoding="utf-8") as f:
+                text = f.read()
+            cfg = json.loads(JSON_COMMENT.sub(lambda m: m[0] if m[0][0] == '"' else "", text))
+        except (OSError, ValueError):
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+    raw = DEFAULT_EVENTS if "events" not in cfg else cfg["events"]
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"expected a path string, got {raw!r}")
+    return expand(raw)
+
+
+def task_ref(task):
+    p = os.path.abspath(task)
+    return f"{os.path.basename(os.path.dirname(p))}/{os.path.basename(p)}"
+
+
+def log_event(task, event, *, cfg=None, **fields):
+    path = cfg.get("events", DEFAULT_EVENTS) if isinstance(cfg, dict) else DEFAULT_EVENTS
+    try:
+        path = events_path(cfg)
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        line = (json.dumps({"ts": now(), "task": task_ref(task), "event": event, **fields},
+                           ensure_ascii=False) + "\n").encode("utf-8")
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o666)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError) as e:
+        print(f"muster: events {path}: {e}", file=sys.stderr)
 
 
 # ---------- pricing ----------
@@ -441,7 +485,7 @@ def _is_lost(task):
     return status.startswith(("queued", "running")) and "finished" not in m and not pid_alive(meta_pid(m))
 
 
-def reap_lost(task):
+def reap_lost(task, cfg=None):
     """When a queued or running task's runner pid is gone without a final status, mark it failed: lost."""
     if not _is_lost(task):
         return False
@@ -449,16 +493,17 @@ def reap_lost(task):
     if not _is_lost(task):
         return False
     append_meta(task, failure="interrupted")
-    finish(task, 1, LOST_STATUS)
+    log_event(task, "lost", cfg=cfg)
+    finish(task, 1, LOST_STATUS, cfg=cfg)
     return True
 
 
-def dep_state(task, after):
+def dep_state(task, after, cfg=None):
     """'ready' when every task in `after` (sibling ids) is done, 'wait: …' while one is not, 'broken: …' when one never will be."""
     waiting = []
     for dep in after:
         d = os.path.join(os.path.dirname(task), dep)
-        reap_lost(d)
+        reap_lost(d, cfg=cfg)
         try:
             status = read_text(os.path.join(d, "status")).strip()
         except OSError:
@@ -490,7 +535,7 @@ def queue_head(cfg, name):
         except OSError:
             continue
         after = [a for a in m.get("after", "").split(",") if a]
-        if status.startswith("queued") and live(m, status) and dep_state(task, after) == "ready":
+        if status.startswith("queued") and live(m, status) and dep_state(task, after, cfg=cfg) == "ready":
             ready.append((-int(m.get("priority", "0") or 0), m.get("queued", ""), os.path.realpath(task)))
     return [t for _, _, t in sorted(ready)]
 
@@ -641,9 +686,10 @@ def short(text, n=160):
     return text if len(text) <= n else text[:n - 1] + "…"
 
 
-def refuse(task, why, code):
+def refuse(task, why, code, cfg=None):
     with open(os.path.join(task, "status"), "w") as f:
         f.write(f"failed: refused, {why}\n")
+    log_event(task, "refused", cfg=cfg, reason=why, code=code)
     print(f"muster: refused: {why}", file=sys.stderr)
     return code
 
@@ -686,7 +732,7 @@ def detect():
             "config_exists": os.path.isfile(CONFIG)}
 
 
-KEYS = {"": {"runsDir", "ledger", "workers", "routing", "only", "caps", "tiers", "preamble"},
+KEYS = {"": {"runsDir", "ledger", "events", "workers", "routing", "only", "caps", "tiers", "preamble"},
         "worker": {"type", "command", "args", "codexHome", "billing", "role"},
         "route": {"match", "workers", "preamble", "tiers"}}
 
@@ -711,14 +757,20 @@ def doctor(cfg):
     ledger_ok = "ledger" not in cfg or (isinstance(cfg["ledger"], str) and bool(cfg["ledger"].strip()))
     if not ledger_ok:
         probs.append("ledger: expected a path string")
-    if runs_ok and ledger_ok:
+    events_ok = "events" not in cfg or (isinstance(cfg["events"], str) and bool(cfg["events"].strip()))
+    if not events_ok:
+        probs.append("events: expected a path string")
+    if runs_ok:
         runs_real = os.path.realpath(expand(cfg.get("runsDir") or "~/.muster/runs"))
-        ledger_real = os.path.realpath(expand(cfg.get("ledger") or DEFAULT_LEDGER))
-        try:
-            if os.path.commonpath([runs_real, ledger_real]) == runs_real:
-                probs.append(f"ledger: {ledger_real} must not sit inside runsDir ({runs_real})")
-        except ValueError:
-            pass
+        for key, ok, default in (("ledger", ledger_ok, DEFAULT_LEDGER), ("events", events_ok, DEFAULT_EVENTS)):
+            if not ok:
+                continue
+            target = os.path.realpath(expand(cfg.get(key) or default))
+            try:
+                if os.path.commonpath([runs_real, target]) == runs_real:
+                    probs.append(f"{key}: {target} must not sit inside runsDir ({runs_real})")
+            except ValueError:
+                pass
     workers = cfg.get("workers") or {}
     if not isinstance(workers, dict):
         probs.append("workers: expected an object of name -> worker")
@@ -1587,7 +1639,7 @@ def write_changes(task, check=None):
                 changes_sha256=sha.hexdigest(), head=head, commits=" ".join(commits), **extra)
 
 
-def run_check(task, cwd, check, env, runs):
+def run_check(task, cwd, check, env, runs, cfg=None, *, emit=True):
     """The done check, run by the runner itself after the worker: its exit code is recorded, not claimed. One check
     at a time on this machine (a lock in runsDir), so tasks that finish together do not pile their test runs up."""
     os.makedirs(runs, exist_ok=True)
@@ -1597,8 +1649,12 @@ def run_check(task, cwd, check, env, runs):
         append_meta(task, check_waiting=now())
         fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes, also if the runner dies
         append_meta(task, check_started=now())
+        t0 = time.monotonic()
         rc = supervise(task, ["/bin/sh", "-c", check], stdout=out, stderr=subprocess.STDOUT, cwd=cwd, env=env)
     append_meta(task, check="pass" if rc == 0 else f"fail (signal {-rc})" if rc < 0 else f"fail (exit {rc})")
+    if emit:
+        log_event(task, "check", cfg=cfg, result="pass" if rc == 0 else "fail", exit=rc,
+                  minutes=round((time.monotonic() - t0) / 60, 1))
     return rc
 
 
@@ -1624,7 +1680,7 @@ def reported_stop(task):
     return hit[1].upper() if hit else None
 
 
-def finish(task, rc, status):
+def finish(task, rc, status, cfg=None):
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
@@ -1633,6 +1689,9 @@ def finish(task, rc, status):
     with open(os.path.join(task, "status"), "w") as f:
         f.write(status + "\n")
     append_meta(task, finished=now(), exit=rc)
+    m = read_meta(task)
+    err = m.get("last_error") or None
+    log_event(task, "finished", cfg=cfg, status=status, failure=m.get("failure") or None, error=err[:300] if err else None)
 
 
 def write_status(task, status):
@@ -1654,7 +1713,7 @@ def descendants(pid):
     return found
 
 
-def on_stop(task):
+def on_stop(task, cfg=None):
     """If the runner is told to stop, queued or running, stop the worker and still record a final status:
     `canceled: …` when `muster.py cancel` asked for it, `failed: interrupted` otherwise."""
     def stop(signum, _frame):
@@ -1675,9 +1734,9 @@ def on_stop(task):
         reason = read_meta(task).get("canceled")
         if reason is None:
             append_meta(task, failure="interrupted")
-            finish(task, 128 + signum, f"failed: interrupted ({signal.Signals(signum).name})")
+            finish(task, 128 + signum, f"failed: interrupted ({signal.Signals(signum).name})", cfg=cfg)
         else:
-            finish(task, 128 + signum, f"canceled: {reason}" if reason else "canceled")
+            finish(task, 128 + signum, f"canceled: {reason}" if reason else "canceled", cfg=cfg)
         sys.exit(128 + signum)
 
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -1690,7 +1749,7 @@ def supervise(task, cmd, **popen):
     return _child.wait()
 
 
-def cancel(task, reason=""):
+def cancel(task, reason="", cfg=None):
     """Cancel a task that has not finished: signal its runner, or mark it when no runner is there."""
     m = read_meta(task)
     if "finished" in m:
@@ -1701,13 +1760,14 @@ def cancel(task, reason=""):
     except OSError:
         status = ""
     append_meta(task, canceled=reason)
+    log_event(task, "canceled", cfg=cfg, reason=reason)
     if live(m, status):
         os.kill(int(m["pid"]), signal.SIGTERM)
         for _ in range(150):  # the runner gives the worker 10s to stop before it kills it
             if "finished" in read_meta(task):
                 return 0
             time.sleep(0.1)
-    finish(task, 0, f"canceled: {reason}" if reason else "canceled")
+    finish(task, 0, f"canceled: {reason}" if reason else "canceled", cfg=cfg)
     return 0
 
 
@@ -1736,7 +1796,8 @@ def recheck(cfg, task, check=None):
     if m.get("type") == "codex" or (isinstance(worker, dict) and worker.get("type") == "codex"):
         env["CODEX_HOME"] = expand(worker.get("codexHome", "~/.codex") if isinstance(worker, dict) else "~/.codex")
     old_check = m.get("check") or "fail"
-    crc = run_check(task, cwd, cmd, env, expand(cfg.get("runsDir", "~/.muster/runs")))
+    crc = run_check(task, cwd, cmd, env, expand(cfg.get("runsDir", "~/.muster/runs")), cfg=cfg, emit=False)
+    log_event(task, "recheck", cfg=cfg, result="pass" if crc == 0 else "fail", exit=crc)
     if crc == 0:
         extra = {"check_cmd": cmd} if not stored_cmd else {}
         append_meta(task, check_before=old_check, check="pass (exit 0)", rechecked=now(),
@@ -1909,7 +1970,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
     names = [n for n in names if n not in fenced]
     if not names:
         limits = "; ".join(f"{n} to {cfg['only'][n]}" for n in fenced)
-        return refuse(task, f"`only` limits {limits}; {cwd} is outside", 3)
+        return refuse(task, f"`only` limits {limits}; {cwd} is outside", 3, cfg=cfg)
     if t:
         # `prefer` moves listed workers to the front, after the fence; a stable sort adds nothing and keeps order.
         prefer = t.get("prefer") or []
@@ -1965,7 +2026,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         sys.stdin = open(0, "r", closefd=False)
         sys.stdout = open(1, "w", closefd=False)
         sys.stderr = open(2, "w", closefd=False)
-        rc = _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready)
+        rc = _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready, fenced)
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
         if isinstance(e.code, str):
@@ -1984,7 +2045,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         os._exit(rc)
 
 
-def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready):
+def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready, fenced=()):
     # `worker` and `type` are written when the task starts; until then `workers` lists where it may go.
     with open(os.path.join(task, "meta"), "w") as f:
         f.write(f"workers={','.join(names)}\ncwd={cwd}\nsession={os.environ.get('CLAUDE_CODE_SESSION_ID', '')}\n"
@@ -1993,16 +2054,21 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
     if check and "\n" not in check:  # meta is one line per key; a multi-line check needs recheck --check
         append_meta(task, check_cmd=check)
     write_status(task, "queued")
-    on_stop(task)
+    log_event(task, "queued", cfg=cfg, workers=list(names), after=list(after), priority=priority,
+              tier=tier or None, retry_of=retried or None, cwd=cwd)
+    for n in dict.fromkeys(fenced):
+        log_event(task, "skipped", cfg=cfg, worker=n, reason="only")
+    on_stop(task, cfg=cfg)
     close_ready()
-    shown, name = "queued", None
+    shown, name, last_wait, skipped_seen = "queued", None, None, set()
     while name is None:
         # The lock makes count-then-claim atomic, so queued tasks cannot all slip under a cap at once.
         with open(os.path.join(runs, ".lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            deps = dep_state(task, after)
+            deps = dep_state(task, after, cfg=cfg)
             if deps.startswith("broken"):
-                finish(task, 5, f"canceled: {deps[8:]}")
+                log_event(task, "canceled", cfg=cfg, reason=deps[8:])
+                finish(task, 5, f"canceled: {deps[8:]}", cfg=cfg)
                 return 5
             waiting, resets = [], []
             records = quota_records(runs)
@@ -2011,6 +2077,9 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 if until:
                     resets.append(until)
                     waiting.append(f"{n} out of quota until {datetime.datetime.fromtimestamp(until):%H:%M}")
+                    if deps == "ready" and (n, "quota") not in skipped_seen:
+                        skipped_seen.add((n, "quota"))
+                        log_event(task, "skipped", cfg=cfg, worker=n, reason="quota")
                     continue
                 if deps != "ready":
                     break
@@ -2019,6 +2088,9 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                     name = n
                     break
                 waiting.append(f"{n} runs {busy} of {cap}")
+                if (n, "cap") not in skipped_seen:
+                    skipped_seen.add((n, "cap"))
+                    log_event(task, "skipped", cfg=cfg, worker=n, reason="cap")
             if name is not None:
                 append_meta(task, worker=name, type=cfg["workers"][name]["type"], started=now())
                 write_status(task, "running")
@@ -2027,22 +2099,30 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 earliest = datetime.datetime.fromtimestamp(min(resets))
                 status = f"failed: every worker is out of quota (earliest back {earliest:%Y-%m-%d %H:%M})"
                 append_meta(task, failure="provider", last_error=status)
-                finish(task, 1, status)
+                finish(task, 1, status, cfg=cfg)
                 return 1
+            wait_reason = "slot" if deps == "ready" else "after"
+            if wait_reason != last_wait:
+                log_event(task, "waiting", cfg=cfg, reason=wait_reason, workers=list(names))
+                last_wait = wait_reason
             status = f"queued, {', '.join(waiting)}" if deps == "ready" else f"queued, waiting for {deps[6:]}"
             if status != shown:
                 write_status(task, status)
                 shown = status
         time.sleep(QUEUE_POLL_S)
 
+    worker = cfg["workers"][name]
+    kind = worker["type"]
+    extra = [expand(a) for a in worker.get("args", [])] + [expand(a) for a in tier_args(t, name, kind)]
+    started_model = next((b for a, b in reversed(list(zip(extra, extra[1:])))
+                          if a == "--model" or (kind == "codex" and a == "-m")), None)
+    log_event(task, "started", cfg=cfg, worker=name, type=kind, model=started_model, pid=os.getpid())
     try:
         mark_start(task, cwd)
     except Exception as e:  # a missing diff must not cost the task; meta says why
         append_meta(task, changes=f"unavailable: {short(str(e), 80)}")
-    worker = cfg["workers"][name]
-    kind = worker["type"]
     env = dict(os.environ)
-    extra = [expand(a) for a in worker.get("args", [])] + [expand(a) for a in tier_args(t, name, kind)]
+    worker_t0 = time.monotonic()
     with open(prompt) as stdin, open(os.path.join(task, "log.txt"), "w") as log:
         if kind == "codex":
             env["CODEX_HOME"] = expand(worker.get("codexHome", "~/.codex"))
@@ -2065,6 +2145,7 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
         else:
             sys.exit(f"muster: worker {name!r} has unknown type {kind!r} ({', '.join(TYPES)})")
     append_meta(task, worker_exited=now())
+    log_event(task, "worker_exited", cfg=cfg, exit=rc, minutes=round((time.monotonic() - worker_t0) / 60, 1))
     try:
         write_changes(task, check)
     except Exception as e:  # best effort, like usage; meta says why there is no diff
@@ -2078,22 +2159,24 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
     stopped = reported_stop(task) if rc == 0 else None
     if rc != 0 and check:
         append_meta(task, check="skipped: the worker failed")
+        log_event(task, "check", cfg=cfg, result="skipped", exit=None, minutes=0.0)
     if stopped:
         reason = f"worker reported {stopped}"
         if check:
             append_meta(task, check=f"skipped: the worker reported {stopped}")
+            log_event(task, "check", cfg=cfg, result="skipped", exit=None, minutes=0.0)
         append_meta(task, last_error=reason, log_path=os.path.abspath(os.path.join(task, "result.md")),
                     failure="blocked")
-        finish(task, 1, f"failed: {reason}")
+        finish(task, 1, f"failed: {reason}", cfg=cfg)
         return 1
     if rc == 0 and check:
-        crc = run_check(task, cwd, check, env, expand(cfg.get("runsDir", "~/.muster/runs")))
+        crc = run_check(task, cwd, check, env, expand(cfg.get("runsDir", "~/.muster/runs")), cfg=cfg)
         if crc != 0:
             reason = record_check_failure(task, crc)
-            finish(task, crc, f"failed: {reason}")
+            finish(task, crc, f"failed: {reason}", cfg=cfg)
             return crc
     if rc == 0:
-        finish(task, 0, "done")
+        finish(task, 0, "done", cfg=cfg)
         return 0
     main_log = os.path.join(task, "stream.jsonl" if kind in STREAM_TYPES else "log.txt")
     logs = [main_log] + ([os.path.join(task, "log.txt")] if kind in STREAM_TYPES else [])
@@ -2116,7 +2199,7 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
         except OSError as e:
             print(f"muster: could not record quota for {name}: {e}", file=sys.stderr)
     append_meta(task, last_error=reason, log_path=os.path.abspath(where or main_log), failure=failure)
-    finish(task, rc, status)
+    finish(task, rc, status, cfg=cfg)
     return rc
 
 
@@ -2170,7 +2253,7 @@ def main():
                      check=opts.get("--check") or None, retry_of=opts.get("--retry-of") or None,
                      tier=opts.get("--tier") or None))
     if cmd == "cancel" and len(args) in (1, 2):
-        sys.exit(cancel(args[0], args[1] if len(args) == 2 else ""))
+        sys.exit(cancel(args[0], args[1] if len(args) == 2 else "", cfg=cfg))
     if cmd == "recheck" and (len(args) == 1 or (len(args) == 3 and args[1] == "--check")):
         sys.exit(recheck(cfg, args[0], args[2] if len(args) == 3 else None))
     if cmd == "usage" and len(args) == 1:
