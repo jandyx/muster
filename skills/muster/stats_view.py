@@ -4,10 +4,13 @@ import statistics
 
 from muster import stats_groups, stats_summary
 
-TABS = ("Overview", "Repos", "Workers")
+TABS = ("Overview", "Repos", "Workers", "Models")
 RANGES = ("All time", "Last 7 days", "Last 30 days")
+RANGE_KEYS = ("a", "w", "m")  # the pane presses a range by its key
 SHADES = "·░▒▓█"
 SAMPLE_NOTE = "* fewer than 30 settled: small sample"
+MATCHUP_MIN = 10
+MATCHUP_NOTE = f"By tier and repo: models that each settled ≥{MATCHUP_MIN} there. Out tok/s counts wall time, tools included."
 DAY = datetime.timedelta(days=1)
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
@@ -26,7 +29,7 @@ def first_pass(summary):
 
 def cost(summary, per_accepted=False):
     value = summary["usd"]
-    if value is None or (per_accepted and not summary["accepted"]):
+    if value is None or (per_accepted and not (summary["accepted"] and summary["per_accepted_priced"])):
         return "-"
     prefix = "≥" if summary["priced_partially"] else ""
     if per_accepted:
@@ -51,6 +54,7 @@ def comparison(summary):
 
 
 def range_view(name, records, counts, span, today):
+    hotkey = RANGE_KEYS[RANGES.index(name)]
     g = stats_summary(records)
     longest = current = streak = 0
     previous = None
@@ -81,6 +85,8 @@ def range_view(name, records, counts, span, today):
         ["Favorite worker type", favorite],
         ["Current streak", str(current)],
         ["Median minutes", minutes],
+        ["Tokens used", compact(g["tokens_in"] + g["tokens_out"])],
+        ["Tokens per accepted", per_accepted(g, g["tokens_in"] + g["tokens_out"])],
     ]
     usage = f"Input {compact(g['tokens_in'])} · Output {compact(g['tokens_out'])} · Cost {cost(g)}"
     changed = f"Lines +{compact(g['lines_added'])} -{compact(g['lines_removed'])}"
@@ -90,32 +96,82 @@ def range_view(name, records, counts, span, today):
         totals = stats_summary(group)
         label = "" if rates else " first pass"
         rates.append(f"{kind} {first_pass(totals)}{label} (n={totals['accepted']})")
-    tables = {"Repos": table_view(records, ("repo", "type")),
-              "Workers": table_view(records, ("tier", "worker", "model"))}
+    tables = {"Repos": table_view(grouped(records, ("repo", "type")), ["Repo", "Type"], OUTCOMES),
+              "Workers": workers_table(records), "Models": models_table(records)}
     small = any(table["has_small"] for table in tables.values())
-    return {"name": name, "metrics": metrics, "usage": usage + " · " + changed, "types": " · ".join(rates) or None,
+    return {"name": name, "hotkey": hotkey, "metrics": metrics, "usage": usage + " · " + changed, "types": " · ".join(rates) or None,
             "fun": comparison(g), "tables": tables, "sample_note": SAMPLE_NOTE if small else None}
 
 
-def table_view(records, keys):
+def per_accepted(g, value):
+    return compact(value / g["accepted"]) if g["accepted"] else "-"
+
+
+def tokens_per_second(group):
+    timed = [r for r in group if r["settled"] and r["minutes"] and r["tokens_out"]]
+    seconds = sum(r["minutes"] for r in timed) * 60
+    return f"{sum(r['tokens_out'] for r in timed) / seconds:.0f}" if seconds else "-"
+
+
+# Column name, short name, cell. Settled and First pass come first: the pane draws the bar after First pass.
+FIELDS = {
+    "sent_back": ("Sent back", "Back", lambda g, _: str(g["needs_fixes"])),
+    "claude_fixed": ("Claude fixed", "Fix", lambda g, _: str(g["claude_fixed"])),
+    "blocked": ("Blocked", "Blk", lambda g, _: str(g["blocked"])),
+    "check_failed": ("Check failed", "Chk", lambda g, _: str(g["check_failed"])),
+    "outside": ("Outside failures", "Out", lambda g, _: str(g["outside_failures"])),
+    "minutes": ("Median minutes", "Min", lambda g, _: f"{g['median_minutes']:.1f}" if g["median_minutes"] is not None else "-"),
+    "tokens": ("Tokens/accepted", "Tok/ok", lambda g, _: per_accepted(g, g["tokens_in"] + g["tokens_out"])),
+    "tps": ("Out tok/s (wall)", "Tok/s", lambda _, group: tokens_per_second(group)),
+    "cost": ("Cost/accepted", "$/ok", lambda g, _: cost(g, per_accepted=True)),
+}
+OUTCOMES = ("sent_back", "claude_fixed", "blocked", "check_failed", "cost")
+SPEED = ("check_failed", "outside", "minutes", "tokens", "tps", "cost")
+
+
+def table_view(groups, labels, fields, note=None):
+    """groups: (section or None, key cells, records); a new section starts a titled block of rows."""
     rows = []
     has_small = False
-    for key, group in stats_groups(records, keys):
+    for section, key, group in groups:
         g = stats_summary(group)
         small = g["settled"] < 30
         has_small |= small
         rate = first_pass(g).rjust(4) + ("*" if small else " ")
         bars = round(10 * g["first_pass"] / g["accepted"]) if g["accepted"] else 0
-        cells = [*key, str(g["settled"]), rate]
-        cells.extend(str(g[field]) for field in ("needs_fixes", "claude_fixed", "blocked", "check_failed"))
-        cells.append(cost(g, per_accepted=True))
-        rows.append({"cells": cells, "bar": bars, "small": small})
-    labels = [key.title() for key in keys]
+        cells = [*key, str(g["settled"]), rate, *(FIELDS[f][2](g, group) for f in fields)]
+        rows.append({"cells": cells, "bar": bars, "small": small, "section": section})
     return {
-        "columns": labels + ["Settled", "First pass", "Sent back", "Claude fixed", "Blocked", "Check failed", "Cost/accepted"],
-        "short": labels + ["Set", "First pass", "Back", "Fix", "Blk", "Chk", "$/ok"],
-        "keys": len(keys), "rows": rows, "has_small": has_small,
+        "columns": labels + ["Settled", "First pass"] + [FIELDS[f][0] for f in fields],
+        "short": labels + ["Set", "First pass"] + [FIELDS[f][1] for f in fields],
+        "keys": len(labels), "rows": rows, "has_small": has_small, "note": note,
     }
+
+
+def grouped(records, by, section=None):
+    return [(section, list(key), group) for key, group in stats_groups(records, by)]
+
+
+def workers_table(records):
+    groups = []
+    for (worker,), group in stats_groups(records, ("worker",)):
+        models = [r["model"] for r in group]
+        groups.append((None, [worker, max(sorted(set(models)), key=models.count)], group))
+    return table_view(groups, ["Worker", "Model"], OUTCOMES)
+
+
+def models_table(records):
+    groups = grouped(records, ("model",), "All work")
+    for field, label in (("tier", "Same tier"), ("repo", "Same repo")):
+        for (value,), part in stats_groups(records, (field,)):
+            if value == "-":
+                continue
+            rivals = [g for g in grouped(part, ("model",), f"{label}: {value}")
+                      if sum(r["settled"] for r in g[2]) >= MATCHUP_MIN]
+            if len(rivals) > 1:
+                groups.extend(rivals)
+    # Indent the models under their section titles.
+    return table_view([(s, ["  " + k[0]], g) for s, k, g in groups], ["Model"], SPEED, MATCHUP_NOTE)
 
 
 def view(records, legacy, today):
@@ -145,6 +201,6 @@ def view(records, legacy, today):
         ranges.append(range_view(name, recent, {day: n for day, n in counts.items() if day > since}, span, today))
     labels = {"tabs": list(TABS), "weekdays": ["Mon", "", "Wed", "", "Fri", "", ""],
               "less": "Less", "more": "More", "shades": SHADES,
-              "pane_hint": "tab/shift+tab select · ↑/↓ scroll · esc to prompt"}
-    return {"version": 2, "today": today.isoformat(), "days": days, "weeks": weeks, "ranges": ranges, "labels": labels,
+              "pane_hint": "the keys shown or tab select · ↑/↓ scroll · esc to prompt"}
+    return {"version": 3, "today": today.isoformat(), "days": days, "weeks": weeks, "ranges": ranges, "labels": labels,
             "legacy_note": f"{legacy} pieces from before reviews were recorded are left out." if legacy else None}
