@@ -937,7 +937,8 @@ class CodexQuota(unittest.TestCase):
         result = Cli.run_cli(self.cfg, "workers")
         self.assertEqual(result.returncode, 0, result.stderr)
         reset = time.strftime("%m-%d %H:%M", time.localtime(self.until))
-        self.assertEqual(result.stdout.splitlines(), [
+        lines = [l for l in result.stdout.splitlines() if not l.startswith("disk:")]  # the host's real disk
+        self.assertEqual(lines, [
             f"a\tcodex\t{self.home}\t34% · resets {reset} · prolite",
             f"b\tcodex\t{self.root / 'other-home'}\t-"])
 
@@ -1332,6 +1333,37 @@ class Clean(unittest.TestCase):
         g("add", ".")
         g("commit", "-qm", "base")
         return repo, g
+
+    def test_symlinks_into_main_checkout_do_not_block_slot_reuse_or_removal(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            (repo / "deps").mkdir()
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db")), "slots": 1}
+            # A merged slot with a shared node_modules link is free and gets reused.
+            code, out = M.worktree(cfg, str(repo), "first", now_fn=lambda: 0)
+            self.assertEqual(code, 0, out)
+            slot = pathlib.Path(out)
+            (slot / "node_modules").symlink_to(repo / "deps")
+            code, out = M.worktree(cfg, str(repo), "second", now_fn=lambda: 3600)
+            self.assertEqual((code, pathlib.Path(out)), (0, slot), out)
+            # A link pointing outside the main checkout still counts as a change.
+            outside = pathlib.Path(d, "outside")
+            outside.mkdir()
+            (slot / "elsewhere").symlink_to(outside)
+            self.assertEqual(M.uncommitted(str(slot), str(repo)), 1)
+            # A merged task worktree with the same link is removed by clean --apply; the target survives.
+            wt = pathlib.Path(d, "repo-task")
+            g("worktree", "add", "-q", str(wt), "-b", "muster/task")
+            (wt / "node_modules").symlink_to(repo / "deps")
+            task = runs / "20261130-0000-r" / "task"
+            task.mkdir(parents=True)
+            (task / "status").write_text("done\n")
+            (task / "meta").write_text(f"cwd={wt}\n")
+            out = M.clean(cfg, days=14, apply=True, only=str(wt))
+            self.assertFalse(wt.exists(), out)
+            self.assertTrue((repo / "deps").is_dir())
 
     def test_apply_removes_merged_and_rebased_and_keeps_unmerged_dirty_running_and_main(self):
         with tempfile.TemporaryDirectory() as d:
