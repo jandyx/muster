@@ -459,6 +459,21 @@ const titleOf = (prompt: string, id: string) => {
   return title.slice(0, 60) || id
 }
 
+// Newest released version (`vX.Y.Z` tags on GitHub) when it is above `local`, else ''.
+export const newerRelease = (local: string, lsRemote: string) => {
+  const parse = (v: string) => v.split('.').map(Number)
+  const above = (a: number[], b: number[]) => {
+    for (let i = 0; i < 3; i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0)
+    return false
+  }
+  let best = parse(local)
+  let found = ''
+  for (const m of lsRemote.matchAll(/refs\/tags\/v(\d+\.\d+\.\d+)$/gm)) {
+    if (above(parse(m[1]!), best)) [best, found] = [parse(m[1]!), m[1]!]
+  }
+  return found
+}
+
 export const register: Register = on => {
   let primed = false
   const opened = new Set<string>()
@@ -767,6 +782,18 @@ export const register: Register = on => {
   // `<runsDir>/.off-<session>`, written when the user turns muster off, keeps it from coming back.
   on('classic.SessionStart', async ($, e, next) => {
     const result = await next(e)
+    // Say when a newer release is out, once per startup; never waits on or fails the start (offline is fine).
+    if (e.source === 'startup') {
+      void (async () => {
+        const root = (await $.process.hookEnv()).CLAUDE_PLUGIN_ROOT
+        if (!root) return
+        const manifest = await $.fs.read(`${root}/.claude-plugin/plugin.json`)
+        const local = String(JSON.parse(typeof manifest === 'string' ? manifest : '{}').version ?? '')
+        const tags = await $.process.run(['git', 'ls-remote', '--tags', '--refs', 'https://github.com/jandyx/muster'], { timeoutMs: 10000 })
+        const latest = local && tags.exitCode === 0 ? newerRelease(local, tags.stdout) : ''
+        if (latest) $.ui.toast(`muster ${latest} is out (you have ${local}): claude plugin marketplace update muster && claude plugin update muster@muster`)
+      })().catch(() => {})
+    }
     if (e.source !== 'compact' || !e.session_id) return result
     // A reminder is not worth failing the session start over.
     const runs = await refreshRuns().then(() => read($, runsAtom)).catch(() => [] as Run[])

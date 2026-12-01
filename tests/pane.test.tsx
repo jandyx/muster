@@ -1282,3 +1282,31 @@ test('the stats pane lays out Python values and follows focus and supplies every
   expect(runs).toBe(1)
   await ui.unmount()
 })
+
+test('a startup toasts once when a newer release tag is out, and stays quiet when up to date', async ($, on) => {
+  const toasts: string[] = []
+  let tags = 'a\trefs/tags/v0.9.0\nb\trefs/tags/v0.10.2\nc\trefs/tags/v0.10.10\nd\trefs/tags/v1.0.0-rc\n'
+  on('classic.SessionStart', () => ({}))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/p' } }))
+  on('fs.read', (_: any, e: any) => (e.path === '/p/.claude-plugin/plugin.json' ? { value: '{"version": "0.10.2"}' } : { deny: 'ENOENT' }))
+  on('process.run', (_: any, e: any) => {
+    expect(e.argv.slice(0, 2)).toEqual(['git', 'ls-remote'])
+    return { value: { stdout: tags, stderr: '', exitCode: 0 } }
+  })
+  on('ui.toast', (_: any, e: any) => {
+    toasts.push(JSON.stringify(e))
+    return { value: undefined }
+  })
+  const settle = () => new Promise(r => setTimeout(r, 20))
+  await $.classic.SessionStart({ source: 'compact', session_id: 'S1' } as any)
+  await settle()
+  expect(toasts).toEqual([])
+  await $.classic.SessionStart({ source: 'startup', session_id: 'S1' } as any)
+  await settle()
+  expect(toasts).toHaveLength(1)
+  expect(toasts[0]).toContain('muster 0.10.10 is out (you have 0.10.2)')
+  tags = 'a\trefs/tags/v0.10.2\n'
+  await $.classic.SessionStart({ source: 'startup', session_id: 'S2' } as any)
+  await settle()
+  expect(toasts).toHaveLength(1)
+})
