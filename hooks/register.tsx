@@ -475,6 +475,7 @@ export const newerRelease = (local: string, lsRemote: string) => {
 }
 
 export const register: Register = on => {
+  let updateChecked = false
   let primed = false
   const opened = new Set<string>()
   // Each subagent's latest tool call, by `agentId`, for the pane. In memory: a reload starts them blank until
@@ -782,18 +783,6 @@ export const register: Register = on => {
   // `<runsDir>/.off-<session>`, written when the user turns muster off, keeps it from coming back.
   on('classic.SessionStart', async ($, e, next) => {
     const result = await next(e)
-    // Say when a newer release is out, once per startup; never waits on or fails the start (offline is fine).
-    if (e.source === 'startup') {
-      void (async () => {
-        const root = (await $.process.hookEnv()).CLAUDE_PLUGIN_ROOT
-        if (!root) return
-        const manifest = await $.fs.read(`${root}/.claude-plugin/plugin.json`)
-        const local = String(JSON.parse(typeof manifest === 'string' ? manifest : '{}').version ?? '')
-        const tags = await $.process.run(['git', 'ls-remote', '--tags', '--refs', 'https://github.com/jandyx/muster'], { timeoutMs: 10000 })
-        const latest = local && tags.exitCode === 0 ? newerRelease(local, tags.stdout) : ''
-        if (latest) $.ui.toast(`muster ${latest} is out (you have ${local}): claude plugin marketplace update muster && claude plugin update muster@muster`)
-      })().catch(() => {})
-    }
     if (e.source !== 'compact' || !e.session_id) return result
     // A reminder is not worth failing the session start over.
     const runs = await refreshRuns().then(() => read($, runsAtom)).catch(() => [] as Run[])
@@ -816,7 +805,22 @@ export const register: Register = on => {
     // shortcut: kept in memory, so a reload forgets it until the user's next message.
     // Only the person's own words: an inbox choice or a stall notice is a plugin's English, sent asUser or not.
     if (typed !== '' && !typed.startsWith('/') && e.origin?.kind !== 'plugin') lastSaid = typed.slice(0, 80)
-    if (/^\s*(\/muster(?!-stats(?:\s|$))(:muster)?\b|muster\s*:)/i.test(e.text ?? '')) void $.ui.open({ id: PANE, title: TITLE })
+    if (/^\s*(\/muster(?!-stats(?:\s|$))(:muster)?\b|muster\s*:)/i.test(e.text ?? '')) {
+      void $.ui.open({ id: PANE, title: TITLE })
+      // Say when a newer release is out, once per session on first use; never waits on or fails the prompt.
+      if (!updateChecked) {
+        updateChecked = true
+        void (async () => {
+          const root = (await $.process.hookEnv()).CLAUDE_PLUGIN_ROOT
+          if (!root) return
+          const manifest = await $.fs.read(`${root}/.claude-plugin/plugin.json`)
+          const local = String(JSON.parse(typeof manifest === 'string' ? manifest : '{}').version ?? '')
+          const tags = await $.process.run(['git', 'ls-remote', '--tags', '--refs', 'https://github.com/jandyx/muster'], { timeoutMs: 10000 })
+          const latest = local && tags.exitCode === 0 ? newerRelease(local, tags.stdout) : ''
+          if (latest) $.ui.toast(`muster ${latest} is out (you have ${local}): claude plugin marketplace update muster && claude plugin update muster@muster`)
+        })().catch(() => {})
+      }
+    }
     return next(e)
   })
 
