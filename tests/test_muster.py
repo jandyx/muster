@@ -1297,11 +1297,13 @@ class Clean(unittest.TestCase):
                 t.mkdir(parents=True)
                 (t / "status").write_text("done\n")
                 (t / "meta").write_text(f"cwd={cwd}\n")
-                for f in (t / "status", t / "meta", t, t.parent):
+                (t / "stream.jsonl").write_bytes(b"x" * 2_100_000)
+                for f in (*t.iterdir(), t, t.parent):
                     os.utime(f, (time.time() - age * 86400,) * 2)
             clean_cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db"))}
             out = M.clean(clean_cfg, days=14)
-            self.assertIn("20260101-0000-old", out)
+            self.assertRegex(out, r"20260101-0000-old  40d  2 MB to trim")
+            self.assertTrue((runs / "20260101-0000-old" / "task-a" / "stream.jsonl").exists())
             self.assertNotIn("20261117-0000-new", out)
             self.assertRegex(out, r"worktree .*repo-done \[muster/done\]: merged, .*   git -C .* worktree remove")
             self.assertRegex(out, r"worktree .*repo-open \[muster/open\]: 1 commits not in main, .*# keep or check first")
@@ -2658,6 +2660,7 @@ class Ledger(unittest.TestCase):
             runs, ledger, cfg = self.env(d)
             old_run = "20260101-0000-old"
             t = self.add(runs, old_run, "a", worker="saved", usage=self.usage(50, 25, 0.5))
+            (t / "stream.jsonl").write_bytes(b"x" * 2_100_000)
             old_time = time.time() - 40 * 86400
             for p in (*t.iterdir(), t, t.parent):
                 os.utime(p, (old_time, old_time))
@@ -2673,6 +2676,7 @@ class Ledger(unittest.TestCase):
 
             # When the ledger write fails, clean says so on its first line and still lists runs.
             t2 = self.add(runs, "20260102-0000-old2", "b", worker="w2")
+            (t2 / "stream.jsonl").write_bytes(b"x" * 2_100_000)
             for p in (*t2.iterdir(), t2, t2.parent):
                 os.utime(p, (old_time, old_time))
             corrupt = pathlib.Path(d, "corrupt.db")
@@ -2680,6 +2684,44 @@ class Ledger(unittest.TestCase):
             bad_out = M.clean({"runsDir": str(runs), "ledger": str(corrupt)}, days=14)
             self.assertIn(f"muster: ledger {corrupt}:", bad_out.splitlines()[0])
             self.assertIn("20260102-0000-old2", bad_out)
+
+    def test_clean_apply_trims_old_runs_and_keeps_what_the_pane_reads(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            big = b"x" * 2_100_000
+            ok = self.add(runs, "20260101-0000-old", "ok", worker="w", usage=self.usage(50, 25, 0.5))
+            bad = self.add(runs, "20260101-0000-old", "bad", worker="w")
+            (bad / "status").write_text("failed: worker exited 1\n")
+            for t in (ok, bad):
+                (t / "stream.jsonl").write_bytes(big)
+                (t / "log.txt").write_bytes(big)
+                (t / "changes.diff").write_bytes(big)
+                (t / "report.md").write_text("small\n")
+                (t / "prompt.md").write_text("# Task: x\n")
+                (t / "copy").mkdir()
+                (t / "copy" / "blob").write_bytes(big)
+            new = self.add(runs, "20261201-0000-new", "n", worker="w")
+            (new / "stream.jsonl").write_bytes(big)
+            old_time = time.time() - 40 * 86400
+            for p in (*ok.iterdir(), *bad.iterdir(), ok / "copy" / "blob", bad / "copy" / "blob", ok, bad, ok.parent):
+                os.utime(p, (old_time, old_time))
+
+            # --only trims nothing.
+            M.clean(cfg, days=14, apply=True, only=str(pathlib.Path(d, "nowhere")))
+            self.assertTrue((ok / "stream.jsonl").exists())
+
+            out = M.clean(cfg, days=14, apply=True)
+            self.assertIn("trimmed run 20260101-0000-old: 10 MB", out)
+            for t in (ok, bad):
+                self.assertFalse((t / "stream.jsonl").exists())
+                self.assertFalse((t / "copy").exists())
+                for keep in ("status", "meta", "prompt.md", "changes.diff", "report.md"):
+                    self.assertTrue((t / keep).exists(), (t.name, keep))
+            self.assertTrue((ok / "usage").exists())
+            self.assertFalse((ok / "log.txt").exists())
+            self.assertTrue((bad / "log.txt").exists())  # the pane reads a failed task's error line from it
+            self.assertTrue((new / "stream.jsonl").exists())
+            self.assertNotIn("20260101-0000-old", M.clean(cfg, days=14))
 
     def test_doctor_reports_ledger_inside_runs_dir_and_non_string_ledger(self):
         worker = {"type": "claude", "command": sys.executable}
