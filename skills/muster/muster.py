@@ -23,11 +23,13 @@
                                               ignored build output; exit 4 when all slots are busy
     muster.py clean [--days N] [--apply [--only PATH]]
                                               write settled work to the stats ledger, then list what could be
-                                              removed (runs untouched for N days, default 14; task worktrees and
-                                              reusable slots with build output size; muster/* branches). Without
-                                              --apply deletes nothing; --apply removes only merged, clean non-slot
-                                              task worktrees and merged muster/* branches (--only limits it to one
-                                              worktree and its branch) and never removes slot worktrees
+                                              removed (logs and work files of 1 MB and up in runs untouched for N
+                                              days, default 14; task worktrees and reusable slots with build output
+                                              size; muster/* branches). Without --apply deletes nothing; --apply
+                                              trims those runs (keeping the run folders and every file the pane
+                                              reads), removes only merged, clean non-slot task worktrees and merged
+                                              muster/* branches (--only limits it to one worktree and its branch,
+                                              and trims no runs) and never removes slot worktrees
     muster.py stats [--days N] [--since D] [--until D] [--by FIELDS | --json]
                                               group work by repo, type, tier, worker or model; filter by run
                                               folder age and first attempt's start date or time. Use --json
@@ -932,6 +934,42 @@ def du_mb(path):
     return du_kb(path) // 1024
 
 
+# What the pane, the review step and stats read from a task folder; trimming an old run keeps these.
+RUN_KEEP = {"status", "meta", "prompt.md", "result.md", "usage", "review.md", "decision.md", "changes.diff", "check.txt"}
+
+
+def run_trimmable(run_dir):
+    """[(path, kb)]: files and folders of 1 MB or more in `run_dir`'s task folders that the pane does not read
+    (worker logs, copies a worker made). A failed task keeps log.txt, where the pane finds its error line."""
+    paths = []
+    for t in sorted(glob.glob(os.path.join(run_dir, "*"))):
+        if not os.path.isdir(t) or os.path.islink(t):
+            continue
+        failed = read_text(os.path.join(t, "status")).startswith("failed") if os.path.isfile(os.path.join(t, "status")) else False
+        paths += [os.path.join(t, n) for n in os.listdir(t)
+                  if n not in RUN_KEEP and not (n == "log.txt" and failed) and not os.path.islink(os.path.join(t, n))]
+    if not paths:
+        return []
+    try:
+        out = subprocess.run(["du", "-sk", *paths], capture_output=True, text=True).stdout
+    except OSError:
+        return []
+    found = [(path, int(kb)) for line in out.splitlines() for kb, _, path in [line.partition("\t")] if kb.isdigit()]
+    return [(path, kb) for path, kb in found if kb >= 1024]
+
+
+def trim_run(run_dir):
+    """Delete what run_trimmable lists; returns the KB freed."""
+    freed = 0
+    for path, kb in run_trimmable(run_dir):
+        try:
+            shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+            freed += kb
+        except OSError:
+            pass
+    return freed
+
+
 def build_output_kb(path):
     existing = [d for name in BUILD_DIRS if os.path.isdir(d := os.path.join(path, name)) and not os.path.islink(d)]
     return du_kb(existing) if existing else None
@@ -1240,8 +1278,10 @@ def worktree(cfg, repo, task_id, base=None, *, now_fn=time.time):
 
 
 def clean(cfg, days=14, apply=False, only=None):
-    """What could be removed: runs untouched for `days`, task worktrees (with build output size) and muster/* branches.
-    Writes settled work to the stats ledger first. Without `apply`, deletes nothing; with `apply`, removes only merged,
+    """What could be removed: logs and work files in runs untouched for `days` (never the run folders or what the pane
+    reads), task worktrees (with build output size) and muster/* branches.
+    Writes settled work to the stats ledger first. Without `apply`, deletes nothing; with `apply`, trims those runs
+    (not with `only`) and removes only merged,
     clean non-slot task worktrees (not used by a queued or running task) and merged muster/* branches not checked out
     anywhere. Reusable slot worktrees (<repo>-muster-<n>) are never removed and are listed with build size and state."""
     ledger_errors = []
@@ -1278,11 +1318,13 @@ def clean(cfg, days=14, apply=False, only=None):
                 if repo:
                     repos.setdefault(os.path.realpath(repo), set())
         if not apply:
-            size = du_mb(d)
-            total += size
+            total += du_mb(d)
+        if only is None:
             newest = max((os.path.getmtime(f) for f in glob.glob(os.path.join(d, "**"), recursive=True)), default=0)
             if newest < cutoff and not busy:
-                old.append((name, int((now_ts - newest) // 86400), size, len(tasks)))
+                trim_kb = sum(kb for _, kb in run_trimmable(d))
+                if trim_kb:
+                    old.append((name, int((now_ts - newest) // 86400), trim_kb // 1024, len(tasks)))
     slots_dir = os.path.join(runs, ".slots")
     if os.path.isdir(slots_dir):
         for name in sorted(os.listdir(slots_dir)):
@@ -1303,6 +1345,8 @@ def clean(cfg, days=14, apply=False, only=None):
                 repo = main_checkout(only_real)
                 if repo:
                     repos.setdefault(os.path.realpath(repo), set())
+        for n, _, _, _ in old:
+            lines.append(f"trimmed run {n}: {trim_run(os.path.join(runs, n)) // 1024} MB of logs and work files")
         matched_only = False
         for repo in sorted(repos):
             trunk = trunk_of(repo)
@@ -1408,12 +1452,12 @@ def clean(cfg, days=14, apply=False, only=None):
         if only_real is not None and not matched_only:
             reason = "not found" if not os.path.exists(expand(only)) else "not a git worktree"
             lines.append(f"kept worktree {only}: {reason}")
-        elif not repos and only_real is None:
+        elif not repos and only_real is None and not old:
             lines.append("Nothing to clean.")
         return "\n".join(lines)
-    lines.append(f"Runs in {runs}: {total} MB in all. Untouched for {days}+ days, none running:")
-    lines += [f"  {n}  {age}d  {mb} MB  {k} tasks   rm -rf {shlex.quote(os.path.join(runs, n))}" for n, age, mb, k in old] \
-        or ["  none"]
+    lines.append(f"Runs in {runs}: {total} MB in all. Untouched for {days}+ days, none running, with logs and work "
+                 f"files the pane does not read (--apply deletes these; run folders and what the pane shows stay):")
+    lines += [f"  {n}  {age}d  {mb} MB to trim  {k} tasks" for n, age, mb, k in old] or ["  none"]
     for repo in sorted(repos):
         trunk = trunk_of(repo)
         local_head = local_head_of(repo)
