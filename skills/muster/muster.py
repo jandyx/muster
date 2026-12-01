@@ -1097,6 +1097,21 @@ def live_lease(runs, slot_real, tasks, now_ts):
     return lease
 
 
+def uncommitted(path, repo_real):
+    """Count uncommitted changes in worktree `path`, or None if git fails. Untracked symlinks into the main checkout
+    `repo_real` (shared node_modules, .env files) do not count: removing the worktree removes only the link."""
+    out = git(path, "status", "--porcelain", "--untracked-files=normal")
+    if out is None:
+        return None
+    prefix = repo_real.rstrip(os.sep) + os.sep
+    def shared_link(line):
+        rel = line[3:]
+        full = os.path.join(path, rel)
+        return line.startswith("?? ") and os.path.islink(full) and \
+            (os.path.realpath(full) + os.sep).startswith(prefix)
+    return sum(1 for line in out.splitlines() if not shared_link(line))
+
+
 def slot_state(repo_real, slot_path, branch, trunk, active_cwds, tasks, runs, now_ts, local_head=None):
     """Return (state, detail) for an existing worktree slot of `repo_real`: free, busy, dirty or unmerged."""
     wt_real = os.path.realpath(slot_path)
@@ -1107,10 +1122,9 @@ def slot_state(repo_real, slot_path, branch, trunk, active_cwds, tasks, runs, no
     lease = live_lease(runs, wt_real, tasks, now_ts)
     if lease:
         return "busy", f"leased by {lease.get('task') or 'unknown'}"
-    st_out = git(slot_path, "status", "--porcelain", "--untracked-files=normal")
-    if st_out is None:
+    dirty = uncommitted(slot_path, repo_real)
+    if dirty is None:
         return "dirty", "could not check git status"
-    dirty = len(st_out.splitlines())
     if dirty:
         return "dirty", f"{dirty} uncommitted changes"
     if branch:
@@ -1345,11 +1359,10 @@ def clean(cfg, days=14, apply=False, only=None):
                 if path_in_use(wt_real, active_cwds):
                     repo_lines.append(f"  kept {label}: in use by a queued or running task")
                     continue
-                st_out = git(path, "status", "--porcelain", "--untracked-files=normal")
-                if st_out is None:
+                dirty = uncommitted(path, os.path.realpath(repo))
+                if dirty is None:
                     repo_lines.append(f"  kept {label}: could not check git status")
                     continue
-                dirty = len(st_out.splitlines())
                 if dirty:
                     repo_lines.append(f"  kept {label}: {dirty} uncommitted changes")
                     continue
@@ -1423,7 +1436,7 @@ def clean(cfg, days=14, apply=False, only=None):
             if not os.path.isdir(path):
                 listed.append(f"  worktree {path}: folder is gone   git -C {shlex.quote(repo)} worktree prune")
                 continue
-            dirty = len((git(path, "status", "--porcelain", "--untracked-files=normal") or "").splitlines())
+            dirty = uncommitted(path, repo_real) or 0
             n = unmerged(repo, trunk, branch) if trunk and branch else None
             state = ("merged" if n == 0 else f"{n} commits not in {trunk}" if n else "merge state unknown") + \
                 (f", {dirty} uncommitted changes" if dirty else "")
