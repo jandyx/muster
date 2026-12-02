@@ -1,18 +1,22 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, Usage } from '../types'
+import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, Usage, Worktree } from '../types'
 
 const PANE = 'muster'
 const TITLE = 'Muster'
 const POLL_MS = 5000
 
 // Change a tag when its value's fields change, so a reload declines old values.
-const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-15' })
+const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-16' })
 const STATS_TABLES = ['Repos', 'Workers', 'Models'] as const
 const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shape: 'stats-5' })
 // The session's own subagents (`$.agent.list()`), refreshed every poll. They are not Muster runs: no worker,
 // no cost; the list is already bound to this session, so it needs no session filter.
+// This session's worktrees from `muster.py worktrees`, checked in the background: git and du are too slow to poll.
+const worktreesAtom = atom({ plugin: 'muster', key: 'worktrees' } as const, null as { checkedMs: number; items: Worktree[] } | null, { shape: 'worktrees-1' })
+// Worktrees are checked this often, and whenever another task of the session finishes.
+const WORKTREES_MS = 10 * 60_000
 const agentsAtom = atom({ plugin: 'muster', key: 'agents' } as const, [] as Agent[], { shape: 'agents-1' })
 // Fold the person chose, per run (`<run>`) and per status section (`<run>/<label>`). A run without an entry
 // folds once nothing in it runs; a section without one stays open.
@@ -208,6 +212,9 @@ const parseTime = (s: string | undefined) => {
   return Number.isNaN(ms) ? 0 : ms
 }
 
+// A worktree branch named after its task (`muster/<id>`, muster.py's default) only repeats the id.
+const branchNote = (t: Task) => (t.branch && t.branch !== `muster/${t.id}` ? ` · ⎇ ${t.branch}` : '')
+
 // Worker colors are theme keys, so they follow the person's light/dark theme.
 // Each worker name hashes to one theme key, so a worker keeps its color across runs and sessions.
 const WORKER_COLORS = ['merged', 'suggestion', 'claude', 'planMode', 'autoAccept', 'ide', 'remember', 'permission']
@@ -226,7 +233,35 @@ const sumUsage = (tasks: Task[]) => {
   const tokens = us.reduce((a, u) => a + u.input + u.output, 0)
   const billed = us.filter(u => u.billing === 'metered').reduce((a, u) => a + (u.usd ?? 0), 0)
   const equiv = us.filter(u => u.billing !== 'metered').reduce((a, u) => a + (u.usd ?? 0), 0)
-  return { count: us.length, tokens, billed, equiv }
+  const input = us.reduce((a, u) => a + u.input, 0)
+  const cached = input > 0 ? Math.round((us.reduce((a, u) => a + u.cached, 0) / input) * 100) : null
+  return { count: us.length, tokens, billed, equiv, cached }
+}
+// Below this cache hit rate the pane flags it: prompts that keep changing miss the cache and cost more.
+const LOW_CACHED = 80
+// Output tokens per second of wall time over finished tasks: throughput with tool and test time in it, not model speed.
+const tokPerSec = (tasks: Task[]) => {
+  const timed = tasks.filter(t => t.usage && t.startedMs > 0 && t.finishedMs > t.startedMs)
+  const secs = timed.reduce((a, t) => a + (t.finishedMs - t.startedMs) / 1000, 0)
+  return secs > 0 ? Math.round(timed.reduce((a, t) => a + t.usage!.output, 0) / secs) : null
+}
+// The session's split of tokens by worker, biggest first; past MAX_WORKERS the smallest merge into one row ('').
+const MAX_WORKERS = 5
+const workerShares = (tasks: Task[]) => {
+  const rows = [...new Set(tasks.map(t => t.worker))]
+    .map(worker => ({ worker, tasks: tasks.filter(t => t.worker === worker) }))
+    .map(r => ({ ...r, tokens: sumUsage(r.tasks).tokens }))
+    .filter(r => r.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens)
+  if (rows.length <= MAX_WORKERS) return rows
+  const rest = rows.slice(MAX_WORKERS - 1)
+  return [...rows.slice(0, MAX_WORKERS - 1), { worker: '', tasks: rest.flatMap(r => r.tasks), tokens: rest.reduce((a, r) => a + r.tokens, 0) }]
+}
+// The longest share bar, in cells; eighth blocks carry the remainder, and any share shows at least one.
+const SHARE_BAR = 12
+const shareBar = (cells: number) => {
+  const n = Math.max(1, Math.round(cells * 8))
+  return '█'.repeat(n >> 3) + (n % 8 ? '▏▎▍▌▋▊▉'[(n % 8) - 1] : '')
 }
 
 // Live progress of a running codex-type task, from its log: the agent's last "codex" note and last "exec" command.
@@ -325,16 +360,19 @@ const streamText = (text: string) =>
     }
   }).join('\n')
 
-// Progress the worker declared on its own line: "Progress: 45%" or "Progress: 12/40". Any other number in a log
-// belongs to a command's output (`df` printed 1% for a task half done), so it is not read as the task's progress.
-const readPct = (text: string): { pct: number; text: string } | null => {
+// Progress the worker declared on its own line: "Progress: 45%" or "Progress: 12/40", optionally followed by the step
+// it starts now ("Progress: 4/5 run the iOS tests"). Any other number in a log belongs to a command's output (`df`
+// printed 1% for a task half done), so it is not read as the task's progress.
+const readPct = (text: string): { pct: number; text: string; step: string } | null => {
   const lines = text.split('\n').slice(-400)
   for (let i = lines.length - 1; i >= 0; i--) {
-    const at = /^\s*progress:\s*(?:(\d{1,3})%|(\d{1,6})\s*\/\s*(\d{1,6}))\s*$/i.exec(lines[i]!)
+    const at = /^\s*progress:\s*(?:(\d{1,3})%|(\d{1,6})\s*\/\s*(\d{1,6}))(?:\s*[·:\-–—]?\s+(.*?))?\s*$/i.exec(lines[i]!)
     if (!at) continue
-    if (at[1] !== undefined && Number(at[1]) <= 100) return { pct: Number(at[1]), text: `${Number(at[1])}%` }
+    const step = (at[4] ?? '').replace(/[`*]/g, '').slice(0, 120)
+    if (at[1] !== undefined && Number(at[1]) <= 100) return { pct: Number(at[1]), text: `${Number(at[1])}%`, step }
     const [done, total] = [Number(at[2]), Number(at[3])]
-    if (done > 0 && done <= total) return { pct: Math.round((done / total) * 100), text: `${done}/${total} (${Math.round((done / total) * 100)}%)` }
+    // 0/N counts only with a step: it names the first one.
+    if ((done > 0 || step !== '') && total > 0 && done <= total) return { pct: Math.round((done / total) * 100), text: `${done}/${total} (${Math.round((done / total) * 100)}%)`, step }
   }
   return null
 }
@@ -637,6 +675,7 @@ export const register: Register = on => {
             lastCmd: live.lastCmd,
             pct: measure?.pct ?? null,
             pctText: measure?.text ?? '',
+            step: measure?.step ?? '',
             etaMs,
             logMs,
             phase,
@@ -663,17 +702,39 @@ export const register: Register = on => {
       }
       return ''
     }
-    // The pane keeps every run of this session, newest first, up to KEEP.
-    const KEEP = 30
+    // The pane keeps every run of this session: the session line on top sums them all.
     const loadRuns = async (): Promise<Run[]> => {
       if (!(await $.fs.exists(root))) return []
       const names = (await $.fs.list(root)).filter(r => r.kind === 'dir').map(r => r.name).sort().reverse()
       const mine: string[] = []
       for (const name of names) {
-        if (mine.length >= KEEP) break
         if (!sessionId || (await runOwner(name)) === sessionId) mine.push(name)
       }
       return Promise.all(mine.reverse().map(async name => ({ name, tasks: await loadTasks(name).catch(() => []) })))
+    }
+
+    let finishedSeen = -1
+    let checking = false
+    const checkWorktrees = async () => {
+      if (checking || !sessionId) return
+      checking = true
+      try {
+        const env = await $.process.hookEnv()
+        if (!env.CLAUDE_PLUGIN_ROOT) return
+        const config = await $.env.get('MUSTER_CONFIG')
+        const r = await $.process.run(['python3', `${env.CLAUDE_PLUGIN_ROOT}/skills/muster/muster.py`, 'worktrees', sessionId], {
+          env: config === undefined ? env : { ...env, MUSTER_CONFIG: config }, timeoutMs: 120_000,
+        })
+        if (r.exitCode !== 0 || r.isStdoutTruncated) return
+        const view = JSON.parse(r.stdout) as { version?: number; worktrees?: Worktree[] }
+        if (view?.version !== 1 || !Array.isArray(view.worktrees)) return
+        const checkedMs = await $.clock.now()
+        await update($, worktreesAtom, () => ({ checkedMs, items: view.worktrees! }))
+      } catch {
+        // A failed check keeps the last one; the next finish or timer tries again.
+      } finally {
+        checking = false
+      }
     }
 
     const poll = async () => {
@@ -682,6 +743,11 @@ export const register: Register = on => {
       const all = (await loadRuns().catch(() => [] as Run[])).filter(isMine)
       const shown = [...all].reverse()
       await update($, runsAtom, () => shown)
+      const settled = all.flatMap(r => r.tasks).filter(isFinished).length
+      if (all.length > 0 && settled !== finishedSeen) {
+        finishedSeen = settled
+        void checkWorktrees()
+      }
 
       // The session's own subagents, which the engine scopes to this session already.
       const agents = await $.agent.list().catch(() => [] as Agent[])
@@ -750,6 +816,7 @@ export const register: Register = on => {
     // The band above the prompt replaced the status line; clear what an older version pinned.
     $.ui.status(undefined)
     $.clock.every(POLL_MS, () => void poll())
+    $.clock.every(WORKTREES_MS, () => void checkWorktrees())
     void poll()
 
     return next(e)
@@ -1037,12 +1104,14 @@ export const register: Register = on => {
     const Worker = (w: string) => <Text bold color={workerColor(w)}>{w}</Text>
     const Tok = (n: number) => <Text bold>{fmtTokens(n)}</Text>
     const Usd = (usd: number, billing: string) => <Text bold color={usdColor(billing)}>{fmtUsd(usd, billing)}</Text>
-    const SumLine = (tasks: Task[], lead: string) => {
+    const Cached = (pct: number) => <Text color={pct < LOW_CACHED ? 'warning' : undefined}>{pct}% cached</Text>
+    const SumLine = (tasks: Task[], lead: string, withCached = false) => {
       const s = sumUsage(tasks)
       if (s.count === 0) return null
       return (
         <Text dimColor>
           {lead}{Tok(s.tokens)} tokens
+          {withCached && s.cached !== null && <Text> · {Cached(s.cached)}</Text>}
           {s.billed > 0 && <Text> · {Usd(s.billed, 'metered')} billed</Text>}
           {s.equiv > 0 && <Text> · {Usd(s.equiv, 'subscription')} sub</Text>}
         </Text>
@@ -1051,8 +1120,55 @@ export const register: Register = on => {
     const count = (run: Run) => {
       const latest = run.tasks.filter(t => attempts.latest.has(t))
       const n = (test: (t: Task) => boolean) => latest.filter(test).length
-      const extra = [[n(needsFixes), 'needs fixes'], [n(needsReview), 'needs review'], [n(isQueued), 'queued'], [n(isCanceled), 'canceled'], [retriedAttempts(run.tasks, attempts).length, 'retried']].filter(([k]) => k).map(([k, l]) => ` · ${k} ${l}`).join('')
-      return `${run.tasks.filter(isRunning).length} running · ${n(isDone)} done · ${n(isFailed)} failed${extra}`
+      // Only what is there: the session line and the band already say when nothing runs or fails.
+      return ([[run.tasks.filter(isRunning).length, 'running'], [n(isDone), 'done'], [n(isFailed), 'failed'], [n(needsFixes), 'needs fixes'], [n(needsReview), 'needs review'], [n(isQueued), 'queued'], [n(isCanceled), 'canceled'], [retriedAttempts(run.tasks, attempts).length, 'retried']] as const)
+        .filter(([k]) => k > 0).map(([k, l]) => `${k} ${l}`).join(' · ')
+    }
+    // The session's worker spend, which neither the status line (Claude's own usage) nor the band (what needs you) shows.
+    const all = runs.flatMap(r => r.tasks)
+    const shares = workerShares(all)
+    const shareTotal = shares.reduce((a, r) => a + r.tokens, 0)
+    const nameWidth = Math.max(...shares.map(r => (r.worker || 'other').length))
+    const shareRows = shares.map(r => ({ ...r, pct: Math.round((r.tokens / shareTotal) * 100), tps: tokPerSec(r.tasks), cached: sumUsage(r.tasks).cached }))
+    const tpsWidth = Math.max(0, ...shareRows.map(r => String(r.tps ?? '').length))
+    const worktrees = await read($, worktreesAtom)
+    const WorktreeLine = () => {
+      if (worktrees === null || worktrees.items.length === 0) return null
+      const here = worktrees.items.filter(w => w.state !== 'removed')
+      const n = (state: Worktree['state']) => worktrees.items.filter(w => w.state === state).length
+      const mb = here.reduce((a, w) => a + (w.mb ?? 0), 0)
+      const parts = ([['in use', n('in use')], ['dirty', n('dirty')], ['unmerged', n('unmerged')], ['merged', n('merged')], ['unknown', n('unknown')], ['cleaned', n('removed')]] as const).filter(([, k]) => k > 0)
+      return (
+        <Text dimColor>
+          {'  '}⎇ {here.length} worktrees
+          {parts.map(([label, k]) => <Text color={label === 'dirty' ? 'warning' : undefined}> · {k} {label}</Text>)}
+          {mb > 0 ? ` · ${mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`}` : ''} · checked {fmtElapsed(now - worktrees.checkedMs)} ago
+        </Text>
+      )
+    }
+    const SessionHeader = () => {
+      const retried = runs.reduce((a, r) => a + retriedAttempts(r.tasks, attempts).length, 0)
+      return (
+        <Box flexDirection="column" marginBottom={1}>
+          <Text>
+            <Text bold>Σ</Text> <Text dimColor>{runs.length} runs · {all.filter(t => attempts.latest.has(t)).length} tasks{retried > 0 ? ` · ${retried} retried` : ''}</Text>
+          </Text>
+          {SumLine(all, '  ', true)}
+          {WorktreeLine()}
+          {shareRows.length > 1 &&
+            shareRows.map(r => (
+              <Text dimColor>
+                {'  '}
+                {r.worker ? <Text color={workerColor(r.worker)}>{r.worker.padEnd(nameWidth)}</Text> : 'other'.padEnd(nameWidth)}
+                {'  '}
+                <Text color={r.worker ? workerColor(r.worker) : undefined}>{shareBar((r.tokens / shares[0]!.tokens) * SHARE_BAR).padEnd(SHARE_BAR)}</Text>
+                {'  '}{String(r.pct).padStart(3)}%
+                {tpsWidth > 0 && (r.tps === null ? ' '.repeat(tpsWidth + 8) : `  ${String(r.tps).padStart(tpsWidth)} tok/s`)}
+                {r.cached !== null && <Text>  {Cached(r.cached)}</Text>}
+              </Text>
+            ))}
+        </Box>
+      )
     }
     // The inbox: what only the user can settle, at the top. A choice goes to Claude as the user's own message; Other only
     // fills the prompt box for the user's own answer.
@@ -1101,7 +1217,7 @@ export const register: Register = on => {
               <Button key={`hide:${key}`} onPress={() => void record(id, HIDDEN)}>Hide</Button>
             </Box>
           )}
-          <Text dimColor>{'     '}{key}{t.branch ? ` · ⎇ ${t.branch}` : ''}</Text>
+          <Text dimColor>{'     '}{key}{branchNote(t)}</Text>
         </Box>
       )
     }
@@ -1138,6 +1254,7 @@ export const register: Register = on => {
         </Box>
         <Text dimColor>{e.props.isFocused ? '↑↓ scroll · Enter folds a run, section or agent' : 'Click or ctrl+x tab here to scroll and fold'}</Text>
         <Text> </Text>
+        {runs.length > 0 && SessionHeader()}
         {inbox.length > 0 && (
           <Box flexDirection="column" marginBottom={1}>
             <Text bold>⚖️ To decide · {inbox.length}</Text>
@@ -1214,7 +1331,7 @@ export const register: Register = on => {
                     </Text>
                     {isQueued(t) && <Text dimColor> · </Text>}
                     {isQueued(t) && (t.priority !== 0 ? <Text color="warning" bold>P{t.priority}</Text> : <Text dimColor>P0</Text>)}
-                    <Text dimColor>{t.startedMs > 0 ? ` · ${fmtElapsed((t.finishedMs || now) - t.startedMs)}` : ''}{t.branch ? ` · ⎇ ${t.branch}` : ''}</Text>
+                    <Text dimColor>{t.startedMs > 0 ? ` · ${fmtElapsed((t.finishedMs || now) - t.startedMs)}` : ''}{branchNote(t)}</Text>
                   </Text>
                   {isFailed(t) &&
                     t.reason !== '' &&
@@ -1239,7 +1356,15 @@ export const register: Register = on => {
                       {t.usage.peak && <Text bold color="error"> peak</Text>}
                     </Text>
                   )}
+                  {isRunning(t) && t.pctText !== '' && (
+                    <Text dimColor>
+                      {'    '}▰ {t.pctText}
+                      {t.step !== '' && <Text dimColor={false}> {t.step}</Text>}
+                      {t.pct === 100 ? ' · finishing' : t.etaMs > 0 ? ` · ${fmtEta(t.etaMs)}` : ''}
+                    </Text>
+                  )}
                   {isRunning(t) &&
+                    t.step === '' &&
                     t.progress !== '' &&
                     wrapCells(t.progress, detailWidth, MAX_LINES.progress).map((line, i) => (
                       <Text>
@@ -1255,12 +1380,6 @@ export const register: Register = on => {
                         {i === 0 ? '$' : ' '} {line}
                       </Text>
                     ))}
-                  {isRunning(t) && t.pctText !== '' && (
-                    <Text dimColor>
-                      {'    '}▰ {t.pctText}
-                      {t.pct === 100 ? ' · finishing' : t.etaMs > 0 ? ` · ${fmtEta(t.etaMs)}` : ''}
-                    </Text>
-                  )}
                   {isRunning(t) && t.phase !== '' && (
                     <Text dimColor>{'    '}{[t.phase, fmtElapsed(now - t.phaseMs)].filter(Boolean).join(' · ')}</Text>
                   )}

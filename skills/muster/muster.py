@@ -30,6 +30,9 @@
                                               reads), removes only merged, clean non-slot task worktrees and merged
                                               muster/* branches (--only limits it to one worktree and its branch,
                                               and trims no runs) and never removes slot worktrees
+    muster.py worktrees <session-id>            JSON for the pane: each worktree that session's tasks ran in, with
+                                              its state (in use, dirty, unmerged, merged, removed), commits not in
+                                              the trunk and size. Read-only: git status, git log and du
     muster.py stats [--days N] [--since D] [--until D] [--by FIELDS | --json]
                                               group work by repo, type, tier, worker or model; filter by run
                                               folder age and first attempt's start date or time. Use --json
@@ -1530,6 +1533,52 @@ def stats_bound(value, *, until=False):
     return bound
 
 
+def session_worktrees(cfg, session):
+    """The worktrees `session`'s tasks ran in, one entry per worktree: `state` is `in use` (a task of the session
+    still runs or waits there), `dirty`, `unmerged`, `merged`, `unknown`, or `removed` (the folder is gone). Read-only."""
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    cwds, active = {}, set()
+    for task in sorted(glob.glob(os.path.join(runs, "[!.]*", "*"))):
+        m = read_meta(task) if os.path.isdir(task) else {}
+        if m.get("session") != session or not m.get("cwd"):
+            continue
+        real = os.path.realpath(m["cwd"])
+        st = os.path.join(task, "status")
+        cwds.setdefault(real, m["cwd"])
+        if live(m, read_text(st).strip() if os.path.isfile(st) else ""):
+            active.add(real)
+    out, seen, repos = [], set(), {}
+    for real, cwd in sorted(cwds.items()):
+        if not os.path.isdir(real):
+            out.append({"path": cwd, "state": "removed"})
+            continue
+        top = (git(real, "rev-parse", "--show-toplevel") or "").strip()
+        repo = main_checkout(real)
+        if not top or not repo or os.path.realpath(top) == os.path.realpath(repo) or top in seen:
+            continue  # not in git, the main checkout itself, or a worktree already listed
+        seen.add(top)
+        repo_real = os.path.realpath(repo)
+        if repo_real not in repos:
+            repos[repo_real] = (trunk_of(repo), local_head_of(repo))
+        trunk, head = repos[repo_real]
+        branch = (git(top, "symbolic-ref", "-q", "--short", "HEAD") or "").strip()
+        entry = {"path": top, "branch": branch, "slot": is_slot(repo_real, top), "mb": du_mb(top)}
+        dirty = uncommitted(top, repo_real)
+        if path_in_use(os.path.realpath(top), active):
+            entry["state"] = "in use"
+        elif dirty:
+            entry["state"] = "dirty"
+        elif dirty is None or not branch:
+            entry["state"] = "unknown"
+        else:
+            n, _ = unmerged_against(repo, branch, trunk, head)
+            entry["state"] = "merged" if n == 0 else "unmerged" if n else "unknown"
+            if n:
+                entry["commits"] = n
+        out.append(entry)
+    return out
+
+
 def main_checkout(path):
     common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if common:
@@ -2824,6 +2873,9 @@ def main():
         except ValueError:
             sys.exit(__doc__)
         print(clean(cfg, days, apply="--apply" in opts, only=opts.get("--only")))
+        return
+    if cmd == "worktrees" and len(args) == 1:
+        print(json.dumps({"version": 1, "worktrees": session_worktrees(cfg, args[0])}))
         return
     if cmd == "workers":
         out = workers(cfg)

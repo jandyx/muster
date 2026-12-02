@@ -57,13 +57,18 @@ test('the pane shows each task of the newest run', async ($, on) => {
     expect((await ui.find({ type: 'Text', text: /A · codex-a/ }))?.text).toMatch(/A · codex-a · gpt-6-astra · 1m40s · ⎇ feat\/retry/)
     expect((await ui.find({ type: 'Text', text: /retry logic/ }))?.text).toMatch(/↳ retry logic added, see report\.md$/)
     expect((await ui.find({ type: 'Text', text: /B · deepseek/ }))?.text).toMatch(/B · deepseek · deepseek-flash · \d/)
-    expect((await ui.find({ type: 'Button', text: /20261101-0900-old/ }))?.text).toMatch(/[▸▾] 20261101-0900-old 0 running · 1 done/)
+    expect((await ui.find({ type: 'Button', text: /20261101-0900-old/ }))?.text).toMatch(/[▸▾] 20261101-0900-old 1 done$/)
     expect(await ui.find({ type: 'Button', text: /foreign/ })).toBeUndefined()
     // A folder with no status, meta or prompt.md (Claude's notes) is not a queued task.
     expect(await ui.find({ type: 'Text', text: /notes/ })).toBeUndefined()
     expect((await ui.find({ type: 'Text', text: /in 1\.51M/ }))?.text).toMatch(/in 1\.51M \(95% cached\) · out 14k · ≈\$2\.91/)
     expect((await ui.find({ type: 'Text', text: /in 28k/ }))?.text).toMatch(/out 3 · \$0\.0085 peak/)
-    expect((await ui.find({ type: 'Text', text: /Σ/ }))?.text).toMatch(/Σ 1\.55M tokens · \$0\.0085 billed · ≈\$2\.91 sub/)
+    expect((await ui.find({ type: 'Text', text: /Σ 1\.55M/ }))?.text).toMatch(/Σ 1\.55M tokens · \$0\.0085 billed · ≈\$2\.91 sub/)
+    // The session line on top: the foreign run stays out; cache rate and the worker split by tokens, biggest first.
+    expect((await ui.find({ type: 'Text', text: /runs · / }))?.text).toMatch(/^Σ 2 runs · \d+ tasks$/)
+    expect((await ui.find({ type: 'Text', text: /cached · / }))?.text).toMatch(/^ {2}1\.55M tokens · 93% cached · \$0\.0085 billed/)
+    expect((await ui.find({ type: 'Text', text: /codex-a +█/ }))?.text).toMatch(/^ {2}codex-a {3}████████████ {3}98%  141 tok\/s  95% cached$/)
+    expect((await ui.find({ type: 'Text', text: /deepseek +▎/ }))?.text).toMatch(/^ {2}deepseek {2}▎ {11} {4}2% {11} {2}0% cached$/)
     expect((await ui.find({ type: 'Text', text: /codex-a: / }))?.text).toMatch(/codex-a: 1\.52M tokens · ≈\$2\.91 sub/)
     // No empty subtotal row is drawn for a worker without usage.
     expect(await ui.find({ type: 'Text', text: /^\s*codex-b: $/ })).toBeUndefined()
@@ -157,7 +162,7 @@ const mountWith = async (
   $: any,
   on: any,
   tree: Record<string, string>,
-  opts: { config?: string; session?: string; clock?: boolean; agents?: any[]; toasts?: string[] } = {},
+  opts: { config?: string; session?: string; clock?: boolean; agents?: any[]; toasts?: string[]; run?: (argv: string[]) => any } = {},
 ) => {
   const dirs = new Map<string, Set<string>>()
   for (const path of Object.keys(tree)) {
@@ -193,7 +198,8 @@ const mountWith = async (
   })
   on('session.id', () => ({ value: opts.session ?? 'S1' }))
   on('agent.list', () => ({ value: opts.agents ?? [] }))
-  on('process.run', () => ({ value: { stdout: '', stderr: '', exitCode: 0 } }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/plugin' } }))
+  on('process.run', (_: any, e: any) => ({ value: opts.run?.(e.argv) ?? { stdout: '', stderr: '', exitCode: 0 } }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 }
@@ -269,6 +275,33 @@ test('a running task shows only the progress it declared, not numbers from comma
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /▰ 12\/40 \(30%\)/ }))?.text).toMatch(/▰ 12\/40 \(30%\)$/)
   expect((await ui.findAll({ type: 'Text' })).filter((r: any) => /▰/.test(r.text))).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('the step a worker declares with its progress replaces its last note, and a default branch is not repeated', async ($, on) => {
+  const t = tree('/h/.muster/runs', {
+    '20261105-1000-x': {
+      A: { ...task('running', 'pid=0\ncwd=/wa\n'), title: 'building' },
+      B: { ...task('running', 'pid=0\ncwd=/wb\n'), title: 'starting' },
+      C: { ...task('running', 'pid=0\n'), title: 'plain' },
+    },
+  })
+  t['/h/.muster/runs/20261105-1000-x/A/log.txt'] = 'codex\nUpdated the existing tests and added coverage.\n\nProgress: 4/5 run the iOS unit tests\n'
+  t['/h/.muster/runs/20261105-1000-x/B/log.txt'] = 'Progress: 0/3 read the parser\n'
+  t['/h/.muster/runs/20261105-1000-x/C/log.txt'] = 'codex\nLooking around.\n\nProgress: 0/3\n'
+  t['/wa/.git'] = 'gitdir: /repo/.git/worktrees/wa\n'
+  t['/repo/.git/worktrees/wa/HEAD'] = 'ref: refs/heads/muster/A\n'
+  t['/wb/.git'] = 'gitdir: /repo/.git/worktrees/wb\n'
+  t['/repo/.git/worktrees/wb/HEAD'] = 'ref: refs/heads/feat/b\n'
+  await mountWith($, on, t)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /▰ 4\/5/ }))?.text).toMatch(/▰ 4\/5 \(80%\) run the iOS unit tests$/)
+  expect(await ui.find({ type: 'Text', text: /Updated the existing tests/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /▰ 0\/3/ }))?.text).toMatch(/▰ 0\/3 \(0%\) read the parser$/)
+  // A bare 0/N is no reading, and with no step the last note stays.
+  expect((await ui.find({ type: 'Text', text: /Looking around/ }))?.text).toMatch(/↻ Looking around\.$/)
+  expect((await ui.find({ type: 'Text', text: /^\s+A · w1/ }))?.text).not.toMatch(/⎇/)
+  expect((await ui.find({ type: 'Text', text: /^\s+B · w1/ }))?.text).toMatch(/⎇ feat\/b$/)
   await ui.unmount()
 })
 
@@ -382,7 +415,7 @@ test('queued tasks show their dependencies and priority, in the order they will 
   expect((await ui.find({ type: 'Text', text: /C · / }))?.text).toMatch(/C · w1 · queued #3, /)
   expect((await ui.find({ type: 'Text', text: /old approach/ }))?.text).toMatch(/⊘ old approach/)
   expect((await ui.find({ type: 'Button', text: /Canceled/ }))?.text).toMatch(/Canceled · 1/)
-  expect((await ui.find({ type: 'Button', text: /20261105-1000-q/ }))?.text).toMatch(/1 running · 0 done · 0 failed · 5 queued · 1 canceled/)
+  expect((await ui.find({ type: 'Button', text: /20261105-1000-q/ }))?.text).toMatch(/ 1 running · 5 queued · 1 canceled$/)
   await ui.unmount()
   const band = await $.ui.mount({ plugin: 'muster', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false } as any })
   expect((await band.find({ type: 'Text', text: /^○ queued/ }))?.text).toMatch(/^○ queued ×5/)
@@ -626,8 +659,41 @@ test('a rerun under another name in another run replaces the attempt it names', 
   expect((await band.find({ type: 'Text', text: /1\/5/ }))?.text).toMatch(/1\/5/)
   await band.unmount()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Button', text: new RegExp(first) }))?.text).toMatch(/0 running · 1 done · 0 failed · 1 retried$/)
+  expect((await ui.find({ type: 'Button', text: new RegExp(first) }))?.text).toMatch(/-first 1 done · 1 retried$/)
   expect((await ui.find({ type: 'Button', text: new RegExp(second) }))?.text).toMatch(/1 running · 1 done · 3 failed$/)
+  await ui.unmount()
+})
+
+test('the session line counts every run of the session, however many', async ($, on) => {
+  const runs = Object.fromEntries(Array.from({ length: 35 }, (_, i) => [`20261118-${String(i).padStart(4, '0')}-r`, { a: task('done') }]))
+  await mountWith($, on, tree('/h/.muster/runs', { ...runs, '20261118-9999-foreign': { a: task('done', 'session=OTHER\n') } }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /runs · / }))?.text).toMatch(/^Σ 35 runs · 35 tasks$/)
+  await ui.unmount()
+})
+
+test('the session line shows its worktrees from a background check, and a finished task checks again', async ($, on) => {
+  const clock = mock.clock(on, { now: new Date('2026-11-05T11:32:00').getTime() })
+  const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: task('done'), B: task('running', 'pid=0\n') } })
+  const calls: string[][] = []
+  const items = [
+    { path: '/w/a', state: 'merged', mb: 600 }, { path: '/w/b', state: 'unmerged', mb: 1200, commits: 3 },
+    { path: '/w/c', state: 'dirty', mb: 300 }, { path: '/w/d', state: 'removed' },
+  ]
+  await mountWith($, on, t, {
+    clock: true,
+    run: argv => (argv[2] === 'worktrees' ? (calls.push(argv), { stdout: JSON.stringify({ version: 1, worktrees: items }), stderr: '', exitCode: 0 }) : undefined),
+  })
+  await clock.settle()
+  expect(calls).toEqual([['python3', '/plugin/skills/muster/muster.py', 'worktrees', 'S1']])
+  await clock.advance(120_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /⎇ \d+ worktrees/ }))?.text).toMatch(/^ {2}⎇ 3 worktrees · 1 dirty · 1 unmerged · 1 merged · 1 cleaned · 2\.1 GB · checked 2m00s ago$/)
+  // Nothing new finished: no second check until a task does.
+  expect(calls).toHaveLength(1)
+  t['/h/.muster/runs/20261105-1000-x/B/status'] = 'done\n'
+  await clock.advance(5000)
+  expect(calls).toHaveLength(2)
   await ui.unmount()
 })
 
@@ -681,7 +747,7 @@ test('a task needing review or fixes gets its own section and count, and is not 
   await mountWith($, on, t)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   // Nothing runs, yet the run stays open and does not read as all done.
-  expect((await ui.find({ type: 'Button', text: new RegExp(run) }))?.text).toMatch(/^▾ .* 0 running · 2 done · 0 failed · 1 needs fixes · 2 needs review$/)
+  expect((await ui.find({ type: 'Button', text: new RegExp(run) }))?.text).toMatch(/^▾ \S+ 2 done · 1 needs fixes · 2 needs review$/)
   const heads = (await ui.findAll({ type: 'Button' })).map((r: any) => (r.text as string).trim()).filter(r => /· \d+$/.test(r))
   expect(heads).toEqual(['▾ Needs fixes · 1', '▾ Needs review · 2', '▾ Done · 2'])
   expect((await ui.find({ type: 'Text', text: /Rejected work/ }))?.text).toMatch(/! Rejected work · needs fixes$/)

@@ -3619,6 +3619,44 @@ class Worktree(unittest.TestCase):
             self.assertEqual({pathlib.Path(p).name for p in thread_paths | sub_paths},
                              {f"repo-muster-{i}" for i in range(1, 5)})
 
+    def test_session_worktrees_reports_each_worktree_of_the_session_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            runs = pathlib.Path(d, "runs")
+            cfg = {"runsDir": str(runs)}
+            trees = {name: pathlib.Path(d, f"repo-{name}") for name in ("merged", "unmerged", "dirty", "gone", "other")}
+            for name, path in trees.items():
+                g("worktree", "add", "-q", str(path), "-b", f"muster/{name}")
+            (trees["unmerged"] / "u.txt").write_text("u\n")
+            g("add", "u.txt", cwd=trees["unmerged"])
+            g("commit", "-qm", "unmerged", cwd=trees["unmerged"])
+            (trees["dirty"] / "x.txt").write_text("x\n")
+            g("worktree", "remove", "--force", str(trees["gone"]))
+            (trees["merged"] / "sub").mkdir()
+
+            def task(run, tid, cwd, session="S1", status="done"):
+                t = runs / run / tid
+                t.mkdir(parents=True)
+                (t / "meta").write_text(f"session={session}\ncwd={cwd}\n")
+                (t / "status").write_text(status + "\n")
+            task("r1", "a", trees["merged"])
+            task("r1", "b", trees["merged"] / "sub")  # same worktree, listed once
+            task("r1", "c", trees["unmerged"])
+            task("r2", "d", trees["dirty"])
+            task("r2", "e", trees["gone"])
+            task("r2", "f", repo)  # the main checkout is no worktree
+            task("r3", "g", trees["other"], session="S2")
+
+            got = {os.path.basename(w["path"]): w for w in M.session_worktrees(cfg, "S1")}
+            self.assertEqual({k: w["state"] for k, w in got.items()},
+                             {"repo-merged": "merged", "repo-unmerged": "unmerged", "repo-dirty": "dirty", "repo-gone": "removed"})
+            self.assertEqual(got["repo-unmerged"]["commits"], 1)
+            self.assertEqual(got["repo-merged"]["branch"], "muster/merged")
+            self.assertIsInstance(got["repo-merged"]["mb"], int)
+            # Nothing was changed: every worktree and branch is still there.
+            self.assertTrue(trees["merged"].is_dir() and (trees["dirty"] / "x.txt").exists())
+
     def test_clean_keeps_slots_and_lists_states_with_build_size(self):
         with tempfile.TemporaryDirectory() as d:
             d = os.path.realpath(d)

@@ -55,7 +55,7 @@ Once the user has asked for muster in this conversation, keep routing implementa
    - Do not commit, push, rebase, or open a pull request unless this task says so.
    - Never write CI skip markers ([skip ci], [ci skip], [no ci], [skip actions], [actions skip], skip-checks: true) in a commit message unless this task says the commit is meant to skip CI.
    - No new dependencies unless this task says so.
-   - When a planned step finishes, print a line of its own: `Progress: <steps done>/<steps planned>`.
+   - Before the first planned step and when each one finishes, print a line of its own: `Progress: <steps done>/<steps planned> <the step starting now, a few words in the language of this task's title>`, e.g. `Progress: 2/5 run the parser tests`.
    - Change only what this task needs, plus files the change strictly requires (callers, tests, types); list each extra file with its reason. Never edit what "Not this task" lists. Report BLOCKED instead of guessing when the task needs a design choice it does not settle, or more than a few files beyond the expected ones.
    - Follow the codebase's patterns and reuse its helpers. No refactors, renames or cleanups outside the task; no options, abstractions or fallbacks "for later".
    - Tests check real behavior, not mocks, and fail if the change is reverted. Never weaken, skip or delete a test to make it pass. A flaky test is not fixed by rerunning, sleeps or retries: find the cause, or leave it failing and say why.
