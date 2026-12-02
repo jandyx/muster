@@ -26,6 +26,8 @@ export type Task = {
   // Progress the worker printed as it went ("12/40 (30%)") and an ETA from its rate, both best effort.
   pct: number | null
   pctText: string
+  // The step the worker said it starts now, from the same line ("Progress: 4/5 run the iOS tests"); else ''.
+  step: string
   etaMs: number
   logMs: number
   // What a running task does once its worker has exited (the done check, saving results), and since when; else ''.
@@ -46,6 +48,15 @@ export type Usage = {
   peak?: boolean
 }
 export type Run = { name: string; tasks: Task[] }
+// One worktree a session's tasks ran in, from `muster.py worktrees <session>`. `removed`: the folder is gone.
+export type Worktree = {
+  path: string
+  state: 'in use' | 'dirty' | 'unmerged' | 'merged' | 'unknown' | 'removed'
+  branch?: string
+  slot?: boolean
+  mb?: number
+  commits?: number
+}
 
 export type StatsTable = {
   columns: string[]
@@ -104,6 +115,7 @@ declare module 'claude-code' {
       nudged: Shaped<string[]>
       sent: Shaped<Record<string, string>>
       folds: Shaped<Record<string, boolean>>
+      worktrees: Shaped<{ checkedMs: number; items: Worktree[] } | null>
     }
   }
 }
