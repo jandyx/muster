@@ -131,6 +131,112 @@ class Usage(unittest.TestCase):
             ]) + "\n")
             self.assertEqual(M.usage_agy(str(agy_task), PRICES, "subscription", "gemini-x")["api_s"], 20.0)
 
+    def test_ctx_parsers_and_usage_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Codex: rollout with two token_count events (peak > final now) + model_context_window.
+            home, codex_task = pathlib.Path(d, "home"), pathlib.Path(d, "codex-task")
+            (home / "sessions/2026/11/05").mkdir(parents=True)
+            codex_task.mkdir()
+            (codex_task / "log.txt").write_text("session id: ctx-1\n")
+            rollout = home / "sessions/2026/11/05/rollout-x-ctx-1.jsonl"
+            ev = lambda tot, inp, win: json.dumps({"payload": {"type": "token_count", "info": {
+                "model_context_window": win,
+                "total_token_usage": {"total_tokens": tot},
+                "last_token_usage": {"input_tokens": inp, "cached_input_tokens": 0, "output_tokens": 100}}}})
+            rollout.write_text("\n".join([
+                json.dumps({"payload": {"model": "gpt-6-astra"}}),
+                ev(300_100, 300_000, 828_000),
+            ]) + "\n")
+            state = {}
+            self.assertEqual(M.ctx_codex(str(codex_task), str(home), state=state, final=False), (300_000, 300_000, 828_000))
+            offset_after_first = state["offset"]
+            self.assertGreater(offset_after_first, 0)
+            # Append a second event (smaller now than peak) plus an incomplete trailing line.
+            with open(rollout, "a") as f:
+                f.write(ev(520_200, 220_000, 828_000) + "\n{\"payload\":")
+            self.assertEqual(M.ctx_codex(str(codex_task), str(home), state=state, final=False), (220_000, 300_000, 828_000))
+            self.assertGreater(state["offset"], offset_after_first)
+            self.assertEqual(M.ctx_codex(str(codex_task), str(home)), (220_000, 300_000, 828_000))
+            u_codex = M.usage_codex(str(codex_task), str(home), PRICES, "subscription")
+            self.assertEqual((u_codex["ctx_peak"], u_codex["ctx_window"]), (300_000, 828_000))
+
+            # Claude: assistant lines (input + cache_read + cache_creation) plus result with contextWindow.
+            claude_task = pathlib.Path(d, "claude-task")
+            claude_task.mkdir()
+            (claude_task / "stream.jsonl").write_text("\n".join([
+                json.dumps({"type": "system", "subtype": "init", "model": "claude-sonnet-4-6[1m]"}),
+                json.dumps({"type": "assistant", "message": {"model": "claude-sonnet-4-6[1m]", "usage": {
+                    "input_tokens": 10_000, "cache_read_input_tokens": 200_000, "cache_creation_input_tokens": 50_000}}}),
+                json.dumps({"type": "assistant", "message": {"usage": {
+                    "input_tokens": 5_000, "cache_read_input_tokens": 150_000, "cache_creation_input_tokens": 0}}}),
+            ]) + "\n")
+            # Before result line arrives, [1m] model suffix gives 1_000_000 window.
+            self.assertEqual(M.ctx_claude(str(claude_task)), (155_000, 260_000, 1_000_000))
+            with open(claude_task / "stream.jsonl", "a") as f:
+                f.write(json.dumps({
+                    "type": "result", "result": "OK",
+                    "modelUsage": {"claude-sonnet-4-6[1m]": {
+                        "inputTokens": 15_000, "outputTokens": 500, "cacheReadInputTokens": 350_000,
+                        "cacheCreationInputTokens": 50_000, "contextWindow": 1_048_576,
+                    }},
+                }) + "\n")
+            self.assertEqual(M.ctx_claude(str(claude_task)), (155_000, 260_000, 1_048_576))
+            u_claude = M.usage_claude(str(claude_task), PRICES, "metered", datetime.datetime(2026, 11, 5, 12, tzinfo=datetime.timezone.utc))
+            self.assertEqual((u_claude["ctx_peak"], u_claude["ctx_window"]), (260_000, 1_048_576))
+
+            # agy: step_updates carrying usage (input_tokens + cache_read_tokens), window unknown.
+            agy_task = pathlib.Path(d, "agy-task")
+            agy_task.mkdir()
+            (agy_task / "stream.jsonl").write_text("\n".join([
+                json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "usage": {"input_tokens": 40_000, "cache_read_tokens": 250_000}}}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool"}}),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "usage": {"input_tokens": 20_000, "cache_read_tokens": 180_000}}}),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK", "usage": {"input_tokens": 60_000, "output_tokens": 1_000, "cache_read_tokens": 430_000}}}),
+            ]) + "\n")
+            self.assertEqual(M.ctx_agy(str(agy_task)), (200_000, 290_000, None))
+            u_agy = M.usage_agy(str(agy_task), PRICES, "subscription", "gemini-x")
+            self.assertEqual(u_agy["ctx_peak"], 290_000)
+            self.assertNotIn("ctx_window", u_agy)
+            # Worker contextWindow overrides window for any type.
+            self.assertEqual(M.task_ctx(str(agy_task), "agy", {"contextWindow": 500_000}), (200_000, 290_000, 500_000))
+            self.assertIn("ctx", M.RUN_KEEP)
+
+    def test_live_ctx_file_and_context_window_override_in_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            gate = pathlib.Path(d, "go")
+            fake = pathlib.Path(d, "fake-claude")
+            fake.write_text(
+                "#!/bin/sh\ncat >/dev/null\n"
+                "echo '{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":50000,\"cache_read_input_tokens\":240000,\"cache_creation_input_tokens\":0}}}'\n"
+                f"i=0; while [ ! -f '{gate}' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\n"
+                "echo '{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":10000,\"cache_read_input_tokens\":140000,\"cache_creation_input_tokens\":0}}}'\n"
+                "echo '{\"type\":\"result\",\"result\":\"DONE\",\"modelUsage\":{\"deepseek-flash\":"
+                "{\"inputTokens\":60000,\"outputTokens\":1000,\"cacheReadInputTokens\":380000}}}'\n"
+            )
+            fake.chmod(0o755)
+            task = pathlib.Path(d, "run/a")
+            task.mkdir(parents=True)
+            (task / "prompt.md").write_text("# t\n")
+            cfg = {"runsDir": d, "workers": {"ds": {"type": "claude", "command": str(fake), "billing": "metered", "contextWindow": 1_000_000}}}
+            rc = []
+            with unittest.mock.patch.object(M, "CTX_POLL_S", 0.05):
+                t = threading.Thread(target=lambda: rc.append(M.run(cfg, "ds", str(task), d)))
+                t.start()
+                live_ctx = None
+                for _ in range(100):
+                    if (task / "ctx").exists():
+                        live_ctx = json.loads((task / "ctx").read_text())
+                        break
+                    time.sleep(0.05)
+                gate.write_text("go\n")
+                t.join(timeout=20)
+            self.assertEqual(rc, [0])
+            self.assertEqual(live_ctx, {"now": 290_000, "peak": 290_000, "window": 1_000_000})
+            ctx = json.loads((task / "ctx").read_text())
+            self.assertEqual(ctx, {"now": 150_000, "peak": 290_000, "window": 1_000_000})
+            u = json.loads((task / "usage").read_text())
+            self.assertEqual((u["ctx_peak"], u["ctx_window"]), (290_000, 1_000_000))
+
 
 class Run(unittest.TestCase):
     def test_claude_worker_end_to_end(self):
@@ -1448,6 +1554,25 @@ class Watch(unittest.TestCase):
                            env=dict(os.environ, MUSTER_CONFIG="/nonexistent/config.json"), capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("stalled: a", r.stdout)
+
+    def test_high_context_is_reported_once_and_skipped_when_window_unknown(self):
+        t = self.task("a", silent=5)
+        u = self.task("b", silent=5)
+        (t / "ctx").write_text(json.dumps({"now": 663_000, "peak": 663_000, "window": 828_000}))
+        (u / "ctx").write_text(json.dumps({"now": 900_000, "peak": 900_000, "window": None}))
+        out = self.watch()
+        self.assertIn("a on w1, ctx 663k / 828k (80%)", out)
+        self.assertIn("split the task or cancel it if it is still reading broadly", out)
+        self.assertNotIn("b on w1", out)
+        self.assertEqual(M.read_meta(str(t)).get("ctx_reported"), "1")
+        self.assertIsNone(M.read_meta(str(u)).get("ctx_reported"))
+        self.assertEqual((t / "status").read_text().strip(), "running")  # watch stops nothing
+        # Second watch does not report the same task again.
+        self.finish_soon(t)
+        self.finish_soon(u)
+        out2 = self.watch()
+        self.assertTrue(out2.startswith("all tasks finished"))
+        self.assertNotIn("ctx 663k", out2)
 
 
 class MoreGuards(unittest.TestCase):
@@ -3949,6 +4074,15 @@ class Worktree(unittest.TestCase):
         for bad in (0, -1, -5, True, False, 1.5, "3", None, [3]):
             probs = "\n".join(M.doctor({**base, "slots": bad}))
             self.assertIn("slots:", probs, repr(bad))
+
+    def test_doctor_validates_context_window(self):
+        mk = lambda cw: {"workers": {"c": {"type": "claude", "command": sys.executable, "contextWindow": cw}},
+                         "routing": [{"match": "*", "workers": ["c"]}]}
+        for good in (200_000, 1_000_000):
+            self.assertEqual(M.doctor(mk(good)), [], good)
+        for bad in (0, -100, True, False, 1.5, "1m", None):
+            probs = "\n".join(M.doctor(mk(bad)))
+            self.assertIn("workers.c.contextWindow:", probs, repr(bad))
 
     @classmethod
     def _init_repo_with_origin(cls, root):

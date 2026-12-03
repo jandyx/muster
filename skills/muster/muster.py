@@ -14,8 +14,9 @@
     muster.py recheck <task-dir> [--check CMD]
                                               rerun the done check of a check-failed task (defaults to meta's
                                               check_cmd); updates status to done on pass
-    muster.py watch <run-dir> [--stall-min N] wait until every task has finished or a running worker's log has been
-                                              silent for N minutes (default 10), and say which; stops nothing
+    muster.py watch <run-dir> [--stall-min N] wait until every task has finished, a running worker's log has been
+                                              silent for N minutes (default 10), or its context reaches 80% of its
+                                              window, and say which; stops nothing
     muster.py usage <task-dir>                (re)compute <task-dir>/usage for a finished task
     muster.py worktree <repo> <task-id> [--base REF]
                                               pick or create a reusable slot worktree (<repo>-muster-<n>, up to
@@ -67,6 +68,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -711,6 +713,241 @@ def _codex_api_seconds(first_ts, last_ts, tool_spans):
     return round(api_s, 1) if api_s > 0 else None
 
 
+def _pos_int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+
+def _nonneg_int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
+def _read_new_lines(path, state, *, final=True):
+    """Lines appended to `path` since state['offset']; when not `final`, holds back any trailing incomplete line."""
+    if state is not None and state.get("path") != path:
+        state["path"] = path
+        state["offset"] = 0
+    offset = state.get("offset", 0) if state is not None else 0
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return []
+    if size < offset:
+        offset = 0
+    if size == offset:
+        return []
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            chunk = f.read()
+    except OSError:
+        return []
+    if not chunk:
+        return []
+    if not final:
+        nl = chunk.rfind(b"\n")
+        if nl == -1:
+            return []
+        chunk = chunk[:nl]
+        new_offset = offset + nl + 1
+    else:
+        new_offset = offset + len(chunk)
+    if state is not None:
+        state["offset"] = new_offset
+    return chunk.decode("utf-8", "replace").splitlines()
+
+
+def _codex_ctx_step(pl):
+    if pl.get("type") != "token_count":
+        return None, None
+    info = pl.get("info")
+    if not isinstance(info, dict):
+        return None, None
+    last = info.get("last_token_usage")
+    ctx = _pos_int(last.get("input_tokens")) if isinstance(last, dict) else None
+    win = _pos_int(info.get("model_context_window"))
+    return ctx, win
+
+
+def _claude_ctx_step(o):
+    typ = o.get("type")
+    ctx, model, model_usage = None, None, None
+    if typ == "system" and o.get("subtype") == "init":
+        if isinstance(o.get("model"), str) and o["model"]:
+            model = o["model"]
+    elif typ == "assistant":
+        msg = o.get("message")
+        if isinstance(msg, dict):
+            if isinstance(msg.get("model"), str) and msg["model"]:
+                model = msg["model"]
+            u = msg.get("usage")
+            if isinstance(u, dict) and any(
+                k in u for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+            ):
+                total = (
+                    _nonneg_int(u.get("input_tokens"))
+                    + _nonneg_int(u.get("cache_read_input_tokens"))
+                    + _nonneg_int(u.get("cache_creation_input_tokens"))
+                )
+                if total > 0:
+                    ctx = total
+    if typ == "result" or "modelUsage" in o:
+        mu = o.get("modelUsage")
+        if isinstance(mu, dict):
+            model_usage = mu
+    return ctx, model, model_usage
+
+
+def _claude_ctx_window(model, model_usage):
+    if isinstance(model_usage, dict):
+        if isinstance(model, str) and isinstance(model_usage.get(model), dict):
+            cw = _pos_int(model_usage[model].get("contextWindow"))
+            if cw is not None:
+                return cw
+        cws = [_pos_int(u.get("contextWindow")) for u in model_usage.values() if isinstance(u, dict)]
+        cws = [w for w in cws if w is not None]
+        if cws:
+            return max(cws)
+    if isinstance(model, str) and model.lower().endswith("[1m]"):
+        return 1_000_000
+    if isinstance(model_usage, dict) and any(isinstance(k, str) and k.lower().endswith("[1m]") for k in model_usage):
+        return 1_000_000
+    return None
+
+
+def _agy_ctx_step(o):
+    if o.get("event") != "step_update":
+        return None
+    su = o.get("step_update")
+    if not isinstance(su, dict):
+        return None
+    u = su.get("usage")
+    if not isinstance(u, dict) or ("input_tokens" not in u and "cache_read_tokens" not in u):
+        return None
+    total = _nonneg_int(u.get("input_tokens")) + _nonneg_int(u.get("cache_read_tokens"))
+    return total if total > 0 else None
+
+
+def ctx_codex(task, home, state=None, *, final=True):
+    """(now, peak, window) per-call context tokens from a codex task's rollout."""
+    st = state if state is not None else {}
+    now_tok, peak_tok, win = st.get("now", 0), st.get("peak", 0), st.get("window")
+    path = st.get("path")
+    if not path:
+        try:
+            log = read_text(os.path.join(task, "log.txt"))
+        except OSError:
+            return now_tok, peak_tok, win
+        m = re.search(r"^session id: (\S+)", log, re.M)
+        path = next(codex_rollouts(home, m.group(1)), None) if m else None
+        if not path:
+            return now_tok, peak_tok, win
+    for line in _read_new_lines(path, st, final=final):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        pl = d.get("payload")
+        if not isinstance(pl, dict):
+            continue
+        c, w = _codex_ctx_step(pl)
+        if c is not None:
+            now_tok = c
+            if c > peak_tok:
+                peak_tok = c
+        if w is not None:
+            win = w
+    st["now"], st["peak"], st["window"] = now_tok, peak_tok, win
+    return now_tok, peak_tok, win
+
+
+def ctx_claude(task, state=None, *, final=True):
+    """(now, peak, window) per-call context tokens from a claude task's stream.jsonl."""
+    st = state if state is not None else {}
+    now_tok, peak_tok = st.get("now", 0), st.get("peak", 0)
+    model, model_usage = st.get("model"), st.get("model_usage")
+    path = os.path.join(task, "stream.jsonl")
+    for line in _read_new_lines(path, st, final=final):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        c, m, mu = _claude_ctx_step(o)
+        if m:
+            model = m
+        if mu is not None:
+            model_usage = mu
+        if c is not None:
+            now_tok = c
+            if c > peak_tok:
+                peak_tok = c
+    st["now"], st["peak"], st["model"], st["model_usage"] = now_tok, peak_tok, model, model_usage
+    return now_tok, peak_tok, _claude_ctx_window(model, model_usage)
+
+
+def ctx_agy(task, state=None, *, final=True):
+    """(now, peak, window) per-call context tokens from an agy task's stream.jsonl."""
+    st = state if state is not None else {}
+    now_tok, peak_tok = st.get("now", 0), st.get("peak", 0)
+    path = os.path.join(task, "stream.jsonl")
+    for line in _read_new_lines(path, st, final=final):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        c = _agy_ctx_step(o)
+        if c is not None:
+            now_tok = c
+            if c > peak_tok:
+                peak_tok = c
+    st["now"], st["peak"] = now_tok, peak_tok
+    return now_tok, peak_tok, None
+
+
+def _worker_ctx_window(worker):
+    return _pos_int(worker.get("contextWindow")) if isinstance(worker, dict) else None
+
+
+def task_ctx(task, kind, worker=None, state=None, *, final=True):
+    worker = worker if isinstance(worker, dict) else {}
+    if kind == "codex":
+        now_tok, peak_tok, win = ctx_codex(task, expand(worker.get("codexHome", "~/.codex")), state=state, final=final)
+    elif kind == "agy":
+        now_tok, peak_tok, win = ctx_agy(task, state=state, final=final)
+    else:
+        now_tok, peak_tok, win = ctx_claude(task, state=state, final=final)
+    override = _worker_ctx_window(worker)
+    if override is not None:
+        win = override
+    return now_tok, peak_tok, win
+
+
+def write_ctx(task, now_tok, peak_tok, window):
+    tmp = os.path.join(task, "ctx.tmp")
+    with open(tmp, "w") as f:
+        json.dump({"now": now_tok, "peak": peak_tok, "window": window}, f)
+    os.replace(tmp, os.path.join(task, "ctx"))
+
+
+def fmt_tokens(n):
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{round(n / 1_000)}k"
+    return str(n)
+
+
 def usage_codex(task, home, prices, billing):
     log = read_text(os.path.join(task, "log.txt"))
     m = re.search(r"^session id: (\S+)", log, re.M)
@@ -720,6 +957,7 @@ def usage_codex(task, home, prices, billing):
     model, prev, p, usd = "?", None, None, 0.0
     tot = dict(input=0, cached=0, output=0, reasoning=0)
     first_ts, last_ts, starts, tool_spans = None, None, {}, []
+    ctx_peak, ctx_win = 0, None
     for line in read_text(path).splitlines():
         try:
             d = json.loads(line)
@@ -742,6 +980,11 @@ def usage_codex(task, home, prices, billing):
                         tool_spans.append((t0, ts))
             if isinstance(pl.get("model"), str):
                 model, p = pl["model"], price_for(prices, pl["model"])
+            c, w = _codex_ctx_step(pl)
+            if c is not None and c > ctx_peak:
+                ctx_peak = c
+            if w is not None:
+                ctx_win = w
             info = pl.get("info") if pl.get("type") == "token_count" else None
         else:
             info = None
@@ -764,12 +1007,17 @@ def usage_codex(task, home, prices, billing):
     api_s = _codex_api_seconds(first_ts, last_ts, tool_spans)
     if api_s:
         res["api_s"] = api_s
+    if ctx_peak > 0:
+        res["ctx_peak"] = ctx_peak
+    if ctx_win is not None:
+        res["ctx_window"] = ctx_win
     return res
 
 
 def usage_claude(task, prices, billing, started_utc):
     # Reads `claude -p --output-format stream-json` (last "result" line) or plain json output.
     d = None
+    ctx_peak, ctx_model, ctx_mu = 0, None, None
     for line in read_text(os.path.join(task, "stream.jsonl")).splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -778,6 +1026,13 @@ def usage_claude(task, prices, billing, started_utc):
             o = json.loads(line)
         except ValueError:
             continue
+        c, m, mu = _claude_ctx_step(o)
+        if m:
+            ctx_model = m
+        if mu is not None:
+            ctx_mu = mu
+        if c is not None and c > ctx_peak:
+            ctx_peak = c
         if o.get("type") == "result" or (d is None and "modelUsage" in o):
             d = o
     if d is None:
@@ -809,6 +1064,11 @@ def usage_claude(task, prices, billing, started_utc):
     api_ms = d.get("duration_api_ms")
     if isinstance(api_ms, (int, float)) and api_ms > 0:
         res["api_s"] = round(api_ms / 1000.0, 1)
+    ctx_win = _claude_ctx_window(ctx_model, ctx_mu)
+    if ctx_peak > 0:
+        res["ctx_peak"] = ctx_peak
+    if ctx_win is not None:
+        res["ctx_window"] = ctx_win
     return res
 
 
@@ -816,11 +1076,15 @@ def usage_agy(task, prices, billing, model):
     # Reads `agy --output-format stream-json`: the final {"event": "result"} line. agy's input_tokens leave out cache reads.
     d = None
     api_s = 0.0
+    ctx_peak = 0
     for line in read_text(os.path.join(task, "stream.jsonl")).splitlines():
         try:
             o = json.loads(line) if line.startswith("{") else {}
         except ValueError:
             continue
+        c = _agy_ctx_step(o)
+        if c is not None and c > ctx_peak:
+            ctx_peak = c
         if o.get("event") == "result" and isinstance(o.get("result"), dict):
             d = o["result"]
         su = o.get("step_update")
@@ -841,6 +1105,8 @@ def usage_agy(task, prices, billing, model):
                billing=billing, peak=False, is_error=d.get("status") != "SUCCESS")
     if api_s > 0:
         res["api_s"] = round(api_s, 1)
+    if ctx_peak > 0:
+        res["ctx_peak"] = ctx_peak
     return res
 
 
@@ -883,6 +1149,9 @@ def write_usage(task, cfg):
     else:
         u = usage_claude(task, prices, worker.get("billing", "metered"), started)
     if u:
+        override = _worker_ctx_window(worker)
+        if override is not None:
+            u["ctx_window"] = override
         with open(os.path.join(task, "usage"), "w") as f:
             json.dump(u, f)
     return u
@@ -1253,7 +1522,7 @@ def detect():
 
 
 KEYS = {"": {"runsDir", "ledger", "events", "slots", "workers", "routing", "only", "caps", "tiers", "preamble"},
-        "worker": {"type", "command", "args", "codexHome", "billing", "role"},
+        "worker": {"type", "command", "args", "codexHome", "billing", "role", "contextWindow"},
         "route": {"match", "workers", "preamble", "tiers"}}
 
 
@@ -1313,6 +1582,10 @@ def doctor(cfg):
             probs.append(f"workers.{name}.billing: {w['billing']!r}, expected 'metered' or 'subscription'")
         if "role" in w and not (isinstance(w["role"], str) and w["role"].strip()):
             probs.append(f"workers.{name}.role: expected a sentence")
+        if "contextWindow" in w:
+            cw = w["contextWindow"]
+            if not isinstance(cw, int) or isinstance(cw, bool) or cw < 1:
+                probs.append(f"workers.{name}.contextWindow: {cw!r}, expected a whole number of at least 1")
         for key in ("command", "codexHome"):
             if key in w and not isinstance(w[key], str):
                 probs.append(f"workers.{name}.{key}: expected a path string")
@@ -1445,7 +1718,7 @@ def du_mb(path):
 
 
 # What the pane, the review step and stats read from a task folder; trimming an old run keeps these.
-RUN_KEEP = {"status", "meta", "prompt.md", "result.md", "usage", "review.md", "decision.md", "changes.diff", "check.txt"}
+RUN_KEEP = {"status", "meta", "prompt.md", "result.md", "usage", "ctx", "review.md", "decision.md", "changes.diff", "check.txt"}
 
 
 def run_trimmable(run_dir):
@@ -2543,6 +2816,7 @@ def stats(cfg, days=None, since=None, until=None, by=DEFAULT_STATS_FIELDS):
 
 QUEUE_POLL_S = 2.0
 WATCH_GRACE_S = 30.0  # how long `watch` waits for a launched task's runner to write its first status
+CTX_POLL_S = 30.0  # how often the runner refreshes `<task>/ctx` while a worker runs
 _child = None  # the worker process, once started; one task per runner process
 
 
@@ -2800,11 +3074,24 @@ def on_stop(task, cfg=None):
                         os.kill(pid, sig)
                     except OSError:
                         pass
-                try:
-                    _child.wait(timeout=wait)
+                # Reap via waitpid directly: `_child.wait()` holds `_waitpid_lock` on this thread, so calling
+                # `_child.wait(timeout=...)` from a signal handler deadlocks on Python 3.15.
+                deadline = time.monotonic() + wait
+                reaped = False
+                while True:
+                    try:
+                        pid, _ = os.waitpid(_child.pid, os.WNOHANG)
+                        if pid == _child.pid:
+                            reaped = True
+                            break
+                    except ChildProcessError:
+                        reaped = True
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+                if reaped:
                     break
-                except subprocess.TimeoutExpired:
-                    continue
         reason = read_meta(task).get("canceled")
         if reason is None:
             append_meta(task, failure="interrupted")
@@ -2817,10 +3104,37 @@ def on_stop(task, cfg=None):
         signal.signal(sig, stop)
 
 
-def supervise(task, cmd, **popen):
+def supervise(task, cmd, *, ctx_watch=None, **popen):
     global _child
     _child = subprocess.Popen(cmd, **popen)
-    return _child.wait()
+    if ctx_watch is None:
+        return _child.wait()
+    kind, worker = ctx_watch
+    stop = threading.Event()
+    lock = threading.Lock()
+    state = {}
+
+    def refresh(final=False):
+        with lock:
+            try:
+                now_tok, peak_tok, win = task_ctx(task, kind, worker, state=state, final=final)
+                if peak_tok > 0:
+                    write_ctx(task, now_tok, peak_tok, win)
+            except Exception:
+                pass
+
+    def poll():
+        while not stop.wait(CTX_POLL_S):
+            refresh(final=False)
+
+    thread = threading.Thread(target=poll, daemon=True)
+    thread.start()
+    try:
+        return _child.wait()
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+        refresh(final=True)
 
 
 def cancel(task, reason="", cfg=None):
@@ -2902,14 +3216,29 @@ def stalled_log(task, m, stall_min):
     return log, mtime
 
 
+def high_ctx(task, m):
+    """(now, window) when this running task's context reaches 80% of its known window and has not been reported yet."""
+    if "worker_exited" in m or m.get("ctx_reported"):
+        return None
+    data = load_json(os.path.join(task, "ctx"), None)
+    if not isinstance(data, dict):
+        return None
+    win = _pos_int(data.get("window"))
+    now_tok = _pos_int(data.get("now"))
+    if win is None or now_tok is None or now_tok * 5 < win * 4:
+        return None
+    return now_tok, win
+
+
 def watch(run_dir, stall_min=10):
     """Wait for something the main agent must act on: a silent worker (one block per stall, each reported once through
-    meta's `stall_reported`) or the end of the run. Reports only: it never stops a live task."""
+    meta's `stall_reported`), a running worker near its context window (`ctx_reported`), or the end of the run.
+    Reports only: it never stops a live task."""
     if not os.path.isdir(run_dir):
         sys.exit(f"muster: no run folder {run_dir}")
     grace = time.time() + WATCH_GRACE_S
     while True:
-        tasks, waiting, stalls = [], False, []
+        tasks, waiting, stalls, ctx_warns = [], False, [], []
         for task in sorted(d for d in glob.glob(os.path.join(run_dir, "*")) if os.path.isdir(d)):
             reap_lost(task)
             m = read_meta(task)
@@ -2919,9 +3248,13 @@ def watch(run_dir, stall_min=10):
                 status = ""
             if live(m, status):
                 waiting = True
-                hit = stalled_log(task, m, stall_min) if status == "running" else None
-                if hit:
-                    stalls.append((task, m, *hit))
+                if status == "running":
+                    hit = stalled_log(task, m, stall_min)
+                    if hit:
+                        stalls.append((task, m, *hit))
+                    ctx_hit = high_ctx(task, m)
+                    if ctx_hit:
+                        ctx_warns.append((task, m, *ctx_hit))
             elif status.startswith(("queued", "running")) and "finished" not in m:
                 if reap_lost(task):
                     try:
@@ -2941,7 +3274,13 @@ def watch(run_dir, stall_min=10):
                 print(f"  {short(line)}")
             sys.stdout.flush()
             append_meta(task, stall_reported=mtime)
-        if stalls:
+        for task, m, now_tok, win in ctx_warns:
+            pct = round(now_tok * 100 / win)
+            print(f"context: {os.path.basename(task)} on {m.get('worker', '?')}, ctx {fmt_tokens(now_tok)} / {fmt_tokens(win)} ({pct}%)")
+            print("  split the task or cancel it if it is still reading broadly")
+            sys.stdout.flush()
+            append_meta(task, ctx_reported=1)
+        if stalls or ctx_warns:
             return 0
         if not waiting:
             print("all tasks finished")
@@ -3215,11 +3554,11 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
             env["CODEX_HOME"] = expand(worker.get("codexHome", "~/.codex"))
             cmd = [expand(worker.get("command", "codex")), "exec", "--dangerously-bypass-approvals-and-sandbox",
                    "--skip-git-repo-check", "-C", cwd, "-o", os.path.join(task, "result.md"), *extra, "-"]
-            rc = supervise(task, cmd, stdin=stdin, stdout=log, stderr=subprocess.STDOUT, cwd=cwd, env=env)
+            rc = supervise(task, cmd, ctx_watch=(kind, worker), stdin=stdin, stdout=log, stderr=subprocess.STDOUT, cwd=cwd, env=env)
         elif kind == "claude":
             cmd = [expand(worker.get("command", "claude")), "-p", "--output-format", "stream-json", "--verbose", *extra]
             with open(os.path.join(task, "stream.jsonl"), "w") as out:
-                rc = supervise(task, cmd, stdin=stdin, stdout=out, stderr=log, cwd=cwd, env=env)
+                rc = supervise(task, cmd, ctx_watch=(kind, worker), stdin=stdin, stdout=out, stderr=log, cwd=cwd, env=env)
         elif kind == "agy":
             # agy reads no prompt from stdin: `-p -` is taken as the prompt itself. It names no model in its stream.
             model = next((b for a, b in reversed(list(zip(extra, extra[1:]))) if a == "--model"), "")  # the last one wins
@@ -3228,7 +3567,7 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
             cmd = [expand(worker.get("command", "agy")), "--output-format", "stream-json",
                    "--dangerously-skip-permissions", *extra, "--print=" + read_text(prompt)]
             with open(os.path.join(task, "stream.jsonl"), "w") as out:
-                rc = supervise(task, cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=log, cwd=cwd, env=env)
+                rc = supervise(task, cmd, ctx_watch=(kind, worker), stdin=subprocess.DEVNULL, stdout=out, stderr=log, cwd=cwd, env=env)
         else:
             sys.exit(f"muster: worker {name!r} has unknown type {kind!r} ({', '.join(TYPES)})")
     append_meta(task, worker_exited=now())

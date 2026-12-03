@@ -22,6 +22,8 @@ export type Task = {
   reason: string
   logPath: string
   usage: Usage | null
+  // Per-call context tokens (live `now`, max `peak`, and known `window`), from `ctx` or finished `usage`.
+  ctx: TaskCtx | null
   progress: string
   lastCmd: string
   // Progress the worker printed as it went ("12/40 (30%)") and an ETA from its rate, both best effort.
@@ -39,6 +41,7 @@ export type Task = {
 }
 // A question Claude hands the user, from decision.md, in the user's language.
 export type Decision = { question: string; context: string; options: string[]; recommend: string }
+export type TaskCtx = { now: number; peak: number; window: number | null }
 export type Usage = {
   model: string
   input: number
@@ -48,6 +51,8 @@ export type Usage = {
   billing: 'subscription' | 'metered' | 'unknown'
   peak?: boolean
   api_s?: number
+  ctx_peak?: number
+  ctx_window?: number
 }
 export type Run = { name: string; tasks: Task[] }
 // One worktree a session's tasks ran in, from `muster.py worktrees <session>`. `removed`: the folder is gone.

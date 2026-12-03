@@ -1,14 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, Usage, WorkerQuota, WorkerWindow, Worktree } from '../types'
+import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, TaskCtx, Usage, WorkerQuota, WorkerWindow, Worktree } from '../types'
 
 const PANE = 'muster'
 const TITLE = 'Muster'
 const POLL_MS = 5000
 
 // Change a tag when its value's fields change, so a reload declines old values.
-const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-17' })
+const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-18' })
 const STATS_TABLES = ['Repos', 'Workers', 'Models'] as const
 const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shape: 'stats-5' })
 // The session's own subagents (`$.agent.list()`), refreshed every poll. They are not Muster runs: no worker,
@@ -672,12 +672,13 @@ export const register: Register = on => {
       const tasks = await Promise.all(
         dirs.map(async (id): Promise<Task | null> => {
           const dir = `${root}/${name}/${id}`
-          const [status, meta, result, prompt, usageText, reviewText, decisionText] = await Promise.all([
+          const [status, meta, result, prompt, usageText, ctxText, reviewText, decisionText] = await Promise.all([
             readText(`${dir}/status`),
             readText(`${dir}/meta`),
             readText(`${dir}/result.md`),
             readText(`${dir}/prompt.md`),
             readText(`${dir}/usage`),
+            readText(`${dir}/ctx`),
             readText(`${dir}/review.md`),
             readText(`${dir}/decision.md`),
           ])
@@ -709,6 +710,24 @@ export const register: Register = on => {
             pid > 0 &&
             (await $.process.run(['kill', '-0', String(pid)], { timeoutMs: 2000 }).then(r => r.exitCode !== 0, () => false))
           const isLive = status.trim() === 'running' && !isOrphan
+          let ctx: TaskCtx | null = null
+          try {
+            const raw = ctxText ? (JSON.parse(ctxText) as Partial<TaskCtx>) : null
+            if (raw && typeof raw.now === 'number' && typeof raw.peak === 'number' && (raw.now > 0 || raw.peak > 0)) {
+              const win = typeof raw.window === 'number' && raw.window > 0 ? raw.window : null
+              ctx = { now: raw.now, peak: raw.peak, window: win }
+            }
+          } catch {
+            ctx = null
+          }
+          const usageWin = usage !== null && typeof usage.ctx_window === 'number' && usage.ctx_window > 0 ? usage.ctx_window : null
+          if (!isLive) {
+            if (ctx === null && usage !== null && typeof usage.ctx_peak === 'number' && usage.ctx_peak > 0) {
+              ctx = { now: usage.ctx_peak, peak: usage.ctx_peak, window: usageWin }
+            } else if (ctx !== null && ctx.window === null && usageWin !== null) {
+              ctx = { ...ctx, window: usageWin }
+            }
+          }
           // shortcut: reads the whole log each poll while running; switch to a tail read if logs grow past a few MB.
           // meta's `type` is the worker kind muster.py ran: claude and agy write stream.jsonl, codex a plain log.
           const isStream = kv.type === 'claude' || kv.type === 'agy'
@@ -767,6 +786,7 @@ export const register: Register = on => {
             reason,
             logPath: failed ? (kv.log_path ?? '') : '',
             usage,
+            ctx,
             progress: live.progress,
             lastCmd: live.lastCmd,
             pct: measure?.pct ?? null,
@@ -1319,6 +1339,7 @@ export const register: Register = on => {
     const Tok = (n: number) => <Text bold>{fmtTokens(n)}</Text>
     const Usd = (usd: number, billing: string) => <Text bold color={usdColor(billing)}>{fmtUsd(usd, billing)}</Text>
     const Cached = (pct: number) => <Text color={pct < LOW_CACHED ? 'warning' : undefined}>{pct}% cached</Text>
+    const ctxPctColor = (pct: number) => (pct >= 80 ? 'error' : pct >= 60 ? 'warning' : undefined)
     const SumLine = (tasks: Task[], lead: string, withCached = false) => {
       const s = sumUsage(tasks)
       if (s.count === 0) return null
@@ -1572,6 +1593,12 @@ export const register: Register = on => {
                       {t.usage.input > 0 ? ` (${Math.round((t.usage.cached / t.usage.input) * 100)}% cached)` : ''} · out {Tok(t.usage.output)}
                       {t.usage.usd === null ? ' · no price' : <Text> · {Usd(t.usage.usd, t.usage.billing)}</Text>}
                       {t.usage.peak && <Text bold color="error"> peak</Text>}
+                      {isFinished(t) && t.ctx !== null && t.ctx.peak > 0 && (
+                        <Text>
+                          {' · peak ctx '}{Tok(t.ctx.peak)}
+                          {t.ctx.window !== null ? ` (${Math.round((t.ctx.peak / t.ctx.window) * 100)}%)` : ''}
+                        </Text>
+                      )}
                     </Text>
                   )}
                   {isRunning(t) && t.pctText !== '' && (
@@ -1581,6 +1608,20 @@ export const register: Register = on => {
                       {t.pct === 100 ? ' · finishing' : t.etaMs > 0 ? ` · ${fmtEta(t.etaMs)}` : ''}
                     </Text>
                   )}
+                  {isRunning(t) && t.ctx !== null && t.ctx.now > 0 && (() => {
+                    const pct = t.ctx.window !== null ? Math.round((t.ctx.now / t.ctx.window) * 100) : null
+                    return (
+                      <Text dimColor>
+                        {'    '}ctx {Tok(t.ctx.now)}
+                        {t.ctx.window !== null && (
+                          <Text>
+                            {' / '}{Tok(t.ctx.window)}{' '}
+                            <Text color={ctxPctColor(pct!)}>({pct}%)</Text>
+                          </Text>
+                        )}
+                      </Text>
+                    )
+                  })()}
                   {isRunning(t) &&
                     t.step === '' &&
                     t.progress !== '' &&
