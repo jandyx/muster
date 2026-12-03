@@ -272,15 +272,15 @@ Architecture, a run's sequence, a task's states and what each pane row reads are
 ## Safety
 
 > [!WARNING]
-> Workers run with approvals and sandboxing off (`agy` workers with `--dangerously-skip-permissions`): they can run any command in the folder you give them. Use Muster in repos you trust, keep secrets out of prompts, and read the diffs before merging.
+> Workers and done checks run with approvals and sandboxing off (`codex` with `--dangerously-bypass-approvals-and-sandbox`, `agy` with `--dangerously-skip-permissions`, `claude` workers with the flags you configure). The folder you give a worker is only where it starts: it runs as your user, with your files, environment and network. Use Muster in repos you trust, keep secrets out of prompts, and check what was merged before you push.
 
-- **Merges, never pushes.** Claude merges an approved task's `muster/*` branch into the local branch it came from without asking, committing the worker's leftovers there and stashing your uncommitted edits around the merge if git needs it; it never pushes, force-pushes or opens a pull request unless you ask. The runner itself does not merge.
-- **Diffs without touching your work.** `changes.diff` comes from a throwaway copy of the index; the real index, branches and files are untouched (the unreferenced git objects it adds are garbage-collected).
-- **Deletes only what is provably safe.** `muster.py clean` only lists; `clean --apply` removes large unread run files, merged clean task worktrees (with their ignored files, such as build output or a local `.env`) and merged `muster/*` branches. Run folders, slot worktrees, unmerged or dirty work and the main checkout stay manual.
-- **Cancels only its own tasks.** `muster.py cancel` signals only the runner recorded for that task; `watch` reports silence and never stops anything.
-- **Network.** Codex quota is read with a read-only GET using that account's token; `agy` quota with `agy usage`; the first `/muster` of a session checks GitHub for a newer release.
-- **Prompts are visible locally.** An `agy` worker gets its prompt as a command-line argument, so other local users can see it in the process list.
-- **Event log without content.** `~/.muster/events.jsonl` records task events and statuses, never prompt text, worker output, diffs or check output.
+- **Merges on its own, pushes only when asked.** Claude merges each approved task's `muster/*` branch into the local branch it came from without asking: it commits the worker's leftovers, stashes your uncommitted edits around the merge if git needs it, and resolves conflicts itself. A lone writer may work in your main checkout directly. Not pushing, force-pushing or opening pull requests is a rule Claude follows, not something the runner enforces; use branch protection for a hard gate.
+- **Workers outlive the session.** A launched task keeps running after you quit Claude Code; `muster.py cancel <task-dir>` stops it and every process it started.
+- **Diffs without touching your work.** `changes.diff` comes from a throwaway copy of the index; your index, branches and files are untouched. It does write unreferenced objects into `.git` (removed by `git gc` after about two weeks; Git LFS copies need `git lfs prune`).
+- **Deletes are narrow, not zero.** `muster.py clean` only lists. `clean --apply`, which Claude also runs on a worktree right after merging it, removes large unread run files, merged clean task worktrees (with their ignored files, such as build output or a local `.env`) and merged `muster/*` branches. Reusing a slot worktree runs `git clean -fd` there. Run folders, unmerged or dirty work, other branches and the main checkout are never removed.
+- **Network.** Workers send prompts and whatever they read to their model providers. Muster itself reads Codex quota with a GET to `chatgpt.com` using that account's token, runs `agy usage`, and the first `muster:` or `/muster` of a session checks GitHub for a newer release.
+- **Local readers.** An `agy` worker gets its prompt as a command-line argument, visible in the process list. Run folders, logs and `~/.muster` use your umask, so on a shared machine `chmod 700` them.
+- **What is kept.** Run folders keep each prompt, diff and review until you delete them. `~/.muster/events.jsonl` records task events and, on failure, one error line from the worker or check output with known secret patterns masked; it is never trimmed.
 
 Every command's exact reads, writes and deletes: **[docs/safety.md](docs/safety.md)**.
 
