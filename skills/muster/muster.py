@@ -50,6 +50,7 @@ root, overridden key by key by ~/.muster/prices.json. Events: ~/.muster/events.j
 """
 import concurrent.futures
 import datetime
+import email.utils
 import fcntl
 import fnmatch
 import functools
@@ -225,6 +226,7 @@ def cost(rate, inp, cached, out):
 
 QUOTA_CACHE_TTL = 5 * 60
 QUOTA_ERR_TTL = 60
+QUOTA_BACKOFFS = (60, 120, 300, 900, 3600)
 QUOTA_LIVE_TIMEOUT = 5
 AGY_USAGE_TIMEOUT = 15
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -557,7 +559,8 @@ def agy_quota(worker, *, cache_entry=None, now_ts=None):
     if not isinstance(groups, list):
         return None
     current = time.time() if now_ts is None else now_ts
-    snap = parse_agy_usage(groups, worker.get("args", []), observed=cache_entry.get("fetched_at", current))
+    obs = cache_entry.get("observed") or cache_entry.get("fetched_at") or current
+    snap = parse_agy_usage(groups, worker.get("args", []), observed=obs)
     return snap if _live_snapshot_valid(snap, current) else None
 
 
@@ -572,14 +575,42 @@ def quota_cache(runs):
     }
 
 
-def _cache_entry_fresh(entry, now_ts):
+def _parse_retry_after(err, now_ts):
+    headers = getattr(err, "headers", None)
+    raw = headers.get("Retry-After") if headers else None
+    if not isinstance(raw, str) or not raw.strip():
+        return 0.0
+    raw = raw.strip()
+    try:
+        return max(0.0, min(3600.0, float(raw)))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return max(0.0, min(3600.0, dt.timestamp() - now_ts))
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _cache_entry_fresh(entry, now_ts, *, force=False):
     if not isinstance(entry, dict):
+        return False
+    hard_wait = entry.get("hard_wait_until")
+    if isinstance(hard_wait, (int, float)) and hard_wait > now_ts:
+        return True
+    if force:
         return False
     fetched = entry.get("fetched_at")
     if type(fetched) not in (int, float):
         return False
-    ttl = QUOTA_ERR_TTL if "error" in entry else QUOTA_CACHE_TTL
-    return (now_ts - fetched) < ttl
+    if "error" in entry:
+        retry_until = entry.get("retry_until")
+        if isinstance(retry_until, (int, float)):
+            return now_ts < retry_until
+        return (now_ts - fetched) < QUOTA_ERR_TTL
+    return (now_ts - fetched) < QUOTA_CACHE_TTL
 
 
 def refresh_quota_cache(cfg, runs, names=None, *, force=False, now_ts=None,
@@ -598,30 +629,53 @@ def refresh_quota_cache(cfg, runs, names=None, *, force=False, now_ts=None,
             home = expand(w.get("codexHome", "~/.codex"))
             if ("codex", home) not in seen and _codex_auth_tokens(home):
                 seen.add(("codex", home))
-                if force or not _cache_entry_fresh(cache["codex"].get(home), current):
+                if not _cache_entry_fresh(cache["codex"].get(home), current, force=force):
                     targets.append(("codex", home))
         elif kind == "agy":
             cmd = expand(w.get("command", "agy")) if w.get("command") else shutil.which("agy")
             if cmd and ("agy", cmd) not in seen:
                 seen.add(("agy", cmd))
-                if force or not _cache_entry_fresh(cache["agy"].get(cmd), current):
+                if not _cache_entry_fresh(cache["agy"].get(cmd), current, force=force):
                     targets.append(("agy", cmd))
     if not targets:
         return cache
 
+    def error_entry(prev, ts, reason, err=None):
+        failures = (prev.get("failures") if isinstance(prev.get("failures"), int) else 0) + 1
+        backoff = QUOTA_BACKOFFS[min(failures - 1, len(QUOTA_BACKOFFS) - 1)]
+        retry_after = _parse_retry_after(err, ts) if err is not None else 0.0
+        entry = {
+            "fetched_at": ts,
+            "error": short(reason, 120),
+            "failures": failures,
+            "retry_until": ts + max(backoff, retry_after),
+        }
+        if isinstance(err, urllib.error.HTTPError) and err.code == 429 and retry_after > 0:
+            entry["hard_wait_until"] = ts + retry_after
+        # Keep the last good snapshot/groups on transient errors (stale-while-revalidate).
+        for keep in ("snapshot", "groups", "observed"):
+            if keep in prev:
+                entry[keep] = prev[keep]
+        return entry
+
     def probe(item):
         kind, key = item
         ts = time.time() if now_ts is None else now_ts
+        prev = cache[kind].get(key) if isinstance(cache[kind].get(key), dict) else {}
         try:
             if kind == "codex":
                 snap = codex_fetcher(key)
                 if snap:
                     return kind, key, {"fetched_at": ts, "snapshot": snap}
-                return kind, key, {"fetched_at": ts, "error": "empty"}
+                return kind, key, error_entry(prev, ts, "empty")
             groups = agy_fetcher(key)
-            return kind, key, {"fetched_at": ts, "groups": groups}
+            return kind, key, {"fetched_at": ts, "observed": ts, "groups": groups}
         except Exception as e:
-            return kind, key, {"fetched_at": ts, "error": short(str(e), 120)}
+            try:
+                return kind, key, error_entry(prev, ts, str(e), e)
+            finally:
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
 
     updates = []
     if len(targets) == 1:
@@ -3327,10 +3381,11 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
     return (max(live_stamps) if live_stamps else current), items
 
 
-def workers(cfg, *, refresh=False, as_json=False, disk_usage=shutil.disk_usage,
+def workers(cfg, *, refresh=False, as_json=False, now_ts=None, disk_usage=shutil.disk_usage,
             codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage):
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
-    checked_at, items = workers_view(cfg, refresh=refresh, codex_fetcher=codex_fetcher, agy_fetcher=agy_fetcher)
+    checked_at, items = workers_view(cfg, refresh=refresh, now_ts=now_ts,
+                                     codex_fetcher=codex_fetcher, agy_fetcher=agy_fetcher)
     if as_json:
         public = [{k: v for k, v in item.items() if not k.startswith("_")} for item in items]
         return json.dumps({"version": 1, "checked_at": checked_at, "workers": public})

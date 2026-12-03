@@ -1105,6 +1105,56 @@ class CodexQuota(unittest.TestCase):
         self.assertTrue(row["brief"])
         self.assertLess(row["until"], before + M.RATE_SKIP_S + 10)
 
+    def test_quota_cache_keeps_last_good_value_and_backs_off_on_errors(self):
+        import urllib.error
+        (self.home / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt", "tokens": {"access_token": "tok", "account_id": "acc"}}))
+        t0 = time.time()
+        live_body = {
+            "plan_type": "prolite",
+            "rate_limit": {
+                "allowed": True, "limit_reached": False,
+                "primary_window": {"used_percent": 15, "limit_window_seconds": 604800, "reset_at": t0 + 86400},
+            },
+        }
+        calls = []
+        mode = ["ok"]
+
+        def fake_fetch(home):
+            calls.append(home)
+            if mode[0] == "ok":
+                return M.parse_codex_usage(live_body, now_ts=t0)
+            if mode[0] == "429":
+                raise urllib.error.HTTPError(M.CODEX_USAGE_URL, 429, "Too Many Requests", {"Retry-After": "180"}, None)
+            raise OSError("network down")
+
+        # Initial success caches 85% left.
+        out = M.workers(self.cfg, now_ts=t0, codex_fetcher=fake_fetch)
+        self.assertIn("85% left", out)
+        self.assertEqual(len(calls), 1)
+        # After 5m TTL, a transient error keeps the last good 85% left and backs off for 60s.
+        mode[0] = "err"
+        out2 = M.workers(self.cfg, now_ts=t0 + 301, codex_fetcher=fake_fetch)
+        self.assertIn("85% left", out2)
+        self.assertEqual(len(calls), 2)
+        # Within the 60s backoff window, no fetch happens.
+        M.workers(self.cfg, now_ts=t0 + 330, codex_fetcher=fake_fetch)
+        self.assertEqual(len(calls), 2)
+        # After 60s, a 2nd failure backs off for 120s (exponential).
+        M.workers(self.cfg, now_ts=t0 + 362, codex_fetcher=fake_fetch)
+        self.assertEqual(len(calls), 3)
+        M.workers(self.cfg, now_ts=t0 + 450, codex_fetcher=fake_fetch)
+        self.assertEqual(len(calls), 3)
+        # HTTP 429 with Retry-After: 180 blocks even --refresh until the wait elapses.
+        mode[0] = "429"
+        M.workers(self.cfg, now_ts=t0 + 490, codex_fetcher=fake_fetch)
+        self.assertEqual(len(calls), 4)
+        M.workers(self.cfg, refresh=True, now_ts=t0 + 600, codex_fetcher=fake_fetch)
+        self.assertEqual(len(calls), 4)
+        mode[0] = "ok"
+        M.workers(self.cfg, refresh=True, now_ts=t0 + 671, codex_fetcher=fake_fetch)
+        self.assertEqual(len(calls), 5)
+
 
 class Pricing(unittest.TestCase):
     def test_price_for_ignores_context_suffix(self):

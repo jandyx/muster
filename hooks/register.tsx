@@ -1218,8 +1218,14 @@ export const register: Register = on => {
     const WorkersHeader = () => {
       if (workers === null || workers.items.length === 0) return null
       const wWidth = Math.max(...workers.items.map(w => w.name.length))
-      const ago = fmtElapsed(now - workers.checkedMs)
-      const statusNote = workers.refreshing ? 'refreshing…' : ago ? `checked ${ago} ago` : 'just checked'
+      const ageMs = Math.max(0, now - workers.checkedMs)
+      const ageMin = Math.floor(ageMs / 60_000)
+      const nextMin = Math.max(1, Math.ceil((WORKERS_MS - ageMs) / 60_000))
+      const statusNote = workers.refreshing
+        ? 'refreshing…'
+        : ageMs < WORKERS_MS
+          ? `next in ${nextMin}m`
+          : `updated ${ageMin}m ago`
       return (
         <Box flexDirection="column" marginBottom={1}>
           <Button key="workers" plain onPress={() => void update($, foldsAtom, old => ({ ...old, workers: !isWorkersFolded }))}>

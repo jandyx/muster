@@ -785,7 +785,7 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
   expect(calls).toEqual([['python3', '/plugin/skills/muster/muster.py', 'workers', '--json']])
   await clock.advance(120_000)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Button', text: /▾ Quota/ }))?.text).toContain('checked 2m00s ago')
+  expect((await ui.find({ type: 'Button', text: /▾ Quota/ }))?.text).toContain('next in 3m')
   expect((await ui.find({ type: 'Text', text: /77% left \(5h 94%\)/ }))).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /OUT until / }))).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /metered/ }))).toBeDefined()
