@@ -21,7 +21,7 @@ const WORKTREES_MS = 10 * 60_000
 const workersAtom = atom({ plugin: 'muster', key: 'workers' } as const, null as { checkedMs: number; refreshing?: boolean; items: WorkerQuota[] } | null, { shape: 'workers-1' })
 const WORKERS_MS = 5 * 60_000
 const WORKERS_MIN_REFRESH_MS = 15_000
-const QUOTA_BAR = 8
+const QUOTA_BAR = 10
 const LOW_QUOTA = 20
 const agentsAtom = atom({ plugin: 'muster', key: 'agents' } as const, [] as Agent[], { shape: 'agents-1' })
 // Fold the person chose, per run (`<run>`) and per status section (`<run>/<label>`). A run without an entry
@@ -280,11 +280,11 @@ const workerShares = (tasks: Task[]) => {
   const rest = rows.slice(MAX_WORKERS - 1)
   return [...rows.slice(0, MAX_WORKERS - 1), { worker: '', tasks: rest.flatMap(r => r.tasks), tokens: rest.reduce((a, r) => a + r.tokens, 0) }]
 }
-// The longest share bar, in cells; eighth blocks carry the remainder, and any share shows at least one.
+// The longest share bar, in cells; thin horizontal lines keep adjacent rows from fusing vertically in terminals.
 const SHARE_BAR = 12
 const shareBar = (cells: number) => {
-  const n = Math.max(1, Math.round(cells * 8))
-  return '█'.repeat(n >> 3) + (n % 8 ? '▏▎▍▌▋▊▉'[(n % 8) - 1] : '')
+  const halves = Math.max(1, Math.round(cells * 2))
+  return '━'.repeat(halves >> 1) + (halves % 2 ? '╸' : '')
 }
 
 // Live progress of a running codex-type task, from its log: the agent's last "codex" note and last "exec" command.
@@ -561,9 +561,14 @@ const fmtShortDate = (epochSec: number) => {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-const quotaBar = (leftPct: number) => {
-  const filled = Math.max(0, Math.min(QUOTA_BAR, Math.round((leftPct / 100) * QUOTA_BAR)))
-  return '█'.repeat(filled) + '░'.repeat(QUOTA_BAR - filled)
+const quotaBarParts = (leftPct: number) => {
+  const halves = Math.max(0, Math.min(QUOTA_BAR * 2, Math.round((leftPct / 100) * QUOTA_BAR * 2)))
+  const full = halves >> 1
+  const half = halves % 2
+  return {
+    fill: '━'.repeat(full) + (half ? '╸' : ''),
+    rest: '─'.repeat(QUOTA_BAR - full - half),
+  }
 }
 
 const bottleneckWindow = (windows: WorkerWindow[]) =>
@@ -1240,12 +1245,15 @@ export const register: Register = on => {
                     {'  '}
                     <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
                     {'  '}
-                    <Text color="error">{quotaBar(0)}  OUT until {fmtShortDate(w.out_until)}</Text>
+                    <Text dimColor>{'─'.repeat(QUOTA_BAR)}</Text>
+                    {'  '}
+                    <Text color="error">OUT until {fmtShortDate(w.out_until)}</Text>
                   </Text>
                 )
               }
               if (w.left_percent !== null) {
                 const barColor = w.left_percent <= 0 && !w.credits ? 'error' : w.left_percent <= LOW_QUOTA ? 'warning' : 'success'
+                const bar = quotaBarParts(w.left_percent)
                 const main = w.windows.length > 1 ? bottleneckWindow(w.windows) : null
                 const others = main ? w.windows.filter(win => win !== main && win.label) : []
                 const extra = others.length > 0 ? ` (${others.map(win => `${win.label} ${win.left_percent}%`).join(', ')})` : ''
@@ -1256,7 +1264,8 @@ export const register: Register = on => {
                     {'  '}
                     <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
                     {'  '}
-                    <Text color={barColor}>{quotaBar(w.left_percent)}</Text>
+                    {bar.fill && <Text color={barColor}>{bar.fill}</Text>}
+                    {bar.rest && <Text dimColor>{bar.rest}</Text>}
                     {'  '}
                     <Text color={barColor}>{String(w.left_percent).padStart(3)}% left</Text>
                     {extra}

@@ -67,8 +67,8 @@ test('the pane shows each task of the newest run', async ($, on) => {
     // The session line on top: the foreign run stays out; cache rate and the worker split by tokens, biggest first.
     expect((await ui.find({ type: 'Text', text: /runs · / }))?.text).toMatch(/^Σ 2 runs · \d+ tasks$/)
     expect((await ui.find({ type: 'Text', text: /cached · / }))?.text).toMatch(/^ {2}1\.55M tokens · 93% cached · \$0\.0085 billed/)
-    expect((await ui.find({ type: 'Text', text: /codex-a +█/ }))?.text).toMatch(/^ {2}codex-a {3}████████████ {3}98%  141 tok\/s  95% cached$/)
-    expect((await ui.find({ type: 'Text', text: /deepseek +▎/ }))?.text).toMatch(/^ {2}deepseek {2}▎ {11} {4}2% {11} {2}0% cached$/)
+    expect((await ui.find({ type: 'Text', text: /codex-a +━/ }))?.text).toMatch(/^ {2}codex-a {3}━━━━━━━━━━━━ {3}98%  141 tok\/s  95% cached$/)
+    expect((await ui.find({ type: 'Text', text: /deepseek +╸/ }))?.text).toMatch(/^ {2}deepseek {2}╸ {11} {4}2% {11} {2}0% cached$/)
     expect((await ui.find({ type: 'Text', text: /codex-a: / }))?.text).toMatch(/codex-a: 1\.52M tokens · ≈\$2\.91 sub/)
     // No empty subtotal row is drawn for a worker without usage.
     expect(await ui.find({ type: 'Text', text: /^\s*codex-b: $/ })).toBeUndefined()
