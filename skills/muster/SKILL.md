@@ -11,7 +11,7 @@ Talk to the user in the language of the user's own messages for the whole run. B
 
 ## Config
 
-Read `~/.muster/config.json` (or `MUSTER_CONFIG`) at the start of every run. Before launching, run `python3 $MUSTER workers`. If a large batch would land on a worker at 80% quota usage or higher, mention its usage in the plan. No config, or `python3 $MUSTER doctor` reports problems: run the `muster-setup` skill first; never guess workers.
+Read `~/.muster/config.json` (or `MUSTER_CONFIG`) at the start of every run. Before launching, run `python3 $MUSTER workers`. If a large batch would land on a worker with 20% quota left or less, mention its remaining quota in the plan. No config, or `python3 $MUSTER doctor` reports problems: run the `muster-setup` skill first; never guess workers.
 
 - `workers.<name>.role`: optional, one sentence on the work that worker takes ("main implementer", "code review and fix loops", "fallback only"). When planning, put a worker whose role fits the task first in that task's list, within `routing` and `only`; a fallback-only worker goes last.
 - `workers.<name>.type`: `codex` (`codex exec` with its `codexHome`) `claude` (a Claude Code compatible command run with `-p`) or `agy` (the Antigravity CLI, Gemini; the prompt goes in as an argument).

@@ -1,14 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, Usage, Worktree } from '../types'
+import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, Usage, WorkerQuota, WorkerWindow, Worktree } from '../types'
 
 const PANE = 'muster'
 const TITLE = 'Muster'
 const POLL_MS = 5000
 
 // Change a tag when its value's fields change, so a reload declines old values.
-const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-16' })
+const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-17' })
 const STATS_TABLES = ['Repos', 'Workers', 'Models'] as const
 const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shape: 'stats-5' })
 // The session's own subagents (`$.agent.list()`), refreshed every poll. They are not Muster runs: no worker,
@@ -17,6 +17,12 @@ const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shap
 const worktreesAtom = atom({ plugin: 'muster', key: 'worktrees' } as const, null as { checkedMs: number; items: Worktree[] } | null, { shape: 'worktrees-1' })
 // Worktrees are checked this often, and whenever another task of the session finishes.
 const WORKTREES_MS = 10 * 60_000
+// Configured workers and their remaining quota from `muster.py workers --json` (5m cache, matching OpenUsage).
+const workersAtom = atom({ plugin: 'muster', key: 'workers' } as const, null as { checkedMs: number; refreshing?: boolean; items: WorkerQuota[] } | null, { shape: 'workers-1' })
+const WORKERS_MS = 5 * 60_000
+const WORKERS_MIN_REFRESH_MS = 15_000
+const QUOTA_BAR = 8
+const LOW_QUOTA = 20
 const agentsAtom = atom({ plugin: 'muster', key: 'agents' } as const, [] as Agent[], { shape: 'agents-1' })
 // Fold the person chose, per run (`<run>`) and per status section (`<run>/<label>`). A run without an entry
 // folds once nothing in it runs; a section without one stays open.
@@ -239,11 +245,28 @@ const sumUsage = (tasks: Task[]) => {
 }
 // Below this cache hit rate the pane flags it: prompts that keep changing miss the cache and cost more.
 const LOW_CACHED = 80
-// Output tokens per second of wall time over finished tasks: throughput with tool and test time in it, not model speed.
+// Output tokens per second of model generation time (`usage.api_s`, excluding tool and `--check` time); when none of
+// a worker's tasks carry `api_s`, falls back to worker runtime (`workerExitedMs - startedMs`) and then total wall time.
 const tokPerSec = (tasks: Task[]) => {
-  const timed = tasks.filter(t => t.usage && t.startedMs > 0 && t.finishedMs > t.startedMs)
-  const secs = timed.reduce((a, t) => a + (t.finishedMs - t.startedMs) / 1000, 0)
-  return secs > 0 ? Math.round(timed.reduce((a, t) => a + t.usage!.output, 0) / secs) : null
+  const api = tasks.filter(t => t.usage && typeof t.usage.api_s === 'number' && t.usage.api_s > 0)
+  if (api.length > 0) {
+    const secs = api.reduce((a, t) => a + t.usage!.api_s!, 0)
+    return secs > 0 ? Math.round(api.reduce((a, t) => a + t.usage!.output, 0) / secs) : null
+  }
+  const timed = tasks
+    .map(t => ({
+      t,
+      secs: !t.usage || t.startedMs <= 0
+        ? 0
+        : t.workerExitedMs > t.startedMs
+          ? (t.workerExitedMs - t.startedMs) / 1000
+          : t.finishedMs > t.startedMs
+            ? (t.finishedMs - t.startedMs) / 1000
+            : 0,
+    }))
+    .filter(x => x.secs > 0)
+  const secs = timed.reduce((a, x) => a + x.secs, 0)
+  return secs > 0 ? Math.round(timed.reduce((a, x) => a + x.t.usage!.output, 0) / secs) : null
 }
 // The session's split of tokens by worker, biggest first; past MAX_WORKERS the smallest merge into one row ('').
 const MAX_WORKERS = 5
@@ -306,11 +329,56 @@ const agyTexts = (steps: AgyStep[]) => {
 }
 const parseAgy = (stream: string) => {
   const steps = agySteps(stream)
-  const tool = steps.filter(s => s.step_type === 'tool' && s.tool_name).at(-1)
+  const tool = steps.filter(s => s.step_type === 'tool' && s.tool_name && s.tool_name !== 'update_steps').at(-1)
   const arg = Object.values(tool?.tool_info?.parameters ?? {}).find(v => typeof v === 'string' && v !== '')
   const progress = agyTexts(steps).filter(t => t.trim()).at(-1) ?? ''
   const lastCmd = tool ? `${tool.tool_name} ${typeof arg === 'string' ? arg : ''}`.trim() : ''
   return { progress: progress.replace(/[`*#]/g, '').replace(/\s+/g, ' ').slice(0, 300), lastCmd: lastCmd.replace(/\s+/g, ' ').slice(0, 200) }
+}
+
+// Structured checklist progress from an agy worker's `update_steps` tool calls, preferring whichever of `update_steps`
+// or a text `Progress:` line came later in the stream.
+const readAgyPct = (stream: string): { pct: number; text: string; step: string } | null => {
+  const steps = agySteps(stream)
+  let checklist: { idx: number; measure: { pct: number; text: string; step: string } } | null = null
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const s = steps[i]!
+    if (s.step_type !== 'tool' || s.tool_name !== 'update_steps') continue
+    const raw = s.tool_info?.parameters?.steps
+    if (!Array.isArray(raw)) continue
+    const items = raw.filter(
+      (x): x is { status?: string; title?: string } =>
+        Boolean(x && typeof x === 'object' && typeof (x as { title?: unknown }).title === 'string'),
+    )
+    if (items.length === 0) continue
+    const done = items.filter(x => x.status === 'done' || x.status === 'skipped').length
+    const pct = Math.round((done / items.length) * 100)
+    const active = items
+      .filter(x => x.status === 'in_progress')
+      .map(x => (x.title ?? '').trim())
+      .filter(Boolean)
+    const step = active.join(' · ').replace(/[`*]/g, '').replace(/\s+/g, ' ').slice(0, 120)
+    checklist = { idx: s.step_index ?? i, measure: { pct, text: `${done}/${items.length} (${pct}%)`, step } }
+    break
+  }
+  const byStep = new Map<number, string>()
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i]!
+    if (s.step_type === 'agent_response' && s.text_delta) {
+      const k = s.step_index ?? i
+      byStep.set(k, (byStep.get(k) ?? '') + s.text_delta)
+    }
+  }
+  let textPct: { idx: number; measure: { pct: number; text: string; step: string } } | null = null
+  for (const [idx, text] of [...byStep.entries()].reverse()) {
+    const m = readPct(text)
+    if (m) {
+      textPct = { idx, measure: m }
+      break
+    }
+  }
+  if (checklist && textPct) return textPct.idx > checklist.idx ? textPct.measure : checklist.measure
+  return checklist?.measure ?? textPct?.measure ?? null
 }
 
 // Live progress of a running claude-type task, from its stream-json events: last assistant text and last tool call.
@@ -486,6 +554,24 @@ const fmtElapsed = (ms: number) => {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
 }
 
+const fmtShortDate = (epochSec: number) => {
+  if (!epochSec) return ''
+  const d = new Date(epochSec * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+const quotaBar = (leftPct: number) => {
+  const filled = Math.max(0, Math.min(QUOTA_BAR, Math.round((leftPct / 100) * QUOTA_BAR)))
+  return '█'.repeat(filled) + '░'.repeat(QUOTA_BAR - filled)
+}
+
+const bottleneckWindow = (windows: WorkerWindow[]) =>
+  windows.reduce<WorkerWindow | null>(
+    (best, w) => (!best || w.left_percent < best.left_percent || (w.left_percent === best.left_percent && (w.resets_at || 0) > (best.resets_at || 0)) ? w : best),
+    null,
+  )
+
 // Pane title: the prompt's first line, minus heading marks and a leading "Task:" label (full-width colon too).
 // Prompts should open with `# <short title>`; older ones drop straight into the rules block, so fall back to their
 // first prose line, then to the task id (which is what those runs used to show alone).
@@ -522,6 +608,7 @@ export const register: Register = on => {
 
   // runsAtom lags by up to POLL_MS; the Stop hook refreshes it so a review.md written just before the turn ended counts.
   let refreshRuns = async () => {}
+  let refreshWorkers = async (_force = false) => {}
   let stickyOff = async (_session: string) => false
   let lastSaid = ''
 
@@ -628,7 +715,11 @@ export const register: Register = on => {
             : isStream
               ? parseStream(liveText)
               : parseProgress(liveText)
-          const measure = isLive ? readPct(isStream ? streamText(liveText) : liveText) : null
+          const measure = !isLive
+            ? null
+            : isStream && liveText.includes('"step_update"')
+              ? readAgyPct(liveText)
+              : readPct(isStream ? streamText(liveText) : liveText)
           const etaMs = measure === null ? 0 : etaOf(`${name}/${id}`, measure.pct, Date.now())
           const logMs = isLive ? ((await $.fs.stat(liveFile).catch(() => undefined))?.mtimeMs ?? 0) : 0
           // muster.py records why in meta (`last_error`); older runs: result.md says why, or the log's error line.
@@ -665,6 +756,7 @@ export const register: Register = on => {
             after: (kv.after ?? '').split(',').filter(Boolean),
             priority: Number(kv.priority ?? 0) || 0,
             retryOf: kv.retry_of ?? '',
+            workerExitedMs: parseTime(kv.worker_exited),
             finishedMs: parseTime(kv.finished),
             summary: (reviewSummary || tidy).slice(0, 400),
             decision: parseDecision(decisionText),
@@ -737,6 +829,40 @@ export const register: Register = on => {
       }
     }
 
+    let workersActive = false
+    let checkingWorkers = false
+    let lastForceMs = -Infinity
+    const checkWorkers = async (force = false) => {
+      workersActive = true
+      if (checkingWorkers) return
+      checkingWorkers = true
+      try {
+        const nowMs = await $.clock.now()
+        if (force && nowMs - lastForceMs < WORKERS_MIN_REFRESH_MS) return
+        if (force) {
+          lastForceMs = nowMs
+          await update($, workersAtom, old => (old ? { ...old, refreshing: true } : old))
+        }
+        const env = await $.process.hookEnv()
+        if (!env.CLAUDE_PLUGIN_ROOT) return
+        const config = await $.env.get('MUSTER_CONFIG')
+        const argv = ['python3', `${env.CLAUDE_PLUGIN_ROOT}/skills/muster/muster.py`, 'workers', '--json', ...(force ? ['--refresh'] : [])]
+        const r = await $.process.run(argv, {
+          env: config === undefined ? env : { ...env, MUSTER_CONFIG: config }, timeoutMs: 30_000,
+        })
+        if (r.exitCode !== 0 || r.isStdoutTruncated) return
+        const view = JSON.parse(r.stdout) as { version?: number; checked_at?: number; workers?: WorkerQuota[] }
+        if (view?.version !== 1 || !Array.isArray(view.workers)) return
+        const checkedMs = typeof view.checked_at === 'number' && view.checked_at > 0 ? Math.round(view.checked_at * 1000) : await $.clock.now()
+        await update($, workersAtom, () => ({ checkedMs, refreshing: false, items: view.workers! }))
+      } catch {
+        // A failed check keeps the last one; the next timer or manual refresh tries again.
+      } finally {
+        checkingWorkers = false
+        await update($, workersAtom, old => (old?.refreshing ? { ...old, refreshing: false } : old)).catch(() => {})
+      }
+    }
+
     const poll = async () => {
       // Re-read each poll: /clear and resume move the session to a new id.
       sessionId = await $.session.id().catch(() => '')
@@ -747,6 +873,7 @@ export const register: Register = on => {
       if (all.length > 0 && settled !== finishedSeen) {
         finishedSeen = settled
         void checkWorktrees()
+        void checkWorkers(false)
       }
 
       // The session's own subagents, which the engine scopes to this session already.
@@ -811,12 +938,16 @@ export const register: Register = on => {
       void $.prompt.submit({ text }).catch(() => undefined)
     }
     refreshRuns = poll
+    refreshWorkers = checkWorkers
     stickyOff = session => $.fs.exists(`${root}/.off-${session}`).catch(() => false)
 
     // The band above the prompt replaced the status line; clear what an older version pinned.
     $.ui.status(undefined)
     $.clock.every(POLL_MS, () => void poll())
     $.clock.every(WORKTREES_MS, () => void checkWorktrees())
+    $.clock.every(WORKERS_MS, () => {
+      if (workersActive) void checkWorkers(false)
+    })
     void poll()
 
     return next(e)
@@ -874,6 +1005,7 @@ export const register: Register = on => {
     if (typed !== '' && !typed.startsWith('/') && e.origin?.kind !== 'plugin') lastSaid = typed.slice(0, 80)
     if (/^\s*(\/muster(?!-stats(?:\s|$))(:muster)?\b|muster\s*:)/i.test(e.text ?? '')) {
       void $.ui.open({ id: PANE, title: TITLE })
+      void refreshWorkers(false)
       // Say when a newer release is out, once per session on first use; never waits on or fails the prompt.
       if (!updateChecked) {
         updateChecked = true
@@ -936,6 +1068,7 @@ export const register: Register = on => {
   on('command.run', { command: 'muster-panel' }, async $ => {
     // The command hands the pane the keyboard: ↑↓ scroll, Enter folds, Esc back to the prompt.
     await $.ui.open({ id: PANE, title: TITLE, focus: true })
+    void refreshWorkers(false)
     // Same rows as text, so a session that cannot show the pane still gets the state in its own context.
     const runs = await read($, runsAtom)
     const agents = (await read($, agentsAtom)).filter(isAgentActive)
@@ -1078,15 +1211,83 @@ export const register: Register = on => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const runs = await read($, runsAtom)
     const agents = await read($, agentsAtom)
+    const workers = await read($, workersAtom)
+    const folds = await read($, foldsAtom)
+    const now = await $.clock.now()
+    const isWorkersFolded = folds.workers ?? false
+    const WorkersHeader = () => {
+      if (workers === null || workers.items.length === 0) return null
+      const wWidth = Math.max(...workers.items.map(w => w.name.length))
+      const ago = fmtElapsed(now - workers.checkedMs)
+      const statusNote = workers.refreshing ? 'refreshing…' : ago ? `checked ${ago} ago` : 'just checked'
+      return (
+        <Box flexDirection="column" marginBottom={1}>
+          <Button key="workers" plain onPress={() => void update($, foldsAtom, old => ({ ...old, workers: !isWorkersFolded }))}>
+            <Text bold>{isWorkersFolded ? '▸' : '▾'} Quota</Text> <Text dimColor>· {statusNote}</Text>
+          </Button>
+          {!isWorkersFolded &&
+            workers.items.map(w => {
+              const isOut = w.out_until * 1000 > now
+              if (isOut) {
+                return (
+                  <Text>
+                    {'  '}
+                    <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
+                    {'  '}
+                    <Text color="error">{quotaBar(0)}  OUT until {fmtShortDate(w.out_until)}</Text>
+                  </Text>
+                )
+              }
+              if (w.left_percent !== null) {
+                const barColor = w.left_percent <= 0 && !w.credits ? 'error' : w.left_percent <= LOW_QUOTA ? 'warning' : 'success'
+                const main = w.windows.length > 1 ? bottleneckWindow(w.windows) : null
+                const others = main ? w.windows.filter(win => win !== main && win.label) : []
+                const extra = others.length > 0 ? ` (${others.map(win => `${win.label} ${win.left_percent}%`).join(', ')})` : ''
+                const creditNote = w.left_percent <= 0 && w.credits ? ' (credits)' : ''
+                const reset = w.resets_at ? ` · resets ${fmtShortDate(w.resets_at)}` : ''
+                return (
+                  <Text dimColor>
+                    {'  '}
+                    <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
+                    {'  '}
+                    <Text color={barColor}>{quotaBar(w.left_percent)}</Text>
+                    {'  '}
+                    <Text color={barColor}>{String(w.left_percent).padStart(3)}% left</Text>
+                    {extra}
+                    {creditNote}
+                    {reset}
+                  </Text>
+                )
+              }
+              return (
+                <Text dimColor>
+                  {'  '}
+                  <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
+                  {'  '}
+                  {w.billing === 'metered' ? 'metered' : '-'}
+                </Text>
+              )
+            })}
+        </Box>
+      )
+    }
     if (runs.length === 0 && agents.length === 0) {
       return (
         <Box flexDirection="column">
+          {workers !== null && workers.items.length > 0 && (
+            <Box flexDirection="column">
+              <Box flexDirection="row" gap={2}>
+                <Button key="refresh-quota" hotkey="r" plain onPress={() => void refreshWorkers(true)}>Refresh quota</Button>
+              </Box>
+              <Text> </Text>
+              {WorkersHeader()}
+            </Box>
+          )}
           <Text dimColor>No Muster runs yet.</Text>
           <Text dimColor>Tasks appear here when Claude dispatches work to your workers.</Text>
         </Box>
       )
     }
-    const folds = await read($, foldsAtom)
     const attempts = lineage(runs)
     const isFolded = (run: Run) => folds[run.name] ?? !isOpen(run, attempts)
     const isAgentsFolded = folds.agents ?? !agents.some(isAgentActive)
@@ -1098,7 +1299,6 @@ export const register: Register = on => {
     ]
     const setAll = (folded: boolean) => () => void update($, foldsAtom, old => ({ ...old, ...Object.fromEntries(keys.map(k => [k, folded])) }))
     const toggle = (run: Run) => () => void update($, foldsAtom, old => ({ ...old, [run.name]: !isFolded(run) }))
-    const now = await $.clock.now()
     // Room for a detail line: the body less its 4-cell indent and the 2-cell marker.
     const detailWidth = (e.props.bodyColumns ?? 80) - 6
     const Worker = (w: string) => <Text bold color={workerColor(w)}>{w}</Text>
@@ -1251,9 +1451,11 @@ export const register: Register = on => {
         <Box flexDirection="row" gap={2}>
           <Button key="expand-all" hotkey="e" plain onPress={setAll(false)}>Expand all</Button>
           <Button key="collapse-all" hotkey="c" plain onPress={setAll(true)}>Collapse all</Button>
+          <Button key="refresh-quota" hotkey="r" plain onPress={() => void refreshWorkers(true)}>Refresh quota</Button>
         </Box>
-        <Text dimColor>{e.props.isFocused ? '↑↓ scroll · Enter folds a run, section or agent' : 'Click or ctrl+x tab here to scroll and fold'}</Text>
+        <Text dimColor>{e.props.isFocused ? '↑↓ scroll · Enter folds · r refreshes quota' : 'Click or ctrl+x tab here to scroll and fold'}</Text>
         <Text> </Text>
+        {WorkersHeader()}
         {runs.length > 0 && SessionHeader()}
         {inbox.length > 0 && (
           <Box flexDirection="column" marginBottom={1}>

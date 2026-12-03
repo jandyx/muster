@@ -334,6 +334,39 @@ test('an agy worker shows its joined text deltas and last tool call', async ($, 
   await ui.unmount()
 })
 
+test('an agy worker feeds update_steps into the progress bar and skips it as the last command', async ($, on) => {
+  const meta = 'worker=g1\ntype=agy\nsession=S1\nstarted=2026-11-05 11:00:00\npid=0\n'
+  const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: { status: 'running\n', meta, title: 'agy steps' } } })
+  const step = (s: object) => JSON.stringify({ event: 'step_update', step_update: s })
+  t['/h/.muster/runs/20261105-1000-x/A/stream.jsonl'] = [
+    step({ step_index: 1, step_type: 'agent_response', text_delta: 'Exploring the repo.' }),
+    step({ step_index: 2, step_type: 'tool', tool_name: 'read_file', tool_info: { parameters: { Path: '/repo/src/b.ts' } } }),
+    step({
+      step_index: 3,
+      step_type: 'tool',
+      tool_name: 'update_steps',
+      tool_info: {
+        parameters: {
+          steps: [
+            { status: 'done', title: 'Read the source' },
+            { status: 'in_progress', title: 'Apply the fix' },
+            { status: 'pending', title: 'Run the test suite' },
+          ],
+        },
+      },
+    }),
+  ].join('\n') + '\n'
+  await mountWith($, on, t)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // Progress bar uses 1/3 (33%) from update_steps, and its active step replaces the prose note.
+  expect((await ui.find({ type: 'Text', text: /▰/ }))?.text).toMatch(/▰ 1\/3 \(33%\) Apply the fix$/)
+  expect(await ui.find({ type: 'Text', text: /Exploring the repo/ })).toBeUndefined()
+  // The last real tool call stays visible instead of bare `update_steps`.
+  expect(await ui.find({ type: 'Text', text: /read_file \/repo\/src\/b\.ts/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /\$ update_steps/ })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('a refused task shows as failed with its reason', async ($, on) => {
   await mountWith(
     $,
@@ -672,6 +705,24 @@ test('the session line counts every run of the session, however many', async ($,
   await ui.unmount()
 })
 
+test('the session share rows compute tok/s from api_s and fall back to worker runtime before wall time', async ($, on) => {
+  const t = tree('/h/.muster/runs', {
+    '20261105-1000-speed': {
+      // 8000 output tokens over 100s api_s => 80 tok/s (wall time is 20m = 1200s, which would be 7 tok/s).
+      a: task('done', 'worker=ayd\nstarted=2026-11-05 10:00:00\nworker_exited=2026-11-05 10:10:00\nfinished=2026-11-05 10:20:00\n'),
+      // Legacy task without api_s: uses worker_exited - started (100s => 50 tok/s), not finished - started (1000s => 5 tok/s).
+      b: task('done', 'worker=codex-a\nstarted=2026-11-05 10:00:00\nworker_exited=2026-11-05 10:01:40\nfinished=2026-11-05 10:16:40\n'),
+    },
+  })
+  t['/h/.muster/runs/20261105-1000-speed/a/usage'] = JSON.stringify({ model: 'gemini', input: 50000, cached: 45000, output: 8000, usd: null, billing: 'subscription', api_s: 100 })
+  t['/h/.muster/runs/20261105-1000-speed/b/usage'] = JSON.stringify({ model: 'gpt', input: 40000, cached: 36000, output: 5000, usd: 1, billing: 'subscription' })
+  await mountWith($, on, t)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /ayd.*tok\/s/ }))?.text).toContain('80 tok/s')
+  expect((await ui.find({ type: 'Text', text: /codex-a.*tok\/s/ }))?.text).toContain('50 tok/s')
+  await ui.unmount()
+})
+
 test('the session line shows its worktrees from a background check, and a finished task checks again', async ($, on) => {
   const clock = mock.clock(on, { now: new Date('2026-11-05T11:32:00').getTime() })
   const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: task('done'), B: task('running', 'pid=0\n') } })
@@ -694,6 +745,74 @@ test('the session line shows its worktrees from a background check, and a finish
   t['/h/.muster/runs/20261105-1000-x/B/status'] = 'done\n'
   await clock.advance(5000)
   expect(calls).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('the pane shows worker remaining quota, refreshes every 5 minutes and on r with cooldown', async ($, on) => {
+  const start = new Date('2026-11-05T11:32:00').getTime()
+  const clock = mock.clock(on, { now: start })
+  const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: task('done') } })
+  const calls: string[][] = []
+  const resetAt = Math.floor((start + 3 * 3600_000) / 1000)
+  const outUntil = Math.floor((start + 2 * 3600_000) / 1000)
+  const payload = (left: number) => ({
+    version: 1,
+    workers: [
+      {
+        name: 'ayd', type: 'agy', billing: 'subscription', left_percent: left, resets_at: resetAt,
+        out_until: 0, plan: 'gemini', source: 'live', credits: false, observed: Math.floor(start / 1000),
+        windows: [{ label: '7d', left_percent: left, resets_at: resetAt }, { label: '5h', left_percent: 94, resets_at: resetAt }],
+      },
+      {
+        name: 'cxd-a', type: 'codex', billing: 'subscription', left_percent: 0, resets_at: outUntil,
+        out_until: outUntil, plan: 'prolite', source: 'live', credits: false, observed: Math.floor(start / 1000),
+        windows: [{ label: '7d', left_percent: 0, resets_at: outUntil }],
+      },
+      {
+        name: 'dsd', type: 'claude', billing: 'metered', left_percent: null, resets_at: 0,
+        out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
+      },
+    ],
+  })
+  let pct = 77
+  await mountWith($, on, t, {
+    clock: true,
+    run: argv => (argv[2] === 'workers'
+      ? (calls.push(argv), { stdout: JSON.stringify(payload(pct)), stderr: '', exitCode: 0 })
+      : undefined),
+  })
+  await clock.settle()
+  expect(calls).toEqual([['python3', '/plugin/skills/muster/muster.py', 'workers', '--json']])
+  await clock.advance(120_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Button', text: /▾ Quota/ }))?.text).toContain('checked 2m00s ago')
+  expect((await ui.find({ type: 'Text', text: /77% left \(5h 94%\)/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /OUT until / }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /metered/ }))).toBeDefined()
+  // Manual refresh runs with --refresh; a rapid second press inside the 15s cooldown is ignored.
+  pct = 75
+  await ui.press({ key: 'refresh-quota' })
+  await clock.settle()
+  expect(calls).toHaveLength(2)
+  expect(calls[1]).toEqual(['python3', '/plugin/skills/muster/muster.py', 'workers', '--json', '--refresh'])
+  expect((await ui.find({ type: 'Text', text: /75% left \(5h 94%\)/ }))).toBeDefined()
+  await ui.press({ key: 'refresh-quota' })
+  await clock.settle()
+  expect(calls).toHaveLength(2)
+  // After the 15s cooldown, manual refresh works again.
+  await clock.advance(16_000)
+  await ui.press({ key: 'refresh-quota' })
+  await clock.settle()
+  expect(calls).toHaveLength(3)
+  // Folding the Quota header hides the worker rows.
+  await ui.press({ key: 'workers' })
+  expect((await ui.find({ type: 'Button', text: /▸ Quota/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /75% left/ }))).toBeUndefined()
+  // Automatic refresh fires on the 5-minute interval without --refresh.
+  await clock.advance(5 * 60_000)
+  await clock.settle()
+  expect(calls.length).toBeGreaterThanOrEqual(4)
+  expect(calls.at(-1)).toEqual(['python3', '/plugin/skills/muster/muster.py', 'workers', '--json'])
   await ui.unmount()
 })
 
@@ -1083,7 +1202,7 @@ const choiceButtons = async ($: any, on: any, options: string[], bodyColumns: nu
   // Every button but the pane's own controls and the run's fold row.
   const labels = (await ui.findAll({ type: 'Button' }))
     .map((b: any) => b.text as string)
-    .filter((l: string) => !/^(Expand all|Collapse all|Other…|Hide|[▸▾] )/.test(l))
+    .filter((l: string) => !/^(Expand all|Collapse all|Refresh quota|Other…|Hide|[▸▾] )/.test(l))
   await ui.unmount()
   return labels
 }

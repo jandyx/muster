@@ -40,7 +40,7 @@
                                               (~/.muster/ledger.db, config `ledger`) so stats outlive deleted
                                               runs; `stats --json`, `stats --by` with `repo`, and `clean` write
                                               settled work to it.
-    muster.py workers                         list configured workers and their Codex quota
+    muster.py workers [--json] [--refresh]    list configured workers and their live quota (5m cache; --refresh bypasses)
     muster.py detect                          JSON: Codex homes and claude-like CLIs found on this machine
     muster.py doctor                          check the config; exit 1 when something is wrong
 
@@ -48,6 +48,7 @@ Config: ~/.muster/config.json (MUSTER_CONFIG overrides). Prices: prices.json at 
 root, overridden key by key by ~/.muster/prices.json. Events: ~/.muster/events.jsonl
 (config `events`, append-only). Standard library only.
 """
+import concurrent.futures
 import datetime
 import fcntl
 import fnmatch
@@ -66,6 +67,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 HOME = os.path.expanduser("~")
 CONFIG = os.path.expanduser(os.environ.get("MUSTER_CONFIG", "~/.muster/config.json"))
@@ -220,6 +223,56 @@ def cost(rate, inp, cached, out):
     return ((inp - cached) * rate["input"] + cached * rate["cached"] + out * rate["output"]) / 1e6
 
 
+QUOTA_CACHE_TTL = 5 * 60
+QUOTA_ERR_TTL = 60
+QUOTA_LIVE_TIMEOUT = 5
+AGY_USAGE_TIMEOUT = 15
+CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+
+
+def _parse_iso_utc(text):
+    if not isinstance(text, str) or not text:
+        return 0
+    try:
+        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        ts = dt.timestamp()
+        datetime.datetime.fromtimestamp(ts)
+        return ts
+    except (ValueError, OverflowError, OSError):
+        return 0
+
+
+def _window_label(seconds=None, name=None):
+    if name == "5h":
+        return "5h"
+    if name == "weekly":
+        return "7d"
+    if isinstance(seconds, (int, float)) and seconds > 0:
+        if seconds >= 86400:
+            return f"{round(seconds / 86400)}d"
+        if seconds >= 3600:
+            return f"{round(seconds / 3600)}h"
+    return str(name or "")
+
+
+def _clean_percent(value):
+    clamped = max(0.0, min(100.0, float(value)))
+    rounded = round(clamped, 1)
+    return int(rounded) if rounded == int(rounded) else rounded
+
+
+def _pick_bottleneck(windows):
+    return min(windows, key=lambda w: (w["left_percent"], -(w.get("resets_at") or 0)))
+
+
+def _has_usable_credits(credits):
+    if not isinstance(credits, dict):
+        return False
+    return bool(credits.get("unlimited") or (credits.get("has_credits") and not credits.get("overage_limit_reached")))
+
+
 def codex_billing(home):
     # A ChatGPT login is a subscription (no per-token bill); an API key is metered.
     auth = load_json(os.path.join(home, "auth.json"), {})
@@ -230,12 +283,48 @@ def codex_rollouts(home, session_id=""):
     return glob.iglob(os.path.join(home, "sessions", "**", f"rollout-*{session_id}.jsonl"), recursive=True)
 
 
+def _rollout_snapshot_from_limits(limits, observed):
+    windows = []
+    for w in (limits.get("primary"), limits.get("secondary")):
+        if (isinstance(w, dict) and type(w.get("used_percent")) in (int, float)
+                and 0 <= w["used_percent"] <= sys.float_info.max
+                and type(w.get("resets_at")) in (float, int)):
+            try:
+                datetime.datetime.fromtimestamp(w["resets_at"])
+            except (ValueError, OverflowError, OSError):
+                continue
+            used = w["used_percent"]
+            left = _clean_percent(100.0 - used)
+            mins = w.get("window_minutes")
+            label = _window_label(seconds=mins * 60 if isinstance(mins, (int, float)) else None)
+            windows.append({"label": label, "left_percent": left, "used_percent": used, "resets_at": w["resets_at"]})
+    if not windows:
+        return None
+    window = _pick_bottleneck(windows)
+    has_credits = _has_usable_credits(limits.get("credits"))
+    reached = limits.get("rate_limit_reached_type") is not None or (window["left_percent"] <= 0 and not has_credits)
+    return {
+        "left_percent": window["left_percent"],
+        "used_percent": window["used_percent"],
+        "resets_at": window["resets_at"],
+        "reached": reached,
+        "plan": limits.get("plan_type"),
+        "observed": observed,
+        "source": "rollout",
+        "credits": has_credits,
+        "windows": [{"label": w["label"], "left_percent": w["left_percent"], "resets_at": w["resets_at"]}
+                    for w in windows],
+    }
+
+
 @functools.lru_cache(maxsize=64)
 def rollout_quota(path, mtime_ns, size):
     limit = 512 * 1024
     with open(path, "rb") as f:
         f.seek(max(0, size - limit))
         lines = f.read(limit).splitlines()
+    observed = mtime_ns / 1_000_000_000
+    fallback = None
     for line in reversed(lines):
         if b'"rate_limits"' not in line:
             continue
@@ -253,24 +342,18 @@ def rollout_quota(path, mtime_ns, size):
             if not isinstance(limits, dict):
                 pending.extend(node.values())
                 continue
-            windows = [w for w in (limits.get("primary"), limits.get("secondary"))
-                       if isinstance(w, dict) and type(w.get("used_percent")) in (int, float)
-                       and 0 <= w["used_percent"] <= sys.float_info.max
-                       and type(w.get("resets_at")) in (float, int)]
-            if windows:
-                window = max(windows, key=lambda w: (w["used_percent"], w["resets_at"]))
-                try:
-                    datetime.datetime.fromtimestamp(window["resets_at"])
-                except (ValueError, OverflowError, OSError):
-                    continue
-                used = window["used_percent"]
-                return dict(used_percent=used, resets_at=window["resets_at"],
-                            reached=limits.get("rate_limit_reached_type") is not None or used >= 100,
-                            plan=limits.get("plan_type"), observed=mtime_ns / 1_000_000_000)
-    return None
+            snap = _rollout_snapshot_from_limits(limits, observed)
+            if not snap:
+                continue
+            limit_id = limits.get("limit_id")
+            if limit_id in (None, "codex"):
+                return snap
+            if fallback is None:
+                fallback = snap
+    return fallback
 
 
-def codex_quota(home):
+def codex_rollout_quota(home, now_ts=None):
     newest = None
     for path in codex_rollouts(home):
         try:
@@ -283,7 +366,295 @@ def codex_quota(home):
         snapshot = rollout_quota(*newest) if newest else None
     except OSError:
         return None
-    return snapshot if snapshot and snapshot["resets_at"] > time.time() else None
+    current = time.time() if now_ts is None else now_ts
+    return snapshot if snapshot and snapshot["resets_at"] > current else None
+
+
+def parse_codex_usage(body, now_ts=None):
+    if not isinstance(body, dict):
+        return None
+    current = time.time() if now_ts is None else now_ts
+    rl = body.get("rate_limit")
+    if not isinstance(rl, dict):
+        return None
+    windows = []
+    for w in (rl.get("primary_window"), rl.get("secondary_window")):
+        if not isinstance(w, dict) or type(w.get("used_percent")) not in (int, float):
+            continue
+        if not (0 <= w["used_percent"] <= sys.float_info.max):
+            continue
+        resets_at = w.get("reset_at")
+        if type(resets_at) not in (int, float):
+            after = w.get("reset_after_seconds")
+            resets_at = current + after if type(after) in (int, float) else 0
+        if resets_at:
+            try:
+                datetime.datetime.fromtimestamp(resets_at)
+            except (ValueError, OverflowError, OSError):
+                continue
+        used = w["used_percent"]
+        left = _clean_percent(100.0 - used)
+        label = _window_label(seconds=w.get("limit_window_seconds"))
+        windows.append({"label": label, "left_percent": left, "used_percent": used, "resets_at": resets_at})
+    if not windows:
+        return None
+    window = _pick_bottleneck(windows)
+    has_credits = _has_usable_credits(body.get("credits"))
+    allowed = rl.get("allowed")
+    if allowed is False:
+        reached = True
+    elif allowed is True:
+        reached = False
+    else:
+        reached = (bool(rl.get("limit_reached"))
+                   or body.get("rate_limit_reached_type") is not None
+                   or (window["left_percent"] <= 0 and not has_credits))
+    return {
+        "left_percent": window["left_percent"],
+        "used_percent": window["used_percent"],
+        "resets_at": window["resets_at"],
+        "reached": reached,
+        "plan": body.get("plan_type"),
+        "observed": current,
+        "source": "live",
+        "credits": has_credits,
+        "windows": [{"label": w["label"], "left_percent": w["left_percent"], "resets_at": w["resets_at"]}
+                    for w in windows],
+    }
+
+
+def _codex_auth_tokens(home):
+    auth = load_json(os.path.join(home, "auth.json"), {})
+    if not isinstance(auth, dict) or auth.get("auth_mode") != "chatgpt":
+        return None
+    tokens = auth.get("tokens")
+    if not isinstance(tokens, dict):
+        return None
+    access = tokens.get("access_token")
+    if not isinstance(access, str) or not access.strip():
+        return None
+    account_id = tokens.get("account_id")
+    return access.strip(), account_id.strip() if isinstance(account_id, str) else ""
+
+
+def fetch_codex_live_quota(home, *, timeout=QUOTA_LIVE_TIMEOUT, opener=urllib.request.urlopen):
+    creds = _codex_auth_tokens(home)
+    if not creds:
+        return None
+    access, account_id = creds
+    headers = {
+        "Authorization": f"Bearer {access}",
+        "User-Agent": "codex-cli",
+        "Accept": "application/json",
+    }
+    if account_id:
+        headers["ChatGPT-Account-Id"] = account_id
+    req = urllib.request.Request(CODEX_USAGE_URL, headers=headers)
+    with opener(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return parse_codex_usage(body)
+
+
+def agy_model_group(args):
+    model = ""
+    items = list(args or [])
+    for i, a in enumerate(items):
+        if a in ("--model", "-m") and i + 1 < len(items):
+            model = items[i + 1]
+        elif a.startswith("--model="):
+            model = a.split("=", 1)[1]
+    if re.search(r"claude|gpt|openai|\bo[134]\b", model, re.I):
+        return "3p"
+    return "gemini"
+
+
+def parse_agy_usage(groups, args=(), observed=None):
+    if not isinstance(groups, list) or not groups:
+        return None
+    target = agy_model_group(args)
+    chosen = None
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        buckets = g.get("buckets") or []
+        ids = [str(b.get("id", "")) for b in buckets if isinstance(b, dict)]
+        name = str(g.get("name", "")).lower()
+        if target == "3p" and (any(i.startswith("3p-") for i in ids) or "claude" in name or "gpt" in name):
+            chosen = g
+            break
+        if target == "gemini" and (any(i.startswith("gemini-") for i in ids) or "gemini" in name):
+            chosen = g
+            break
+    if chosen is None:
+        chosen = groups[0] if isinstance(groups[0], dict) else None
+    if not chosen:
+        return None
+    windows = []
+    for b in chosen.get("buckets") or []:
+        if not isinstance(b, dict) or b.get("disabled") is True:
+            continue
+        frac = b.get("remaining_fraction")
+        if type(frac) not in (int, float):
+            continue
+        left = round(max(0.0, min(1.0, float(frac))) * 100)
+        resets_at = _parse_iso_utc(b.get("reset_time"))
+        label = _window_label(name=b.get("window"))
+        windows.append({"label": label, "left_percent": left, "used_percent": 100 - left, "resets_at": resets_at})
+    if not windows:
+        return None
+    window = _pick_bottleneck(windows)
+    obs = time.time() if observed is None else observed
+    plan = "claude/gpt" if target == "3p" else "gemini"
+    return {
+        "left_percent": window["left_percent"],
+        "used_percent": window["used_percent"],
+        "resets_at": window["resets_at"],
+        "reached": window["left_percent"] <= 0,
+        "plan": plan,
+        "observed": obs,
+        "source": "live",
+        "credits": False,
+        "windows": [{"label": w["label"], "left_percent": w["left_percent"], "resets_at": w["resets_at"]}
+                    for w in windows],
+    }
+
+
+def fetch_agy_live_usage(command, *, timeout=AGY_USAGE_TIMEOUT):
+    r = subprocess.run([command, "usage", "--json"], stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError(f"agy usage exited {r.returncode}")
+    data = json.loads(r.stdout)
+    cmd = data.get("command") if isinstance(data, dict) else None
+    groups = (cmd.get("data") or {}).get("groups") if isinstance(cmd, dict) and cmd.get("name") == "usage" else None
+    if data.get("status") != "SUCCESS" or not isinstance(groups, list):
+        raise ValueError("unrecognized agy usage output")
+    return groups
+
+
+def _live_snapshot_valid(snapshot, now_ts):
+    if not isinstance(snapshot, dict) or type(snapshot.get("left_percent")) not in (int, float):
+        return False
+    resets_at = snapshot.get("resets_at") or 0
+    return resets_at == 0 or resets_at > now_ts
+
+
+def codex_quota(home, *, cache_entry=None, now_ts=None):
+    current = time.time() if now_ts is None else now_ts
+    rollout = codex_rollout_quota(home, now_ts=current)
+    live = cache_entry.get("snapshot") if isinstance(cache_entry, dict) else None
+    if not _live_snapshot_valid(live, current):
+        live = None
+    if live and rollout:
+        return rollout if rollout["observed"] > live.get("observed", 0) else live
+    return live or rollout
+
+
+def agy_quota(worker, *, cache_entry=None, now_ts=None):
+    if not isinstance(cache_entry, dict):
+        return None
+    groups = cache_entry.get("groups")
+    if not isinstance(groups, list):
+        return None
+    current = time.time() if now_ts is None else now_ts
+    snap = parse_agy_usage(groups, worker.get("args", []), observed=cache_entry.get("fetched_at", current))
+    return snap if _live_snapshot_valid(snap, current) else None
+
+
+def quota_cache(runs):
+    data = load_json(os.path.join(runs, ".quota-cache.json"), {})
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return {"version": 1, "codex": {}, "agy": {}}
+    return {
+        "version": 1,
+        "codex": data["codex"] if isinstance(data.get("codex"), dict) else {},
+        "agy": data["agy"] if isinstance(data.get("agy"), dict) else {},
+    }
+
+
+def _cache_entry_fresh(entry, now_ts):
+    if not isinstance(entry, dict):
+        return False
+    fetched = entry.get("fetched_at")
+    if type(fetched) not in (int, float):
+        return False
+    ttl = QUOTA_ERR_TTL if "error" in entry else QUOTA_CACHE_TTL
+    return (now_ts - fetched) < ttl
+
+
+def refresh_quota_cache(cfg, runs, names=None, *, force=False, now_ts=None,
+                        codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage):
+    current = time.time() if now_ts is None else now_ts
+    cache = quota_cache(runs)
+    workers_cfg = cfg.get("workers") or {}
+    targets = []
+    seen = set()
+    for name in (names if names is not None else workers_cfg.keys()):
+        w = workers_cfg.get(name)
+        if not isinstance(w, dict):
+            continue
+        kind = w.get("type")
+        if kind == "codex":
+            home = expand(w.get("codexHome", "~/.codex"))
+            if ("codex", home) not in seen and _codex_auth_tokens(home):
+                seen.add(("codex", home))
+                if force or not _cache_entry_fresh(cache["codex"].get(home), current):
+                    targets.append(("codex", home))
+        elif kind == "agy":
+            cmd = expand(w.get("command", "agy")) if w.get("command") else shutil.which("agy")
+            if cmd and ("agy", cmd) not in seen:
+                seen.add(("agy", cmd))
+                if force or not _cache_entry_fresh(cache["agy"].get(cmd), current):
+                    targets.append(("agy", cmd))
+    if not targets:
+        return cache
+
+    def probe(item):
+        kind, key = item
+        ts = time.time() if now_ts is None else now_ts
+        try:
+            if kind == "codex":
+                snap = codex_fetcher(key)
+                if snap:
+                    return kind, key, {"fetched_at": ts, "snapshot": snap}
+                return kind, key, {"fetched_at": ts, "error": "empty"}
+            groups = agy_fetcher(key)
+            return kind, key, {"fetched_at": ts, "groups": groups}
+        except Exception as e:
+            return kind, key, {"fetched_at": ts, "error": short(str(e), 120)}
+
+    updates = []
+    if len(targets) == 1:
+        updates.append(probe(targets[0]))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            updates = list(pool.map(probe, targets))
+
+    os.makedirs(runs, exist_ok=True)
+    with open(os.path.join(runs, ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        merged = quota_cache(runs)
+        for kind, key, entry in updates:
+            merged[kind][key] = entry
+        path = os.path.join(runs, ".quota-cache.json")
+        with open(path + ".tmp", "w") as f:
+            json.dump(merged, f)
+        os.replace(path + ".tmp", path)
+    return merged
+
+
+def _codex_api_seconds(first_ts, last_ts, tool_spans):
+    if first_ts is None or last_ts is None or last_ts <= first_ts:
+        return None
+    tool_spans.sort()
+    merged = []
+    for a, b in tool_spans:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    api_s = (last_ts - first_ts) - sum(b - a for a, b in merged)
+    return round(api_s, 1) if api_s > 0 else None
 
 
 def usage_codex(task, home, prices, billing):
@@ -294,15 +665,32 @@ def usage_codex(task, home, prices, billing):
         return None
     model, prev, p, usd = "?", None, None, 0.0
     tot = dict(input=0, cached=0, output=0, reasoning=0)
+    first_ts, last_ts, starts, tool_spans = None, None, {}, []
     for line in read_text(path).splitlines():
         try:
             d = json.loads(line)
         except ValueError:
             continue
+        ts = _parse_iso_utc(d.get("timestamp"))
+        if ts:
+            if first_ts is None:
+                first_ts = ts
+            last_ts = ts
         pl = d.get("payload") or {}
-        if isinstance(pl.get("model"), str):
-            model, p = pl["model"], price_for(prices, pl["model"])
-        info = pl.get("info") if pl.get("type") == "token_count" else None
+        if isinstance(pl, dict):
+            if d.get("type") == "response_item" and ts:
+                pt, cid = pl.get("type"), pl.get("call_id")
+                if pt in ("function_call", "custom_tool_call") and cid:
+                    starts[cid] = ts
+                elif pt in ("function_call_output", "custom_tool_call_output") and cid in starts:
+                    t0 = starts.pop(cid)
+                    if ts > t0:
+                        tool_spans.append((t0, ts))
+            if isinstance(pl.get("model"), str):
+                model, p = pl["model"], price_for(prices, pl["model"])
+            info = pl.get("info") if pl.get("type") == "token_count" else None
+        else:
+            info = None
         if not info:
             continue
         total = info["total_token_usage"]["total_tokens"]
@@ -318,7 +706,11 @@ def usage_codex(task, home, prices, billing):
         if p:
             rate = p["long"] if "long" in p and inp > p.get("long_context_over", 1 << 62) else p
             usd += cost(rate, inp, cached, out)
-    return dict(model=model, **tot, usd=round(usd, 4) if p else None, billing=billing)
+    res = dict(model=model, **tot, usd=round(usd, 4) if p else None, billing=billing)
+    api_s = _codex_api_seconds(first_ts, last_ts, tool_spans)
+    if api_s:
+        res["api_s"] = api_s
+    return res
 
 
 def usage_claude(task, prices, billing, started_utc):
@@ -358,13 +750,18 @@ def usage_claude(task, prices, billing, started_utc):
             usd += u["costUSD"]  # Claude Code priced a model it knows
         else:
             priced = False
-    return dict(model=",".join(models) or "?", **tot, usd=round(usd, 4) if priced else None,
-                billing=billing, peak=peak, is_error=bool(d.get("is_error")))
+    res = dict(model=",".join(models) or "?", **tot, usd=round(usd, 4) if priced else None,
+               billing=billing, peak=peak, is_error=bool(d.get("is_error")))
+    api_ms = d.get("duration_api_ms")
+    if isinstance(api_ms, (int, float)) and api_ms > 0:
+        res["api_s"] = round(api_ms / 1000.0, 1)
+    return res
 
 
 def usage_agy(task, prices, billing, model):
     # Reads `agy --output-format stream-json`: the final {"event": "result"} line. agy's input_tokens leave out cache reads.
     d = None
+    api_s = 0.0
     for line in read_text(os.path.join(task, "stream.jsonl")).splitlines():
         try:
             o = json.loads(line) if line.startswith("{") else {}
@@ -372,6 +769,11 @@ def usage_agy(task, prices, billing, model):
             continue
         if o.get("event") == "result" and isinstance(o.get("result"), dict):
             d = o["result"]
+        su = o.get("step_update")
+        if (isinstance(su, dict) and su.get("state") == "DONE"
+                and su.get("step_type") == "agent_response"
+                and isinstance(su.get("duration_seconds"), (int, float)) and su["duration_seconds"] > 0):
+            api_s += float(su["duration_seconds"])
     if d is None:
         return None
     with open(os.path.join(task, "result.md"), "w") as f:
@@ -381,8 +783,11 @@ def usage_agy(task, prices, billing, model):
     tot = dict(input=u.get("input_tokens", 0) + cached, cached=cached, output=u.get("output_tokens", 0),
                reasoning=u.get("thinking_tokens", 0))
     p = price_for(prices, model)
-    return dict(model=model or "?", **tot, usd=round(cost(p, tot["input"], cached, tot["output"]), 4) if p else None,
-                billing=billing, peak=False, is_error=d.get("status") != "SUCCESS")
+    res = dict(model=model or "?", **tot, usd=round(cost(p, tot["input"], cached, tot["output"]), 4) if p else None,
+               billing=billing, peak=False, is_error=d.get("status") != "SUCCESS")
+    if api_s > 0:
+        res["api_s"] = round(api_s, 1)
+    return res
 
 
 def record_model(task, kind):
@@ -596,33 +1001,81 @@ def quota_records(runs):
             and isinstance(row.get("until"), (int, float)) and row["until"] > current}
 
 
+def _write_quota_records(runs, records):
+    path = os.path.join(runs, ".quota.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(records, f)
+    os.replace(path + ".tmp", path)
+
+
+def clear_quota_records(runs, names):
+    if not names or not os.path.exists(os.path.join(runs, ".quota.json")):
+        return
+    with open(os.path.join(runs, ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        records = quota_records(runs)
+        changed = False
+        for name in names:
+            if name in records:
+                del records[name]
+                changed = True
+        if changed:
+            _write_quota_records(runs, records)
+
+
 def record_quota(runs, name, worker, line):
     current = datetime.datetime.now()
+    now_ts = current.timestamp()
+    # A rate limit (429, "too many requests", a per-minute quota) passes in moments; a spent quota does not.
+    brief = not EXHAUSTED.search(line) or bool(re.search(r"per.?minute|per.?second", line, re.I))
     until = quota_retry_at(line, current)
-    if until is None or until <= current.timestamp():
-        snapshot, _ = worker_quota(worker, {})
-        # A rate limit (429, "too many requests", a per-minute quota) passes in moments; a spent quota does not.
-        brief = not EXHAUSTED.search(line) or re.search(r"per.?minute|per.?second", line, re.I)
-        until = snapshot["resets_at"] if snapshot else current.timestamp() + (RATE_SKIP_S if brief else QUOTA_SKIP_S)
+    if until is None or until <= now_ts:
+        snapshot = None
+        if not brief:
+            snapshot, _ = worker_quota(worker, {}, cache=quota_cache(runs), now_ts=now_ts)
+        if not brief and snapshot and snapshot.get("resets_at", 0) > now_ts:
+            until = snapshot["resets_at"]
+        else:
+            until = now_ts + (RATE_SKIP_S if brief else QUOTA_SKIP_S)
     with open(os.path.join(runs, ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         records = quota_records(runs)
         if until > time.time():
-            records[name] = {"until": until, "reason": short(line)}
-        path = os.path.join(runs, ".quota.json")
-        with open(path + ".tmp", "w") as f:
-            json.dump(records, f)
-        os.replace(path + ".tmp", path)
+            records[name] = {"until": until, "reason": short(line), "recorded_at": now_ts, "brief": brief}
+        _write_quota_records(runs, records)
 
 
-def worker_quota(worker, record):
-    """(Codex usage snapshot or None, epoch until which the worker is out of quota or 0). Any worker type can carry a
-    record from a failed run; only Codex also has a live snapshot to read."""
-    snapshot = codex_quota(expand(worker.get("codexHome", "~/.codex"))) if worker["type"] == "codex" else None
-    until = record.get("until", 0)
+def _record_healed(record, snapshot):
+    if not record or record.get("brief") or not snapshot or snapshot.get("reached"):
+        return False
+    recorded_at = record.get("recorded_at", 0)
+    if snapshot.get("source") == "live":
+        return snapshot.get("observed", 0) > recorded_at
+    if snapshot.get("source") == "rollout" and recorded_at > 0:
+        return snapshot.get("observed", 0) > recorded_at + 5
+    return False
+
+
+def worker_quota(worker, record, *, cache=None, now_ts=None):
+    """(Quota snapshot or None, epoch until which the worker is out of quota or 0). Any worker type can carry a
+    record from a failed run; Codex and agy also supply live snapshots."""
+    current = time.time() if now_ts is None else now_ts
+    kind = worker.get("type")
+    snapshot = None
+    if kind == "codex":
+        home = expand(worker.get("codexHome", "~/.codex"))
+        entry = (cache or {}).get("codex", {}).get(home)
+        snapshot = codex_quota(home, cache_entry=entry, now_ts=current)
+    elif kind == "agy":
+        cmd = expand(worker.get("command", "agy")) if worker.get("command") else shutil.which("agy")
+        entry = (cache or {}).get("agy", {}).get(cmd) if cmd else None
+        snapshot = agy_quota(worker, cache_entry=entry, now_ts=current)
+    until = record.get("until", 0) if record else 0
+    if until > current and _record_healed(record, snapshot):
+        until = 0
     if snapshot and snapshot["reached"]:
-        until = max(until, snapshot["resets_at"])
-    return snapshot, until if until > time.time() else 0
+        until = max(until, snapshot.get("resets_at") or (current + QUOTA_SKIP_S))
+    return snapshot, until if until > current else 0
 
 
 def mount_of(path):
@@ -1625,7 +2078,7 @@ def stats_billing(kinds):
     return "mixed" if kinds else "-"
 
 
-LEDGER_SCHEMA = 1
+LEDGER_SCHEMA = 2
 DEFAULT_LEDGER = "~/.muster/ledger.db"
 LEDGER_TABLE = """
 CREATE TABLE IF NOT EXISTS pieces (
@@ -1643,7 +2096,7 @@ RECORD_DEFAULTS = {
     "attempts": 0, "outside_failures": 0, "needs_fixes": False, "claude_fixed": False,
     "blocked": False, "check_failed": False, "tokens_in": 0, "tokens_out": 0,
     "lines_added": 0, "lines_removed": 0, "usd": None, "attempt_costs": [],
-    "priced_partially": False, "minutes": None, "billing": "-",
+    "priced_partially": False, "minutes": None, "api_s": None, "worker_s": None, "billing": "-",
 }
 
 
@@ -1739,6 +2192,7 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
                 "usage": usage if isinstance(usage, dict) else None,
                 "review": text(os.path.join(t, "review.md")),
                 "started": stats_when(meta.get("started")), "finished": stats_when(meta.get("finished")),
+                "worker_exited": stats_when(meta.get("worker_exited")),
                 # A canceled attempt or one that never started is not part of the record.
                 "counted": not status.startswith("canceled") and bool(meta.get("started")),
             }
@@ -1868,18 +2322,29 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
                 re.match(r"[1-9]\d* files?\b", a["meta"].get("changes", "")) and last_verdict(a) == "needs fixes"
                 for a in counted))
 
-            costs, minutes, billing = [], [], set()
+            costs, minutes, worker_secs, api_secs, billing = [], [], [], [], set()
             tokens_in = tokens_out = lines_added = lines_removed = 0
+            api_complete = True
             for a in counted:
                 u = a["usage"] or {}
                 tokens_in += number(u.get("input"))
-                tokens_out += number(u.get("output"))
+                out_tok = number(u.get("output"))
+                tokens_out += out_tok
                 if isinstance(u.get("usd"), (int, float)) and not isinstance(u.get("usd"), bool):
                     costs.append(u["usd"])
                 if u.get("billing") in ("metered", "subscription"):
                     billing.add(u["billing"])
                 if a["started"] and a["finished"]:
                     minutes.append((a["finished"] - a["started"]).total_seconds() / 60)
+                worker_end = a["worker_exited"] or a["finished"]
+                if a["started"] and worker_end and worker_end > a["started"]:
+                    worker_secs.append((worker_end - a["started"]).total_seconds())
+                if out_tok > 0:
+                    api_val = u.get("api_s")
+                    if isinstance(api_val, (int, float)) and not isinstance(api_val, bool) and api_val > 0:
+                        api_secs.append(float(api_val))
+                    else:
+                        api_complete = False
                 changes = re.match(r"\d+ files? \+(\d+) -(\d+)\b", a["meta"].get("changes", ""))
                 if changes:
                     lines_added += int(changes[1])
@@ -1896,7 +2361,10 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
                     for a in counted),
                 tokens_in=tokens_in, tokens_out=tokens_out, lines_added=lines_added, lines_removed=lines_removed,
                 usd=sum(costs) if costs else None, attempt_costs=costs, priced_partially=0 < len(costs) < len(counted),
-                minutes=sum(minutes) if minutes else None, billing=stats_billing(billing),
+                minutes=sum(minutes) if minutes else None,
+                api_s=round(sum(api_secs), 1) if api_complete and api_secs else None,
+                worker_s=round(sum(worker_secs), 1) if worker_secs else None,
+                billing=stats_billing(billing),
             )
             records.append(record)
             if resolve_repos and settled:
@@ -2613,7 +3081,12 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
     on_stop(task, cfg=cfg)
     close_ready()
     shown, name, last_wait, skipped_seen = "queued", None, None, set()
+    cache = refresh_quota_cache(cfg, runs, names)
+    cache_refreshed = time.monotonic()
     while name is None:
+        if time.monotonic() - cache_refreshed >= QUOTA_CACHE_TTL:
+            cache = refresh_quota_cache(cfg, runs, names)
+            cache_refreshed = time.monotonic()
         # The lock makes count-then-claim atomic, so queued tasks cannot all slip under a cap at once.
         with open(os.path.join(runs, ".lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -2624,8 +3097,12 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 return 5
             waiting, resets = [], []
             records = quota_records(runs)
+            healed = []
             for n in names:
-                _, until = worker_quota(cfg["workers"][n], records.get(n, {}))
+                rec = records.get(n, {})
+                snap, until = worker_quota(cfg["workers"][n], rec, cache=cache)
+                if rec and not until and _record_healed(rec, snap):
+                    healed.append(n)
                 if until:
                     resets.append(until)
                     waiting.append(f"{n} out of quota until {datetime.datetime.fromtimestamp(until):%H:%M}")
@@ -2643,6 +3120,10 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 if (n, "cap") not in skipped_seen:
                     skipped_seen.add((n, "cap"))
                     log_event(task, "skipped", cfg=cfg, worker=n, reason="cap")
+            if healed:
+                for n in healed:
+                    records.pop(n, None)
+                _write_quota_records(runs, records)
             if name is not None:
                 append_meta(task, worker=name, type=cfg["workers"][name]["type"], started=now())
                 write_status(task, "running")
@@ -2776,21 +3257,88 @@ def disk_warning(path, *, disk_usage=shutil.disk_usage):
     return None
 
 
-def workers(cfg, *, disk_usage=shutil.disk_usage):
+def _worker_billing(w):
+    if w.get("billing"):
+        return w["billing"]
+    if w["type"] == "codex":
+        return codex_billing(expand(w.get("codexHome", "~/.codex")))
+    if w["type"] == "agy":
+        return "subscription"
+    return "metered"
+
+
+def format_worker_quota(snapshot, until):
+    if until:
+        return f"OUT until {datetime.datetime.fromtimestamp(until):%m-%d %H:%M}"
+    if not snapshot:
+        return "-"
+    left = snapshot["left_percent"]
+    part = f"{left:g}% left"
+    windows = snapshot.get("windows") or []
+    if len(windows) > 1:
+        bottleneck = _pick_bottleneck(windows)
+        others = [w for w in windows if w is not bottleneck and w.get("label")]
+        if others:
+            part += " (" + ", ".join(f"{w['label']} {w['left_percent']:g}%" for w in others) + ")"
+    if left <= 0 and snapshot.get("credits"):
+        part += " (credits)"
+    if snapshot.get("resets_at"):
+        reset = datetime.datetime.fromtimestamp(snapshot["resets_at"])
+        part += f" · resets {reset:%m-%d %H:%M}"
+    if snapshot.get("plan"):
+        part += f" · {snapshot['plan']}"
+    return part
+
+
+def workers_view(cfg, *, refresh=False, now_ts=None,
+                 codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage):
+    current = time.time() if now_ts is None else now_ts
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    cache = refresh_quota_cache(cfg, runs, force=refresh, now_ts=current,
+                                codex_fetcher=codex_fetcher, agy_fetcher=agy_fetcher)
     records = quota_records(runs)
-    lines = []
+    healed = []
+    items = []
+    live_stamps = []
     for name, w in cfg["workers"].items():
-        snapshot, until = worker_quota(w, records.get(name, {}))
-        quota = "-"
-        if until:
-            quota = f"OUT until {datetime.datetime.fromtimestamp(until):%m-%d %H:%M}"
-        elif snapshot:
-            reset = datetime.datetime.fromtimestamp(snapshot["resets_at"])
-            quota = f"{snapshot['used_percent']:g}% · resets {reset:%m-%d %H:%M}"
-            if snapshot["plan"]:
-                quota += f" · {snapshot['plan']}"
-        lines.append(f"{name}\t{w['type']}\t{w.get('codexHome') or w.get('command', '')}\t{quota}")
+        rec = records.get(name, {})
+        snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current)
+        if snapshot and snapshot.get("source") == "live" and snapshot.get("observed"):
+            live_stamps.append(snapshot["observed"])
+        if rec and not until and _record_healed(rec, snapshot):
+            healed.append(name)
+        items.append({
+            "name": name,
+            "type": w["type"],
+            "billing": _worker_billing(w),
+            "left_percent": snapshot["left_percent"] if snapshot else None,
+            "resets_at": snapshot["resets_at"] if snapshot else 0,
+            "out_until": until,
+            "plan": snapshot["plan"] if snapshot else None,
+            "source": snapshot["source"] if snapshot else None,
+            "credits": bool(snapshot.get("credits")) if snapshot else False,
+            "observed": snapshot["observed"] if snapshot else 0,
+            "windows": snapshot.get("windows") or [] if snapshot else [],
+            "_snapshot": snapshot,
+            "_worker": w,
+        })
+    if healed:
+        clear_quota_records(runs, healed)
+    return (max(live_stamps) if live_stamps else current), items
+
+
+def workers(cfg, *, refresh=False, as_json=False, disk_usage=shutil.disk_usage,
+            codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage):
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    checked_at, items = workers_view(cfg, refresh=refresh, codex_fetcher=codex_fetcher, agy_fetcher=agy_fetcher)
+    if as_json:
+        public = [{k: v for k, v in item.items() if not k.startswith("_")} for item in items]
+        return json.dumps({"version": 1, "checked_at": checked_at, "workers": public})
+    lines = []
+    for item in items:
+        w = item["_worker"]
+        quota = format_worker_quota(item["_snapshot"], item["out_until"])
+        lines.append(f"{item['name']}\t{w['type']}\t{w.get('codexHome') or w.get('command', '')}\t{quota}")
     warn = disk_warning(runs, disk_usage=disk_usage)
     if warn:
         lines.append(warn)
@@ -2878,7 +3426,9 @@ def main():
         print(json.dumps({"version": 1, "worktrees": session_worktrees(cfg, args[0])}))
         return
     if cmd == "workers":
-        out = workers(cfg)
+        if any(a not in ("--json", "--refresh") for a in args) or len(args) != len(set(args)):
+            sys.exit(__doc__)
+        out = workers(cfg, refresh="--refresh" in args, as_json="--json" in args)
         if out:
             print(out)
         return

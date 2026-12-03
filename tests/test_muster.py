@@ -91,6 +91,46 @@ class Usage(unittest.TestCase):
         self.assertFalse(M.is_peak(p, thu_off))
         self.assertFalse(M.is_peak(p, sat))
 
+    def test_usage_records_api_seconds_excluding_tool_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Codex: 100s span with two overlapping tool calls covering [10, 80] => 30s API time.
+            home, codex_task = pathlib.Path(d, "home"), pathlib.Path(d, "codex-task")
+            (home / "sessions/2026/11/05").mkdir(parents=True)
+            codex_task.mkdir()
+            (codex_task / "log.txt").write_text("session id: t-1\n")
+            rollout_lines = [
+                json.dumps({"timestamp": "2026-11-05T10:00:00Z", "type": "session_meta", "payload": {"model": "gpt-6-astra"}}),
+                json.dumps({"timestamp": "2026-11-05T10:00:10Z", "type": "response_item", "payload": {"type": "function_call", "call_id": "c1"}}),
+                json.dumps({"timestamp": "2026-11-05T10:00:20Z", "type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c2"}}),
+                json.dumps({"timestamp": "2026-11-05T10:01:00Z", "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1"}}),
+                json.dumps({"timestamp": "2026-11-05T10:01:20Z", "type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c2"}}),
+                json.dumps({"timestamp": "2026-11-05T10:01:40Z", "type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"total_tokens": 500},
+                    "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 400}}}}),
+            ]
+            (home / "sessions/2026/11/05/rollout-x-t-1.jsonl").write_text("\n".join(rollout_lines))
+            self.assertEqual(M.usage_codex(str(codex_task), str(home), PRICES, "subscription")["api_s"], 30.0)
+
+            # Claude: duration_api_ms -> api_s.
+            claude_task = pathlib.Path(d, "claude-task")
+            claude_task.mkdir()
+            (claude_task / "stream.jsonl").write_text(json.dumps({
+                "type": "result", "result": "OK", "duration_ms": 600000, "duration_api_ms": 45200,
+                "modelUsage": {"deepseek-flash": {"inputTokens": 100, "outputTokens": 4000, "cacheReadInputTokens": 0}},
+            }) + "\n")
+            self.assertEqual(M.usage_claude(str(claude_task), PRICES, "metered", datetime.datetime(2026, 11, 5, 12, tzinfo=datetime.timezone.utc))["api_s"], 45.2)
+
+            # agy: sums DONE agent_response duration_seconds, ignoring tool steps.
+            agy_task = pathlib.Path(d, "agy-task")
+            agy_task.mkdir()
+            (agy_task / "stream.jsonl").write_text("\n".join([
+                json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "agent_response", "duration_seconds": 12.4}}),
+                json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool", "duration_seconds": 300.0}}),
+                json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "agent_response", "duration_seconds": 7.6}}),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK", "usage": {"input_tokens": 100, "output_tokens": 1600, "cache_read_tokens": 0}}}),
+            ]) + "\n")
+            self.assertEqual(M.usage_agy(str(agy_task), PRICES, "subscription", "gemini-x")["api_s"], 20.0)
+
 
 class Run(unittest.TestCase):
     def test_claude_worker_end_to_end(self):
@@ -812,8 +852,10 @@ class CodexQuota(unittest.TestCase):
         self.rollout.write_text("\n".join([self.event(90, self.until), "bad json",
                                           self.event(34, self.until, secondary), "{}", "{broken"]))
         self.assertEqual(M.codex_quota(str(self.home)), {
-            "used_percent": 87.5, "resets_at": self.until + 3600, "reached": False,
-            "plan": "prolite", "observed": self.rollout.stat().st_mtime})
+            "left_percent": 12.5, "used_percent": 87.5, "resets_at": self.until + 3600, "reached": False,
+            "plan": "prolite", "observed": self.rollout.stat().st_mtime, "source": "rollout", "credits": False,
+            "windows": [{"label": "", "left_percent": 66, "resets_at": self.until},
+                        {"label": "", "left_percent": 12.5, "resets_at": self.until + 3600}]})
 
     def test_appended_snapshot_is_visible_even_if_mtime_is_unchanged(self):
         self.rollout.write_text(self.event(34, self.until))
@@ -848,7 +890,11 @@ class CodexQuota(unittest.TestCase):
         self.cfg["workers"]["a"]["command"] = fake_cli(self.root, "fail", "echo 'Error: usage limit' >&2\nexit 1")
         self.assertEqual(self.run_workers("a"), 1)
         self.assertEqual(M.read_meta(str(self.task))["failure"], "provider")
-        self.assertEqual(json.loads(self.quota.read_text()), {"a": {"until": self.until, "reason": "Error: usage limit"}})
+        recorded = json.loads(self.quota.read_text())
+        self.assertEqual(list(recorded.keys()), ["a"])
+        self.assertEqual((recorded["a"]["until"], recorded["a"]["reason"], recorded["a"]["brief"]),
+                         (self.until, "Error: usage limit", False))
+        self.assertIsInstance(recorded["a"]["recorded_at"], float)
 
     def test_retry_time_in_usage_limit_line_takes_precedence_over_snapshot(self):
         self.rollout.write_text(self.event(93, self.until))
@@ -939,7 +985,7 @@ class CodexQuota(unittest.TestCase):
         reset = time.strftime("%m-%d %H:%M", time.localtime(self.until))
         lines = [l for l in result.stdout.splitlines() if not l.startswith("disk:")]  # the host's real disk
         self.assertEqual(lines, [
-            f"a\tcodex\t{self.home}\t34% · resets {reset} · prolite",
+            f"a\tcodex\t{self.home}\t66% left · resets {reset} · prolite",
             f"b\tcodex\t{self.root / 'other-home'}\t-"])
 
     def test_workers_marks_a_fully_used_window_out(self):
@@ -947,6 +993,117 @@ class CodexQuota(unittest.TestCase):
         result = Cli.run_cli(self.cfg, "workers")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.splitlines()[0].split("\t")[-1].startswith("OUT until "))
+
+    def test_live_codex_quota_overrides_stale_rollout_and_heals_quota_record(self):
+        (self.home / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt", "tokens": {"access_token": "tok", "account_id": "acc"}}))
+        self.rollout.write_text(self.event(100, self.until))
+        os.utime(self.rollout, (1000, 1000))
+        self.quota.write_text(json.dumps({
+            "a": {"until": self.until, "reason": "usage limit", "recorded_at": 1000, "brief": False},
+            "b": {"until": self.until, "reason": "429 Too Many Requests", "recorded_at": 1000, "brief": True},
+        }))
+        live_body = {
+            "plan_type": "prolite",
+            "rate_limit": {
+                "allowed": True, "limit_reached": False,
+                "primary_window": {"used_percent": 0, "limit_window_seconds": 604800, "reset_at": self.until + 86400},
+            },
+            "credits": {"has_credits": False, "unlimited": False, "overage_limit_reached": False},
+        }
+        calls = []
+
+        def fake_fetch(home):
+            calls.append(home)
+            return M.parse_codex_usage(live_body)
+
+        out = M.workers(self.cfg, codex_fetcher=fake_fetch)
+        self.assertEqual(calls, [str(self.home)])
+        first = out.splitlines()[0].split("\t")[-1]
+        self.assertTrue(first.startswith("100% left · resets "), first)
+        # Stale exhaustion record for `a` was cleared; brief rate-limit record for `b` remains.
+        remaining = json.loads(self.quota.read_text())
+        self.assertNotIn("a", remaining)
+        self.assertIn("b", remaining)
+        # Second call within the 5-minute TTL hits the cache instead of fetching again.
+        M.workers(self.cfg, codex_fetcher=fake_fetch)
+        self.assertEqual(len(calls), 1)
+        # --refresh bypasses the cache.
+        M.workers(self.cfg, refresh=True, codex_fetcher=fake_fetch)
+        self.assertEqual(len(calls), 2)
+
+    def test_codex_credits_allow_running_at_zero_percent_left(self):
+        snap = M.parse_codex_usage({
+            "plan_type": "pro",
+            "rate_limit": {
+                "allowed": True, "limit_reached": False,
+                "primary_window": {"used_percent": 100, "limit_window_seconds": 604800, "reset_at": self.until},
+            },
+            "credits": {"has_credits": True, "unlimited": False, "overage_limit_reached": False, "balance": "500"},
+        })
+        self.assertEqual((snap["left_percent"], snap["reached"], snap["credits"]), (0, False, True))
+        self.assertIn("0% left (credits)", M.format_worker_quota(snap, 0))
+
+    def test_rollout_prefers_codex_limit_id_over_side_limits(self):
+        codex_ev = json.dumps({"payload": {"type": "token_count", "rate_limits": {
+            "limit_id": "codex", "primary": {"used_percent": 20, "resets_at": self.until, "window_minutes": 10080},
+            "plan_type": "prolite"}}})
+        side_ev = json.dumps({"payload": {"type": "token_count", "rate_limits": {
+            "limit_id": "premium", "primary": {"used_percent": 100, "resets_at": self.until},
+            "plan_type": "prolite"}}})
+        self.rollout.write_text(codex_ev + "\n" + side_ev)
+        snap = M.codex_quota(str(self.home))
+        self.assertEqual((snap["left_percent"], snap["reached"]), (80, False))
+
+    def test_agy_live_usage_selects_model_group_skips_disabled_and_shares_cache(self):
+        reset_iso = datetime.datetime.fromtimestamp(self.until, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = json.dumps({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.781, "reset_time": reset_iso},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.947, "reset_time": reset_iso},
+                ]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": reset_iso},
+                    {"id": "3p-5h", "window": "5h", "disabled": True, "remaining_fraction": 1},
+                ]},
+            ]}},
+        })
+        counter = self.root / "agy-calls"
+        fake_agy = fake_cli(self.root, "fake-agy", f"echo x >> {counter}\ncat <<'JSON'\n{payload}\nJSON\n")
+        cfg = {"runsDir": str(self.root), "workers": {
+            "g": {"type": "agy", "command": fake_agy, "args": ["--model", "gemini-4-neon-high"]},
+            "c": {"type": "agy", "command": fake_agy, "args": ["--model", "claude-opus-5-5"]},
+        }}
+        r = Cli.run_cli(cfg, "workers")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = [l for l in r.stdout.splitlines() if not l.startswith("disk:")]
+        self.assertIn("78% left (5h 95%)", rows[0])
+        self.assertIn("gemini", rows[0])
+        self.assertTrue(rows[1].split("\t")[-1].startswith("OUT until "), rows[1])
+        # Both agy workers share one command, so `usage --json` ran only once.
+        self.assertEqual(len(counter.read_text().splitlines()), 1)
+        # Cached --json call reuses the 5-minute cache without invoking agy again.
+        r2 = Cli.run_cli(cfg, "workers", "--json")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        view = json.loads(r2.stdout)
+        self.assertEqual(view["version"], 1)
+        self.assertEqual([(w["name"], w["left_percent"], w["out_until"] > 0) for w in view["workers"]],
+                         [("g", 78, False), ("c", 0, True)])
+        self.assertEqual(len(counter.read_text().splitlines()), 1)
+        # --refresh forces a fresh probe.
+        r3 = Cli.run_cli(cfg, "workers", "--json", "--refresh")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(len(counter.read_text().splitlines()), 2)
+
+    def test_brief_rate_limit_does_not_inherit_weekly_snapshot_reset(self):
+        self.rollout.write_text(self.event(50, self.until))
+        before = time.time()
+        M.record_quota(str(self.root), "a", self.cfg["workers"]["a"], "Error 429: Too Many Requests")
+        row = json.loads(self.quota.read_text())["a"]
+        self.assertTrue(row["brief"])
+        self.assertLess(row["until"], before + M.RATE_SKIP_S + 10)
 
 
 class Pricing(unittest.TestCase):
@@ -2324,9 +2481,29 @@ class Stats(unittest.TestCase):
                                                   "bar": 10, "small": True, "section": None}])
             models = r["tables"]["Models"]
             self.assertEqual(models["columns"], ["Model", "Settled", "First pass", "Check failed", "Outside failures",
-                                                 "Median minutes", "Tokens/accepted", "Out tok/s (wall)", "Cost/accepted"])
+                                                 "Median minutes", "Tokens/accepted", "Out tok/s", "Cost/accepted"])
             self.assertEqual(models["rows"][0]["section"], "All work")
             self.assertEqual(models["rows"][0]["cells"], ["  m", "1", "100%*", "0", "0", "10.0", "1.5k", "0", "$0.25"])
+
+    def test_models_table_uses_api_s_for_out_tok_per_sec_and_survives_ledger(self):
+        today = datetime.date(2026, 11, 23)
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger = pathlib.Path(d, "runs"), pathlib.Path(d, "ledger.db")
+            # Task with api_s: 8000 out / 100s = 80 tok/s (wall time is 20m = 1200s => 7 tok/s).
+            self.add(runs, "20261123-1000-r", "a", model="m1", started="2026-11-23 10:00:00", finished="2026-11-23 10:20:00",
+                     usage={"model": "m1", "input": 50000, "output": 8000, "usd": 0.5, "billing": "subscription", "api_s": 100.0})
+            # Legacy task for same model without api_s should not dilute api_s rate.
+            self.add(runs, "20261123-1000-r", "b", model="m1", started="2026-11-23 10:00:00", finished="2026-11-23 10:20:00",
+                     usage={"model": "m1", "input": 50000, "output": 2000, "usd": 0.5, "billing": "subscription"})
+            cfg = {"runsDir": str(runs), "ledger": str(ledger)}
+            data = stats_view.view(*M.stats_records(cfg), today)
+            rows = {r["cells"][0].strip(): r["cells"] for r in data["ranges"][0]["tables"]["Models"]["rows"]}
+            self.assertEqual(rows["m1"][7], "80")
+            # After deleting runs, the ledger row still carries api_s and reports 80 tok/s.
+            shutil.rmtree(runs)
+            data2 = stats_view.view(*M.stats_records(cfg), today)
+            rows2 = {r["cells"][0].strip(): r["cells"] for r in data2["ranges"][0]["tables"]["Models"]["rows"]}
+            self.assertEqual(rows2["m1"][7], "80")
 
     def test_heat_levels_use_all_history_but_emit_only_the_last_371_days(self):
         today = datetime.date(2026, 11, 23)

@@ -10,7 +10,7 @@ RANGE_KEYS = ("a", "w", "m")  # the pane presses a range by its key
 SHADES = "·░▒▓█"
 SAMPLE_NOTE = "* fewer than 30 settled: small sample"
 MATCHUP_MIN = 10
-MATCHUP_NOTE = f"By tier and repo: models that each settled ≥{MATCHUP_MIN} there. Out tok/s counts wall time, tools included."
+MATCHUP_NOTE = f"By tier and repo: models that each settled ≥{MATCHUP_MIN} there. Out tok/s uses model generation time (wall time for older runs)."
 DAY = datetime.timedelta(days=1)
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
@@ -108,7 +108,14 @@ def per_accepted(g, value):
 
 
 def tokens_per_second(group):
-    timed = [r for r in group if r["settled"] and r["minutes"] and r["tokens_out"]]
+    settled = [r for r in group if r["settled"] and r["tokens_out"]]
+    api = [r for r in settled if r.get("api_s")]
+    if api:
+        return f"{sum(r['tokens_out'] for r in api) / sum(r['api_s'] for r in api):.0f}"
+    worker = [r for r in settled if r.get("worker_s")]
+    if worker:
+        return f"{sum(r['tokens_out'] for r in worker) / sum(r['worker_s'] for r in worker):.0f}"
+    timed = [r for r in settled if r["minutes"]]
     seconds = sum(r["minutes"] for r in timed) * 60
     return f"{sum(r['tokens_out'] for r in timed) / seconds:.0f}" if seconds else "-"
 
@@ -122,7 +129,7 @@ FIELDS = {
     "outside": ("Outside failures", "Out", lambda g, _: str(g["outside_failures"])),
     "minutes": ("Median minutes", "Min", lambda g, _: f"{g['median_minutes']:.1f}" if g["median_minutes"] is not None else "-"),
     "tokens": ("Tokens/accepted", "Tok/ok", lambda g, _: per_accepted(g, g["tokens_in"] + g["tokens_out"])),
-    "tps": ("Out tok/s (wall)", "Tok/s", lambda _, group: tokens_per_second(group)),
+    "tps": ("Out tok/s", "Tok/s", lambda _, group: tokens_per_second(group)),
     "cost": ("Cost/accepted", "$/ok", lambda g, _: cost(g, per_accepted=True)),
 }
 OUTCOMES = ("sent_back", "claude_fixed", "blocked", "check_failed", "cost")
