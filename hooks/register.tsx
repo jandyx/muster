@@ -280,8 +280,7 @@ const workerShares = (tasks: Task[]) => {
   const rest = rows.slice(MAX_WORKERS - 1)
   return [...rows.slice(0, MAX_WORKERS - 1), { worker: '', tasks: rest.flatMap(r => r.tasks), tokens: rest.reduce((a, r) => a + r.tokens, 0) }]
 }
-// The longest share bar, in cells; thin horizontal lines keep adjacent rows from fusing vertically in terminals.
-const SHARE_BAR = 12
+// A share bar, in cells of the Quota bar's width; thin horizontal lines keep adjacent rows from fusing vertically in terminals.
 const shareBar = (cells: number) => {
   const halves = Math.max(1, Math.round(cells * 2))
   return '━'.repeat(halves >> 1) + (halves % 2 ? '╸' : '')
@@ -1343,8 +1342,9 @@ export const register: Register = on => {
     const all = runs.flatMap(r => r.tasks)
     const shares = workerShares(all)
     const shareTotal = shares.reduce((a, r) => a + r.tokens, 0)
-    const nameWidth = Math.max(...shares.map(r => (r.worker || 'other').length))
-    const shareRows = shares.map(r => ({ ...r, pct: Math.round((r.tokens / shareTotal) * 100), tps: tokPerSec(r.tasks), cached: sumUsage(r.tasks).cached }))
+    // Shared with the Quota rows above, so names, bars and percentages line up in one column.
+    const nameWidth = Math.max(...shares.map(r => (r.worker || 'other').length), ...(workers?.items.map(w => w.name.length) ?? []))
+    const shareRows = shares.map(r => ({ ...r, pct: Math.round((r.tokens / shareTotal) * 100), tps: tokPerSec(r.tasks), cached: sumUsage(r.tasks).cached, bar: shareBar((r.tokens / shares[0]!.tokens) * QUOTA_BAR) }))
     const tpsWidth = Math.max(0, ...shareRows.map(r => String(r.tps ?? '').length))
     const worktrees = await read($, worktreesAtom)
     const WorktreeLine = () => {
@@ -1370,13 +1370,14 @@ export const register: Register = on => {
           </Text>
           {SumLine(all, '  ', true)}
           {WorktreeLine()}
-          {shareRows.length > 1 &&
+          {shareRows.length > 0 &&
             shareRows.map(r => (
               <Text dimColor>
                 {'  '}
                 {r.worker ? <Text color={workerColor(r.worker)}>{r.worker.padEnd(nameWidth)}</Text> : 'other'.padEnd(nameWidth)}
                 {'  '}
-                <Text color={r.worker ? workerColor(r.worker) : undefined}>{shareBar((r.tokens / shares[0]!.tokens) * SHARE_BAR).padEnd(SHARE_BAR)}</Text>
+                <Text color={r.worker ? workerColor(r.worker) : undefined}>{r.bar}</Text>
+                <Text dimColor>{'─'.repeat(QUOTA_BAR - r.bar.length)}</Text>
                 {'  '}{String(r.pct).padStart(3)}%
                 {tpsWidth > 0 && (r.tps === null ? ' '.repeat(tpsWidth + 8) : `  ${String(r.tps).padStart(tpsWidth)} tok/s`)}
                 {r.cached !== null && <Text>  {Cached(r.cached)}</Text>}

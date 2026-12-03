@@ -67,8 +67,8 @@ test('the pane shows each task of the newest run', async ($, on) => {
     // The session line on top: the foreign run stays out; cache rate and the worker split by tokens, biggest first.
     expect((await ui.find({ type: 'Text', text: /runs · / }))?.text).toMatch(/^Σ 2 runs · \d+ tasks$/)
     expect((await ui.find({ type: 'Text', text: /cached · / }))?.text).toMatch(/^ {2}1\.55M tokens · 93% cached · \$0\.0085 billed/)
-    expect((await ui.find({ type: 'Text', text: /codex-a +━/ }))?.text).toMatch(/^ {2}codex-a {3}━━━━━━━━━━━━ {3}98%  141 tok\/s  95% cached$/)
-    expect((await ui.find({ type: 'Text', text: /deepseek +╸/ }))?.text).toMatch(/^ {2}deepseek {2}╸ {11} {4}2% {11} {2}0% cached$/)
+    expect((await ui.find({ type: 'Text', text: /codex-a +━/ }))?.text).toMatch(/^ {2}codex-a {3}━{10} {3}98%  141 tok\/s  95% cached$/)
+    expect((await ui.find({ type: 'Text', text: /deepseek +╸/ }))?.text).toMatch(/^ {2}deepseek {2}╸─{9} {4}2% {11} {2}0% cached$/)
     expect((await ui.find({ type: 'Text', text: /codex-a: / }))?.text).toMatch(/codex-a: 1\.52M tokens · ≈\$2\.91 sub/)
     // No empty subtotal row is drawn for a worker without usage.
     expect(await ui.find({ type: 'Text', text: /^\s*codex-b: $/ })).toBeUndefined()
@@ -702,6 +702,15 @@ test('the session line counts every run of the session, however many', async ($,
   await mountWith($, on, tree('/h/.muster/runs', { ...runs, '20261118-9999-foreign': { a: task('done', 'session=OTHER\n') } }))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /runs · / }))?.text).toMatch(/^Σ 35 runs · 35 tasks$/)
+  await ui.unmount()
+})
+
+test('the session share rows show even when only one worker ran', async ($, on) => {
+  const t = tree('/h/.muster/runs', { '20261105-1000-solo': { a: task('done', 'worker=ayd\n') } })
+  t['/h/.muster/runs/20261105-1000-solo/a/usage'] = JSON.stringify({ model: 'gemini', input: 50000, cached: 36000, output: 8000, usd: null, billing: 'subscription', api_s: 100 })
+  await mountWith($, on, t)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /ayd.*100%/ }))?.text).toContain('80 tok/s')
   await ui.unmount()
 })
 
