@@ -62,6 +62,7 @@ export type Worktree = {
 
 // One quota window of a worker (e.g. 5h or 7d), from `muster.py workers --json`.
 export type WorkerWindow = { label: string; left_percent: number; resets_at: number }
+export type WorkerBalance = { available: boolean; currency: string; total: number }
 export type WorkerQuota = {
   name: string
   type: string
@@ -74,6 +75,7 @@ export type WorkerQuota = {
   credits: boolean
   observed: number
   windows: WorkerWindow[]
+  balance: WorkerBalance | null
 }
 
 export type StatsTable = {

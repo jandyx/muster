@@ -14,7 +14,8 @@
       "type": "claude",
       "command": "~/.local/bin/deepseek-claude",
       "args": ["--dangerously-skip-permissions"],
-      "billing": "metered"
+      "billing": "metered",
+      "balanceKeyFile": "~/.config/deepseek/api-key"
     }
   },
   "routing": [

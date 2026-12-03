@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, Usage, WorkerQuota, WorkerWindow, Worktree } from '../types'
+import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, Usage, WorkerBalance, WorkerQuota, WorkerWindow, Worktree } from '../types'
 
 const PANE = 'muster'
 const TITLE = 'Muster'
@@ -18,11 +18,12 @@ const worktreesAtom = atom({ plugin: 'muster', key: 'worktrees' } as const, null
 // Worktrees are checked this often, and whenever another task of the session finishes.
 const WORKTREES_MS = 10 * 60_000
 // Configured workers and their remaining quota from `muster.py workers --json` (5m cache, matching OpenUsage).
-const workersAtom = atom({ plugin: 'muster', key: 'workers' } as const, null as { checkedMs: number; refreshing?: boolean; items: WorkerQuota[] } | null, { shape: 'workers-1' })
+const workersAtom = atom({ plugin: 'muster', key: 'workers' } as const, null as { checkedMs: number; refreshing?: boolean; items: WorkerQuota[] } | null, { shape: 'workers-2' })
 const WORKERS_MS = 5 * 60_000
 const WORKERS_MIN_REFRESH_MS = 15_000
 const QUOTA_BAR = 10
 const LOW_QUOTA = 20
+const LOW_BALANCE = 10
 const agentsAtom = atom({ plugin: 'muster', key: 'agents' } as const, [] as Agent[], { shape: 'agents-1' })
 // Fold the person chose, per run (`<run>`) and per status section (`<run>/<label>`). A run without an entry
 // folds once nothing in it runs; a section without one stays open.
@@ -575,6 +576,15 @@ const bottleneckWindow = (windows: WorkerWindow[]) =>
     (best, w) => (!best || w.left_percent < best.left_percent || (w.left_percent === best.left_percent && (w.resets_at || 0) > (best.resets_at || 0)) ? w : best),
     null,
   )
+
+const fmtBalance = (balance: WorkerBalance) => {
+  const prefix = balance.currency === 'CNY' ? '¥' : balance.currency === 'USD' ? '$' : `${balance.currency} `
+  const amount = Math.abs(balance.total).toFixed(2)
+  const sign = balance.total < 0 && amount !== '0.00' ? '-' : ''
+  return `${sign}${prefix}${amount}`
+}
+
+const balanceColor = (balance: WorkerBalance) => (!balance.available || balance.total <= 0 ? 'error' : balance.total < LOW_BALANCE ? 'warning' : 'success')
 
 // Pane title: the prompt's first line, minus heading marks and a leading "Task:" label (full-width colon too).
 // Prompts should open with `# <short title>`; older ones drop straight into the rules block, so fall back to their
@@ -1270,6 +1280,16 @@ export const register: Register = on => {
                     {extra}
                     {creditNote}
                     {reset}
+                  </Text>
+                )
+              }
+              if (w.billing === 'metered' && w.balance) {
+                return (
+                  <Text dimColor>
+                    {'  '}
+                    <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
+                    {'  '}
+                    metered · <Text color={balanceColor(w.balance)}>{fmtBalance(w.balance)}</Text> left
                   </Text>
                 )
               }

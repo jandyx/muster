@@ -57,6 +57,7 @@ import functools
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -230,6 +231,7 @@ QUOTA_BACKOFFS = (60, 120, 300, 900, 3600)
 QUOTA_LIVE_TIMEOUT = 5
 AGY_USAGE_TIMEOUT = 15
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
 
 
 def _parse_iso_utc(text):
@@ -457,6 +459,49 @@ def fetch_codex_live_quota(home, *, timeout=QUOTA_LIVE_TIMEOUT, opener=urllib.re
     return parse_codex_usage(body)
 
 
+def parse_deepseek_balance(body):
+    if not isinstance(body, dict):
+        raise ValueError("malformed DeepSeek balance response")
+    available = body.get("is_available")
+    if not isinstance(available, bool):
+        raise ValueError("malformed DeepSeek balance: is_available")
+    infos = body.get("balance_infos")
+    if not isinstance(infos, list) or not infos or not isinstance(infos[0], dict):
+        raise ValueError("malformed DeepSeek balance: balance_infos")
+    first = infos[0]
+    currency = first.get("currency")
+    if not isinstance(currency, str) or not currency.strip():
+        raise ValueError("malformed DeepSeek balance: currency")
+    raw_total = first.get("total_balance")
+    if isinstance(raw_total, bool) or not isinstance(raw_total, (str, int, float)):
+        raise ValueError("malformed DeepSeek balance: total_balance")
+    total = float(raw_total)
+    if not math.isfinite(total):
+        raise ValueError("malformed DeepSeek balance: total_balance")
+    return {"available": available, "currency": currency.strip(), "total": total}
+
+
+def fetch_deepseek_balance(key_file, *, timeout=QUOTA_LIVE_TIMEOUT, opener=urllib.request.urlopen):
+    with open(expand(key_file)) as f:
+        key = next((line.strip() for line in f if line.strip()), "")
+    if not key:
+        raise ValueError("empty balance key file")
+    req = urllib.request.Request(
+        DEEPSEEK_BALANCE_URL,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with opener(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise
+    return parse_deepseek_balance(body)
+
+
 def agy_model_group(args):
     model = ""
     items = list(args or [])
@@ -567,11 +612,12 @@ def agy_quota(worker, *, cache_entry=None, now_ts=None):
 def quota_cache(runs):
     data = load_json(os.path.join(runs, ".quota-cache.json"), {})
     if not isinstance(data, dict) or data.get("version") != 1:
-        return {"version": 1, "codex": {}, "agy": {}}
+        return {"version": 1, "codex": {}, "agy": {}, "balance": {}}
     return {
         "version": 1,
         "codex": data["codex"] if isinstance(data.get("codex"), dict) else {},
         "agy": data["agy"] if isinstance(data.get("agy"), dict) else {},
+        "balance": data["balance"] if isinstance(data.get("balance"), dict) else {},
     }
 
 
@@ -614,7 +660,8 @@ def _cache_entry_fresh(entry, now_ts, *, force=False):
 
 
 def refresh_quota_cache(cfg, runs, names=None, *, force=False, now_ts=None,
-                        codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage):
+                        codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage,
+                        balance_fetcher=fetch_deepseek_balance):
     current = time.time() if now_ts is None else now_ts
     cache = quota_cache(runs)
     workers_cfg = cfg.get("workers") or {}
@@ -637,6 +684,14 @@ def refresh_quota_cache(cfg, runs, names=None, *, force=False, now_ts=None,
                 seen.add(("agy", cmd))
                 if not _cache_entry_fresh(cache["agy"].get(cmd), current, force=force):
                     targets.append(("agy", cmd))
+        elif kind == "claude":
+            bkf = w.get("balanceKeyFile")
+            if isinstance(bkf, str) and bkf.strip():
+                key_path = expand(bkf)
+                if ("balance", key_path) not in seen:
+                    seen.add(("balance", key_path))
+                    if not _cache_entry_fresh(cache["balance"].get(key_path), current, force=force):
+                        targets.append(("balance", key_path))
     if not targets:
         return cache
 
@@ -667,6 +722,11 @@ def refresh_quota_cache(cfg, runs, names=None, *, force=False, now_ts=None,
                 snap = codex_fetcher(key)
                 if snap:
                     return kind, key, {"fetched_at": ts, "snapshot": snap}
+                return kind, key, error_entry(prev, ts, "empty")
+            if kind == "balance":
+                snap = balance_fetcher(key)
+                if snap:
+                    return kind, key, {"fetched_at": ts, "observed": ts, "snapshot": snap}
                 return kind, key, error_entry(prev, ts, "empty")
             groups = agy_fetcher(key)
             return kind, key, {"fetched_at": ts, "observed": ts, "groups": groups}
@@ -1253,7 +1313,7 @@ def detect():
 
 
 KEYS = {"": {"runsDir", "ledger", "events", "slots", "workers", "routing", "only", "caps", "tiers", "preamble"},
-        "worker": {"type", "command", "args", "codexHome", "billing", "role"},
+        "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile"},
         "route": {"match", "workers", "preamble", "tiers"}}
 
 
@@ -1317,6 +1377,10 @@ def doctor(cfg):
             if key in w and not isinstance(w[key], str):
                 probs.append(f"workers.{name}.{key}: expected a path string")
                 w = {k: v for k, v in w.items() if k != key}
+        bkf = w.get("balanceKeyFile")
+        if "balanceKeyFile" in w and not (isinstance(bkf, str) and bkf.strip()):
+            probs.append(f"workers.{name}.balanceKeyFile: expected a path string")
+            bkf = None
         kind = w.get("type")
         if kind not in TYPES:
             probs.append(f"workers.{name}.type: {kind!r}, expected one of {', '.join(TYPES)}")
@@ -1328,6 +1392,21 @@ def doctor(cfg):
             home = expand(w.get("codexHome", "~/.codex"))
             if not os.path.isfile(os.path.join(home, "auth.json")):
                 probs.append(f"workers.{name}.codexHome: no auth.json in {home} (log in with CODEX_HOME={home} codex login)")
+        if "balanceKeyFile" in w:
+            if kind != "claude":
+                probs.append(f"workers.{name}.balanceKeyFile: only supported on claude workers")
+            elif bkf:
+                key_path = expand(bkf)
+                if not os.path.isfile(key_path):
+                    probs.append(f"workers.{name}.balanceKeyFile: {key_path} not found")
+                elif not os.access(key_path, os.R_OK):
+                    probs.append(f"workers.{name}.balanceKeyFile: {key_path} is not readable")
+                else:
+                    try:
+                        with open(key_path, "rb"):
+                            pass
+                    except OSError:
+                        probs.append(f"workers.{name}.balanceKeyFile: {key_path} is not readable")
     if not strings(cfg.get("preamble")):
         probs.append("preamble: expected a list of strings")
     routing = cfg.get("routing") or []
@@ -3321,10 +3400,45 @@ def _worker_billing(w):
     return "metered"
 
 
-def format_worker_quota(snapshot, until):
+def _balance_entry(worker, cache):
+    if worker.get("type") != "claude":
+        return None, None
+    bkf = worker.get("balanceKeyFile")
+    if not isinstance(bkf, str) or not bkf.strip():
+        return None, None
+    entry = (cache or {}).get("balance", {}).get(expand(bkf))
+    snap = entry.get("snapshot") if isinstance(entry, dict) else None
+    if not isinstance(snap, dict):
+        return None, None
+    available = snap.get("available")
+    currency = snap.get("currency")
+    total = snap.get("total")
+    if not isinstance(available, bool) or not isinstance(currency, str) or not currency:
+        return None, None
+    if isinstance(total, bool) or not isinstance(total, (int, float)) or not math.isfinite(total):
+        return None, None
+    observed = entry.get("observed") or entry.get("fetched_at") or 0
+    return {"available": available, "currency": currency, "total": float(total)}, observed
+
+
+def format_balance_amount(balance):
+    cur = balance["currency"]
+    prefix = "¥" if cur == "CNY" else "$" if cur == "USD" else f"{cur} "
+    total = balance["total"]
+    amount = f"{abs(total):.2f}"
+    sign = "-" if total < 0 and amount != "0.00" else ""
+    return f"{sign}{prefix}{amount}"
+
+
+def format_worker_quota(snapshot, until, balance=None):
     if until:
         return f"OUT until {datetime.datetime.fromtimestamp(until):%m-%d %H:%M}"
     if not snapshot:
+        if balance:
+            part = f"balance {format_balance_amount(balance)}"
+            if not balance["available"]:
+                part += " (unavailable)"
+            return part
         return "-"
     left = snapshot["left_percent"]
     part = f"{left:g}% left"
@@ -3345,11 +3459,13 @@ def format_worker_quota(snapshot, until):
 
 
 def workers_view(cfg, *, refresh=False, now_ts=None,
-                 codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage):
+                 codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage,
+                 balance_fetcher=fetch_deepseek_balance):
     current = time.time() if now_ts is None else now_ts
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
     cache = refresh_quota_cache(cfg, runs, force=refresh, now_ts=current,
-                                codex_fetcher=codex_fetcher, agy_fetcher=agy_fetcher)
+                                codex_fetcher=codex_fetcher, agy_fetcher=agy_fetcher,
+                                balance_fetcher=balance_fetcher)
     records = quota_records(runs)
     healed = []
     items = []
@@ -3357,8 +3473,11 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
     for name, w in cfg["workers"].items():
         rec = records.get(name, {})
         snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current)
+        balance, bal_observed = _balance_entry(w, cache)
         if snapshot and snapshot.get("source") == "live" and snapshot.get("observed"):
             live_stamps.append(snapshot["observed"])
+        if balance and bal_observed:
+            live_stamps.append(bal_observed)
         if rec and not until and _record_healed(rec, snapshot):
             healed.append(name)
         items.append({
@@ -3373,6 +3492,7 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
             "credits": bool(snapshot.get("credits")) if snapshot else False,
             "observed": snapshot["observed"] if snapshot else 0,
             "windows": snapshot.get("windows") or [] if snapshot else [],
+            "balance": balance,
             "_snapshot": snapshot,
             "_worker": w,
         })
@@ -3382,17 +3502,19 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
 
 
 def workers(cfg, *, refresh=False, as_json=False, now_ts=None, disk_usage=shutil.disk_usage,
-            codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage):
+            codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage,
+            balance_fetcher=fetch_deepseek_balance):
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
     checked_at, items = workers_view(cfg, refresh=refresh, now_ts=now_ts,
-                                     codex_fetcher=codex_fetcher, agy_fetcher=agy_fetcher)
+                                     codex_fetcher=codex_fetcher, agy_fetcher=agy_fetcher,
+                                     balance_fetcher=balance_fetcher)
     if as_json:
         public = [{k: v for k, v in item.items() if not k.startswith("_")} for item in items]
         return json.dumps({"version": 1, "checked_at": checked_at, "workers": public})
     lines = []
     for item in items:
         w = item["_worker"]
-        quota = format_worker_quota(item["_snapshot"], item["out_until"])
+        quota = format_worker_quota(item["_snapshot"], item["out_until"], item["balance"])
         lines.append(f"{item['name']}\t{w['type']}\t{w.get('codexHome') or w.get('command', '')}\t{quota}")
     warn = disk_warning(runs, disk_usage=disk_usage)
     if warn:
