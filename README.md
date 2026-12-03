@@ -102,9 +102,10 @@ Paste this into Claude Code (or another agent with a shell) and it does the whol
 Install and configure Muster (https://github.com/jandyx/muster) for me:
 1. Run: claude plugin marketplace add jandyx/muster && claude plugin install muster@muster --scope user
 2. Run: python3 ~/.claude/plugins/marketplaces/muster/skills/muster/muster.py detect
-   (if that path does not exist, find muster.py under ~/.claude/plugins)
+   (if that path does not exist, use the newest muster.py under ~/.claude/plugins)
 3. Follow skills/muster-setup/SKILL.md from that repo: propose workers from what detect found,
-   ask me only which repos each worker takes, write ~/.muster/config.json, then run muster.py doctor until it says ok.
+   ask me only what that skill asks (repos and role per worker, and whether I want tiers), write ~/.muster/config.json,
+   then run muster.py doctor until it says ok.
 4. Never print auth files or API keys. Tell me to run /reload-plugins when done.
 ```
 
