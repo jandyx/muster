@@ -1563,3 +1563,41 @@ test('the first /muster of a session toasts once when a newer release tag is out
   expect(runs).toBe(1)
   expect(toasts).toHaveLength(1)
 })
+
+test('running tasks show live context usage with threshold colors and finished tasks append peak ctx', async ($, on) => {
+  const run = '20261120-1000-ctx'
+  const t = tree('/h/.muster/runs', {
+    [run]: {
+      low: { ...task('running', 'pid=0\n'), title: 'normal ctx' },
+      warn: { ...task('running', 'pid=0\n'), title: 'warning ctx' },
+      hot: { ...task('running', 'pid=0\n'), title: 'danger ctx' },
+      nowin: { ...task('running', 'pid=0\n'), title: 'unknown window' },
+      done: { ...task('done'), title: 'finished with window' },
+      doneplain: { ...task('done'), title: 'finished no window' },
+    },
+  })
+  t[`/h/.muster/runs/${run}/low/ctx`] = JSON.stringify({ now: 290_000, peak: 290_000, window: 828_000 })
+  t[`/h/.muster/runs/${run}/warn/ctx`] = JSON.stringify({ now: 500_000, peak: 500_000, window: 828_000 })
+  t[`/h/.muster/runs/${run}/hot/ctx`] = JSON.stringify({ now: 663_000, peak: 663_000, window: 828_000 })
+  t[`/h/.muster/runs/${run}/nowin/ctx`] = JSON.stringify({ now: 290_000, peak: 290_000, window: null })
+  t[`/h/.muster/runs/${run}/done/usage`] = JSON.stringify({
+    model: 'gpt-6-astra', input: 1_500_000, cached: 1_200_000, output: 14_000, usd: 2.5, billing: 'subscription',
+    ctx_peak: 290_000, ctx_window: 828_000,
+  })
+  t[`/h/.muster/runs/${run}/doneplain/usage`] = JSON.stringify({
+    model: 'gemini-x', input: 600_000, cached: 500_000, output: 8_000, usd: null, billing: 'subscription',
+    ctx_peak: 290_000,
+  })
+  await mountWith($, on, t)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /ctx 290k \/ 828k \(35%\)/ }))?.text).toMatch(/^\s+ctx 290k \/ 828k \(35%\)$/)
+  expect((await ui.find({ type: 'Text', text: /^\(35%\)$/ }))?.props.color).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /ctx 500k \/ 828k \(60%\)/ }))?.text).toMatch(/^\s+ctx 500k \/ 828k \(60%\)$/)
+  expect((await ui.find({ type: 'Text', text: /^\(60%\)$/ }))?.props.color).toBe('warning')
+  expect((await ui.find({ type: 'Text', text: /ctx 663k \/ 828k \(80%\)/ }))?.text).toMatch(/^\s+ctx 663k \/ 828k \(80%\)$/)
+  expect((await ui.find({ type: 'Text', text: /^\(80%\)$/ }))?.props.color).toBe('error')
+  expect((await ui.find({ type: 'Text', text: /^\s+ctx 290k$/ }))?.text).toMatch(/^\s+ctx 290k$/)
+  expect((await ui.find({ type: 'Text', text: /in 1\.50M/ }))?.text).toMatch(/in 1\.50M \(80% cached\) · out 14k · ≈\$2\.50 · peak ctx 290k \(35%\)$/)
+  expect((await ui.find({ type: 'Text', text: /in 600k/ }))?.text).toMatch(/in 600k \(83% cached\) · out 8k · no price · peak ctx 290k$/)
+  await ui.unmount()
+})
