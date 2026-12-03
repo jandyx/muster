@@ -14,7 +14,7 @@
   .bar { height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 16px; background: #1f2030; border-bottom: 1px solid var(--line); }
   .dot { width: 12px; height: 12px; border-radius: 50%; }
   .title { flex: 1; text-align: center; color: var(--dim); font-size: 13px; margin-right: 60px; }
-  .body { display: grid; grid-template-columns: 1fr 640px; height: 800px; }
+  .body { display: grid; grid-template-columns: 1fr 640px; height: 1110px; }
   .left { padding: 20px 26px; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
   .right { padding: 14px 20px; background: var(--win); overflow: hidden; }
   .grow { flex: 1; }
@@ -57,8 +57,20 @@
       <div class="grow"></div>
       <pre><span class="c b">⇉ muster </span><span class="y">… test-affected command</span> <span class="w3">deepseek</span><span class="dim"> 6m02s  </span><span class="g">✓2 </span><span class="y">1 unreviewed </span><span class="dim">· /muster-panel</span></pre>
     </div>
-    <div class="right"><pre><span class="dim">e: Expand all  c: Collapse all</span>
+    <div class="right"><pre><span class="c">e</span>: Expand all  <span class="c">c</span>: Collapse all  <span class="c">r</span>: Refresh quota
 <span class="dim">Click or ctrl+x tab here to scroll and fold</span>
+
+▾ <span class="b">Quota</span><span class="dim"> · next in 4m</span>
+  <span class="w1">codex-work</span>  <span class="g">━━━━━━━╸</span><span class="dim">──</span>  <span class="g"> 74% left</span> (5h 91%)<span class="dim"> · resets 11-21 09:00</span>
+  <span class="w2">codex     </span>  <span class="g">━━━━━━━━━━</span>  <span class="g"> 97% left</span><span class="dim"> · resets 11-23 14:30</span>
+  <span class="w3">deepseek  </span>  <span class="dim">metered</span>
+
+<span class="b">Σ</span> <span class="dim">1 runs · 3 tasks</span>
+<span class="dim">  </span><span class="b">4.12M</span><span class="dim"> tokens · 95% cached · </span><span class="bill">$0.06</span><span class="dim"> billed · </span><span class="sub">≈$5.48</span><span class="dim"> sub</span>
+<span class="dim">  ⎇ 2 worktrees · 1 in use · 1 unmerged · 1.4 GB · checked 3m10s ago</span>
+<span class="dim">  </span><span class="w2">codex     </span>  <span class="w2" style="font-weight:400">━━━━━━━━━━</span><span class="dim">   56%  58 tok/s  96% cached</span>
+<span class="dim">  </span><span class="w1">codex-work</span>  <span class="w1" style="font-weight:400">━━━━━━</span><span class="dim">────   34%  44 tok/s  95% cached</span>
+<span class="dim">  </span><span class="w3">deepseek  </span>  <span class="w3" style="font-weight:400">━━</span><span class="dim">────────   10%  93 tok/s  88% cached</span>
 
 ▾ Claude agents <span class="dim">1 running · 0 done · 0 failed</span>
 
@@ -66,7 +78,7 @@
 <span class="dim">    general-purpose · running</span>
 <span class="dim">    $ Read runs/20261117-1635-test-tiering/a/changes.diff</span>
 
-▾ 20261117-1635-test-tiering <span class="dim">1 running · 2 done · 0 failed</span>
+▾ 20261117-1635-test-tiering <span class="dim">1 running · 1 done · 1 needs review</span>
 <span class="dim">  Σ </span><span class="b">4.12M</span><span class="dim"> tokens · </span><span class="bill">$0.06</span><span class="dim"> billed · </span><span class="sub">≈$5.48</span><span class="dim"> sub</span>
 <span class="dim">    </span><span class="w2">codex</span><span class="dim">: </span><span class="b">2.30M</span><span class="dim"> tokens · </span><span class="sub">≈$3.41</span><span class="dim"> sub</span>
 <span class="dim">    </span><span class="w1">codex-work</span><span class="dim">: </span><span class="b">1.40M</span><span class="dim"> tokens · </span><span class="sub">≈$2.07</span><span class="dim"> sub</span>
@@ -75,21 +87,24 @@
 <span class="y b">  ▾ Running · 1</span>
 
 <span class="y">  … test-affected command</span>
-<span class="dim">    C · </span><span class="w3">deepseek</span><span class="dim"> · deepseek-flash · running · 6m02s · ⎇ muster/tt-C</span>
+<span class="dim">    C · </span><span class="w3">deepseek</span><span class="dim"> · deepseek-flash · 6m02s · ⎇ muster/tt-C</span>
+<span class="dim">    ▰ 3/5 (60%)</span> map changed files to their suites
     <span class="y">↻</span> Mapping changed files to the suites that cover them…
 <span class="dim">    $ npm test -- tests/affected</span>
 
-<span class="g b">  ▾ Done · 2</span>
+<span class="y b">  ▾ Needs review · 1</span>
 
-<span class="g">  ✓ Test tiers: registry and tags</span><span class="y"> · needs review</span>
-<span class="dim">    A · </span><span class="w1">codex-work</span><span class="dim"> · gpt-6-astra high · done · 9m14s · ⎇ muster/tt-A</span>
+<span class="y">  ◇ Test tiers: registry and tags · needs review</span>
+<span class="dim">    A · </span><span class="w1">codex-work</span><span class="dim"> · gpt-6-astra high · 9m14s · ⎇ muster/tt-A</span>
 <span class="dim">    in </span><span class="b">1.40M</span><span class="dim"> (95% cached) · out </span><span class="b">11k</span><span class="dim"> · </span><span class="sub">≈$2.07</span>
 <span class="dim">    ↳ Status: DONE</span>
 
+<span class="g b">  ▾ Done · 1</span>
+
 <span class="g">  ✓ Profile the 20 slowest tests</span>
-<span class="dim">    B · </span><span class="w2">codex</span><span class="dim"> · gpt-6-astra high · done · 6m21s · ⎇ main</span>
+<span class="dim">    B · </span><span class="w2">codex</span><span class="dim"> · gpt-6-astra high · 6m21s · ⎇ main</span>
 <span class="dim">    in </span><span class="b">2.30M</span><span class="dim"> (96% cached) · out </span><span class="b">14k</span><span class="dim"> · </span><span class="sub">≈$3.41</span>
-<span class="dim">    ↳ Status: DONE — 3 suites take 71% of wall time</span>
+<span class="dim">    ↳ 3 suites take 71% of wall time</span>
 </pre></div>
   </div>
   <div class="foot">

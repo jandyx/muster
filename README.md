@@ -20,19 +20,33 @@
 
 You talk to one Claude Code session. Claude splits the job, hands each piece to a worker (a Codex account, Claude Code on another backend such as DeepSeek), checks what comes back, and reports. Muster gives that loop a fixed shape so you stop re-explaining it every session, and puts a pane beside the chat that shows what every worker is doing right now and what it has cost.
 
-<p align="center"><img src="assets/screenshot.png" alt="Claude Code with the Muster pane: a plan table with done checks and the review of each finished task on the left; on the right a reviewer subagent at work, live task progress, each task&#39;s model, tokens and cost, and a done task marked needs review; the muster band above the prompt" width="100%"></p>
+<p align="center"><img src="assets/screenshot.png" alt="Claude Code with the Muster pane: a plan table with done checks and the review of each finished task on the left; on the right each worker&#39;s remaining quota, a session summary with each worker&#39;s share, speed and cache hits, a reviewer subagent at work, live task progress, each task&#39;s model, tokens and cost, and a done task marked needs review; the muster band above the prompt" width="100%"></p>
 
 <details>
 <summary>The same pane as text</summary>
 
 ```text
+e: Expand all  c: Collapse all  r: Refresh quota
+
+▾ Quota · next in 4m
+  codex-work  ━━━━━━━╸──   74% left (5h 91%) · resets 11-21 09:00
+  codex       ━━━━━━━━━━   97% left · resets 11-23 14:30
+  deepseek    metered
+
+Σ 1 runs · 3 tasks
+  4.12M tokens · 95% cached · $0.06 billed · ≈$5.48 sub
+  ⎇ 2 worktrees · 1 in use · 1 unmerged · 1.4 GB · checked 3m10s ago
+  codex       ━━━━━━━━━━   56%  58 tok/s  96% cached
+  codex-work  ━━━━━━────   34%  44 tok/s  95% cached
+  deepseek    ━━────────   10%  93 tok/s  88% cached
+
 ▾ Claude agents 1 running · 0 done · 0 failed
 
   … Review A's diff against its brief
     general-purpose · running
     $ Read runs/20261117-1635-test-tiering/a/changes.diff
 
-▾ 20261117-1635-test-tiering 1 running · 1 done · 0 failed · 1 needs review
+▾ 20261117-1635-test-tiering 1 running · 1 done · 1 needs review
   Σ 4.12M tokens · $0.06 billed · ≈$5.48 sub
     codex: 2.30M tokens · ≈$3.41 sub
     codex-work: 1.40M tokens · ≈$2.07 sub
@@ -41,16 +55,24 @@ You talk to one Claude Code session. Claude splits the job, hands each piece to 
   ▾ Running · 1
 
   … test-affected command
-    C · deepseek · deepseek-flash · running · 6m02s · ⎇ muster/tt-C
+    C · deepseek · deepseek-flash · 6m02s · ⎇ muster/tt-C
+    ▰ 3/5 (60%) map changed files to their suites
     ↻ Mapping changed files to the suites that cover them…
     $ npm test -- tests/affected
 
   ▾ Needs review · 1
 
-  ? Test tiers: registry and tags · needs review
-    A · codex-work · gpt-6-astra high · needs review · 9m14s · ⎇ muster/tt-A
+  ◇ Test tiers: registry and tags · needs review
+    A · codex-work · gpt-6-astra high · 9m14s · ⎇ muster/tt-A
     in 1.40M (95% cached) · out 11k · ≈$2.07
     ↳ Status: DONE
+
+  ▾ Done · 1
+
+  ✓ Profile the 20 slowest tests
+    B · codex · gpt-6-astra high · 6m21s · ⎇ main
+    in 2.30M (96% cached) · out 14k · ≈$3.41
+    ↳ 3 suites take 71% of wall time
 ```
 
 </details>
@@ -242,7 +264,7 @@ Example, with the config above: a `low` task in `~/workspace/work-app` matches t
 
 ## The pane
 
-The pane opens by itself when a prompt starts with `muster:` or `/muster`. `/muster-panel` opens it and gives it the keyboard. While tasks run or wait for review, a one-line band above the prompt counts them across runs, most urgent first, behind a progress bar that fills only with accepted work. A rerun launched with `--retry-of <task-dir>` is the same piece of work as the attempt it names, even under another id or in another run, and its newest attempt decides, as with a CI retry; older tasks fall back to `x`, `x-r2`, `x-r3` inside one run. Canceled work leaves the total. A line on top sums the session: runs, tasks, tokens, cache hits and cost, each worker's share as a bar, and its worktrees (merged, unmerged, dirty, cleaned, disk used). A task's own percentage comes only from a `Progress: 12/40` or `Progress: 45%` line its worker prints; words after the numbers (`Progress: 4/5 run the iOS tests`) say what it does now, and show in place of the worker's last note.
+The pane opens by itself when a prompt starts with `muster:` or `/muster`. `/muster-panel` opens it and gives it the keyboard. While tasks run or wait for review, a one-line band above the prompt counts them across runs, most urgent first, behind a progress bar that fills only with accepted work. A rerun launched with `--retry-of <task-dir>` is the same piece of work as the attempt it names, even under another id or in another run, and its newest attempt decides, as with a CI retry; older tasks fall back to `x`, `x-r2`, `x-r3` inside one run. Canceled work leaves the total. At the very top, **Quota** shows each worker's remaining quota as a bar, with its tightest window and when it resets (metered workers just say `metered`); it updates every 5 minutes and on `r`. Below it a line sums the session: runs, tasks, tokens, cache hits and cost, its worktrees (merged, unmerged, dirty, cleaned, disk used), and one row per worker, even a lone one, with its share of tokens as a bar, its output speed and its cache hits. Names, bars and percentages line up with the Quota rows. A task's own percentage comes only from a `Progress: 12/40` or `Progress: 45%` line its worker prints; words after the numbers (`Progress: 4/5 run the iOS tests`) say what it does now, and show in place of the worker's last note.
 
 Above the runs, **Claude agents** lists the subagents this Claude Code session spawned — the Agent tool's, including plugin agents such as `oh-my-claudecode:executor-high`. Running and waiting ones show with their status and, while they work, their latest tool call (`$ …`); finished ones fold into a count. The engine supplies the list (`$.agent.list()`), so they carry no worker, tokens or cost.
 
