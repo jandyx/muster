@@ -1450,14 +1450,15 @@ RUN_KEEP = {"status", "meta", "prompt.md", "result.md", "usage", "review.md", "d
 
 def run_trimmable(run_dir):
     """[(path, kb)]: files and folders of 1 MB or more in `run_dir`'s task folders that the pane does not read
-    (worker logs, copies a worker made). A failed task keeps log.txt, where the pane finds its error line."""
+    (worker logs, copies a worker made). A failed task keeps log.txt and stream.jsonl."""
     paths = []
     for t in sorted(glob.glob(os.path.join(run_dir, "*"))):
         if not os.path.isdir(t) or os.path.islink(t):
             continue
         failed = read_text(os.path.join(t, "status")).startswith("failed") if os.path.isfile(os.path.join(t, "status")) else False
         paths += [os.path.join(t, n) for n in os.listdir(t)
-                  if n not in RUN_KEEP and not (n == "log.txt" and failed) and not os.path.islink(os.path.join(t, n))]
+                  if n not in RUN_KEEP and not (n in ("log.txt", "stream.jsonl") and failed)
+                  and not os.path.islink(os.path.join(t, n))]
     if not paths:
         return []
     try:
@@ -1991,8 +1992,8 @@ def clean(cfg, days=14, apply=False, only=None):
                 listed.append(f"  worktree {path}: folder is gone   git -C {shlex.quote(repo)} worktree prune")
                 continue
             dirty = uncommitted(path, repo_real) or 0
-            n = unmerged(repo, trunk, branch) if trunk and branch else None
-            state = ("merged" if n == 0 else f"{n} commits not in {trunk}" if n else "merge state unknown") + \
+            n, target = unmerged_against(repo, branch, trunk, local_head) if branch else (None, None)
+            state = ("merged" if n == 0 else f"{n} commits not in {target}" if n else "merge state unknown") + \
                 (f", {dirty} uncommitted changes" if dirty else "")
             cmd = f"git -C {shlex.quote(repo)} worktree remove {shlex.quote(path)}" + \
                 (f" && git -C {shlex.quote(repo)} branch -D {shlex.quote(branch)}" if n == 0 and branch else "")
@@ -2005,12 +2006,12 @@ def clean(cfg, days=14, apply=False, only=None):
             branch, when = line.split("\t")
             if branch in seen_branches:
                 continue
-            n = unmerged(repo, trunk, branch) if trunk else None
+            n, target = unmerged_against(repo, branch, trunk, local_head)
             age = int((now_ts - int(when)) // 86400)
             cmd = f"git -C {shlex.quote(repo)} branch -D {shlex.quote(branch)}"
             if n == 0:
                 merged.append(branch)
-            listed.append(f"  branch {branch}: " + ("merged" if n == 0 else f"{n} commits not in {trunk}" if n else
+            listed.append(f"  branch {branch}: " + ("merged" if n == 0 else f"{n} commits not in {target}" if n else
                                                      "merge state unknown") + f", last commit {age}d ago   "
                           + (cmd if n == 0 else f"# keep or check first: {cmd}"))
         lines += listed or ["  nothing to clean"]
@@ -2018,7 +2019,7 @@ def clean(cfg, days=14, apply=False, only=None):
             lines.append(f"  all {len(merged)} merged branches without a worktree:   git -C {shlex.quote(repo)} branch -D "
                          + " ".join(shlex.quote(b) for b in merged))
     lines.append("\nNothing was deleted. Lines starting with a command are safe to run; '# keep or check first' ones "
-                 "hold work that is not in the trunk or not committed. Snapshot objects from changes.diff need no "
+                 "hold work that is not in the trunk or current branch, or not committed. Snapshot objects from changes.diff need no "
                  "cleanup: git's gc drops them.")
     return "\n".join(lines)
 

@@ -1795,9 +1795,12 @@ class Clean(unittest.TestCase):
             (t / "meta").write_text(f"cwd={merged_wt}\nmain_repo={repo}\n")
             cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db"))}
 
-            # Listing without --apply keeps origin/main as the trunk and deletes nothing
+            # Listing without --apply matches --apply: locally merged items are merged, nothing is deleted
             listing = M.clean(cfg, days=14)
-            self.assertRegex(listing, r"worktree .*repo-x \[muster/x\]: 1 commits not in origin/main")
+            self.assertRegex(listing, r"worktree .*repo-x \[muster/x\]: merged, .*   git -C .* worktree remove .* && git -C .* branch -D muster/x")
+            self.assertRegex(listing, r"branch muster/local-merged: merged, .*   git -C .* branch -D muster/local-merged")
+            self.assertRegex(listing, r"worktree .*repo-open \[muster/open\]: 1 commits not in main, .*# keep or check first")
+            self.assertRegex(listing, r"branch muster/local-open: 1 commits not in main, .*# keep or check first")
             self.assertTrue(merged_wt.is_dir())
 
             # --apply --only removes the locally merged worktree and its branch
@@ -1828,6 +1831,78 @@ class Clean(unittest.TestCase):
             out_detached = M.clean(cfg, days=14, apply=True, only=str(local_only_wt))
             self.assertTrue(local_only_wt.is_dir())
             self.assertRegex(out_detached, r"kept worktree .*repo-local \[muster/local\]: \d+ commits not in origin/main")
+
+    def test_apply_keeps_failed_claude_stream_jsonl(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            runs = pathlib.Path(d, "runs")
+            big = b"x" * 2_100_000
+            failed = runs / "20260101-0000-old" / "claude-failed"
+            done = runs / "20260101-0000-old" / "claude-done"
+            for t, status in ((failed, "failed: worker exited 1\n"), (done, "done\n")):
+                t.mkdir(parents=True)
+                (t / "status").write_text(status)
+                (t / "meta").write_text("worker=claude-main\ntype=claude\n")
+                (t / "stream.jsonl").write_bytes(big)
+                (t / "copy").mkdir()
+                (t / "copy" / "blob").write_bytes(big)
+            old_time = time.time() - 40 * 86400
+            for p in (*failed.iterdir(), *done.iterdir(), failed / "copy" / "blob", done / "copy" / "blob",
+                      failed, done, failed.parent):
+                os.utime(p, (old_time, old_time))
+
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db"))}
+            out = M.clean(cfg, days=14, apply=True)
+            self.assertIn("trimmed run 20260101-0000-old: 6 MB", out)
+            self.assertTrue((failed / "stream.jsonl").exists())
+            self.assertFalse((failed / "copy").exists())
+            self.assertFalse((done / "stream.jsonl").exists())
+            self.assertFalse((done / "copy").exists())
+            self.assertNotIn("20260101-0000-old", M.clean(cfg, days=14))
+
+    def test_listing_marks_branch_merged_into_local_branch_as_merged(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            repo, g = self._init_repo(d)
+            g("checkout", "-q", "-b", "feature/work")
+
+            # Merged only into feature/work (current local branch), not into trunk (main)
+            wt = pathlib.Path(d, "repo-local-wt")
+            g("worktree", "add", "-q", str(wt), "-b", "muster/only-local-wt")
+            (wt / "w.txt").write_text("w\n")
+            g("add", ".", cwd=wt)
+            g("commit", "-qm", "wt work", cwd=wt)
+            g("merge", "-q", "--no-ff", "muster/only-local-wt")
+
+            g("checkout", "-q", "-b", "muster/only-local")
+            (repo / "b.txt").write_text("b\n")
+            g("add", ".")
+            g("commit", "-qm", "branch work")
+            g("checkout", "-q", "feature/work")
+            g("merge", "-q", "--no-ff", "muster/only-local")
+
+            # Unmerged relative to both main and feature/work
+            g("checkout", "-q", "-b", "muster/still-open")
+            (repo / "o.txt").write_text("o\n")
+            g("add", ".")
+            g("commit", "-qm", "open work")
+            g("checkout", "-q", "feature/work")
+
+            runs = pathlib.Path(d, "runs")
+            t = runs / "20261130-0000-r" / "task-a"
+            t.mkdir(parents=True)
+            (t / "status").write_text("done\n")
+            (t / "meta").write_text(f"cwd={wt}\nmain_repo={repo}\n")
+            cfg = {"runsDir": str(runs), "ledger": str(pathlib.Path(d, "ledger.db"))}
+
+            listing = M.clean(cfg, days=14)
+            self.assertRegex(listing, r"worktree .*repo-local-wt \[muster/only-local-wt\]: merged, .*   git -C .* worktree remove .* && git -C .* branch -D muster/only-local-wt")
+            self.assertRegex(listing, r"branch muster/only-local: merged, last commit \d+d ago   git -C .* branch -D muster/only-local")
+            self.assertRegex(listing, r"branch muster/still-open: 1 commits not in feature/work, .*# keep or check first")
+            # Listing deletes nothing
+            self.assertTrue(wt.is_dir())
+            branches = set(g("for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines())
+            self.assertIn("muster/only-local", branches)
 
 
 class Cli(unittest.TestCase):
@@ -2938,15 +3013,16 @@ class Ledger(unittest.TestCase):
             self.assertTrue((ok / "stream.jsonl").exists())
 
             out = M.clean(cfg, days=14, apply=True)
-            self.assertIn("trimmed run 20260101-0000-old: 10 MB", out)
+            self.assertIn("trimmed run 20260101-0000-old: 8 MB", out)
             for t in (ok, bad):
-                self.assertFalse((t / "stream.jsonl").exists())
                 self.assertFalse((t / "copy").exists())
                 for keep in ("status", "meta", "prompt.md", "changes.diff", "report.md"):
                     self.assertTrue((t / keep).exists(), (t.name, keep))
             self.assertTrue((ok / "usage").exists())
             self.assertFalse((ok / "log.txt").exists())
-            self.assertTrue((bad / "log.txt").exists())  # the pane reads a failed task's error line from it
+            self.assertFalse((ok / "stream.jsonl").exists())
+            self.assertTrue((bad / "log.txt").exists())  # a failed task keeps both logs
+            self.assertTrue((bad / "stream.jsonl").exists())
             self.assertTrue((new / "stream.jsonl").exists())
             self.assertNotIn("20260101-0000-old", M.clean(cfg, days=14))
 
