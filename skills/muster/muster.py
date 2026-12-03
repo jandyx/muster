@@ -2788,6 +2788,23 @@ def descendants(pid):
     return found
 
 
+def _reap(child, timeout):
+    """Wait up to `timeout` s for `child` to exit, from a signal handler. Not `child.wait()`: the handler interrupts
+    supervise()'s own wait, and since Python 3.15 Popen.wait blocks on the lock that interrupted wait still holds."""
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            pid, status = os.waitpid(child.pid, os.WNOHANG)
+        except ChildProcessError:  # already reaped
+            return True
+        if pid:
+            child.returncode = os.waitstatus_to_exitcode(status)
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+
+
 def on_stop(task, cfg=None):
     """If the runner is told to stop, queued or running, stop the worker and still record a final status:
     `canceled: …` when `muster.py cancel` asked for it, `failed: interrupted` otherwise."""
@@ -2801,11 +2818,8 @@ def on_stop(task, cfg=None):
                         os.kill(pid, sig)
                     except OSError:
                         pass
-                try:
-                    _child.wait(timeout=wait)
+                if _reap(_child, wait):
                     break
-                except subprocess.TimeoutExpired:
-                    continue
         reason = read_meta(task).get("canceled")
         if reason is None:
             append_meta(task, failure="interrupted")
