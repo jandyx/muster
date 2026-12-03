@@ -22,61 +22,6 @@ You talk to one Claude Code session. Claude splits the job, hands each piece to 
 
 <p align="center"><img src="assets/screenshot.png" alt="Claude Code with the Muster pane: a plan table with done checks and the review of each finished task on the left; on the right each worker&#39;s remaining quota, a session summary with each worker&#39;s share, speed and cache hits, a reviewer subagent at work, live task progress, each task&#39;s model, tokens and cost, and a done task marked needs review; the muster band above the prompt" width="100%"></p>
 
-<details>
-<summary>The same pane as text</summary>
-
-```text
-e: Expand all  c: Collapse all  r: Refresh quota
-
-▾ Quota · next in 4m
-  codex-work  ━━━━━━━╸──   74% left (5h 91%) · resets 11-21 09:00
-  codex       ━━━━━━━━━━   97% left · resets 11-23 14:30
-  deepseek    metered
-
-Σ 1 runs · 3 tasks
-  4.12M tokens · 95% cached · $0.06 billed · ≈$5.48 sub
-  ⎇ 2 worktrees · 1 in use · 1 unmerged · 1.4 GB · checked 3m10s ago
-  codex       ━━━━━━━━━━   56%  58 tok/s  96% cached
-  codex-work  ━━━━━━────   34%  44 tok/s  95% cached
-  deepseek    ━━────────   10%  93 tok/s  88% cached
-
-▾ Claude agents 1 running · 0 done · 0 failed
-
-  … Review A's diff against its brief
-    general-purpose · running
-    $ Read runs/20261117-1635-test-tiering/a/changes.diff
-
-▾ 20261117-1635-test-tiering 1 running · 1 done · 1 needs review
-  Σ 4.12M tokens · $0.06 billed · ≈$5.48 sub
-    codex: 2.30M tokens · ≈$3.41 sub
-    codex-work: 1.40M tokens · ≈$2.07 sub
-    deepseek: 0.42M tokens · $0.06 billed
-
-  ▾ Running · 1
-
-  … test-affected command
-    C · deepseek · deepseek-flash · 6m02s · ⎇ muster/tt-C
-    ▰ 3/5 (60%) map changed files to their suites
-    ↻ Mapping changed files to the suites that cover them…
-    $ npm test -- tests/affected
-
-  ▾ Needs review · 1
-
-  ◇ Test tiers: registry and tags · needs review
-    A · codex-work · gpt-6-astra high · 9m14s · ⎇ muster/tt-A
-    in 1.40M (95% cached) · out 11k · ≈$2.07
-    ↳ Status: DONE
-
-  ▾ Done · 1
-
-  ✓ Profile the 20 slowest tests
-    B · codex · gpt-6-astra high · 6m21s · ⎇ main
-    in 2.30M (96% cached) · out 14k · ≈$3.41
-    ↳ 3 suites take 71% of wall time
-```
-
-</details>
-
 ## Why Muster
 
 Claude Code is a good planner and a careful reviewer. Codex accounts and cheaper Claude-compatible backends are good at grinding through well-scoped work. Running them together by hand means repeating the same instructions every session (which account takes which repo, how to isolate parallel edits, what to report) and switching terminals to see who is stuck.
@@ -205,7 +150,7 @@ Install and configure Muster (https://github.com/jandyx/muster) for me:
 - `prefer`: workers that take the task first when several have a free slot.
 - `when`: one sentence that replaces the skill's rule for picking this tier. A `routing` entry's `tiers.<name>.when` replaces it for those repos.
 
-Claude picks each task's tier; the runner applies `prefer` and `args`. `stats` shows how each tier did (see [How the tiers perform](#how-the-tiers-perform)). Asking `muster-setup` in plain words ("high uses opus", "low goes to deepseek") writes these keys for you.
+Claude picks each task's tier; the runner applies `prefer` and `args`. `stats` shows how each tier did (see [How the tiers perform](docs/stats.md)). Asking `muster-setup` in plain words ("high uses opus", "low goes to deepseek") writes these keys for you.
 
 `//` comments are allowed, and `doctor` ignores keys starting with `_` at the top level, in a worker, in a `routing` entry and in a tier, so they can hold notes. Check it with `python3 <plugin>/skills/muster/muster.py doctor` (one line per problem, `ok` when usable: broken JSON with its line, unknown keys such as a misspelled `preambel`, wrong types, unknown workers), list workers with `workers`, and see what the machine offers with `detect`.
 
@@ -299,37 +244,7 @@ The full decision chain is drawn in [docs/how-it-works.md](docs/how-it-works.md#
 
 ## How the tiers perform
 
-`python3 <plugin>/skills/muster/muster.py stats [--days N] [--since D] [--until D] [--by FIELDS]` reports on run history, including settled work (and legacy counts) saved in a SQLite ledger at `~/.muster/ledger.db` (override with the `ledger` config key) so stats outlive deleted runs. `stats --json`, `stats --by` with `repo`, and `clean` (before listing runs to remove) write settled work to the ledger; deleting the ledger file forgets runs whose folders were already deleted. Retries linked with `--retry-of` or named `x`, `x-r2` belong to one piece of work. Canceled attempts and attempts that never started are ignored.
-
-`stats --json` writes the data for `/muster-stats` to standard output. The heatmap covers the history loaded with `--days`, `--since` and `--until`. The pane's date range selects which metrics and table rows to show.
-
-Use `--by repo,type` to compare worker types within each repository. Choose a comma-separated list from `repo`, `type`, `tier`, `worker` and `model`. These fields appear first, in the order given, and come from the first counted attempt. The default is `tier,worker,model`.
-
-`--since` and `--until` filter by the first counted attempt's start time. Both take `YYYY-MM-DD` or a quoted `"YYYY-MM-DD HH:MM"`. `--since` includes its boundary. A date-only `--until` includes the whole day. An `--until` with a time keeps only work started before that time. Work without a recorded start time is excluded from a date window. Combine either bound with `--days N` to limit run folders by the date in their names.
-
-`repo` uses the main checkout's directory name. New runs record its path in `main_repo` when Git can resolve it. For older runs, Muster finds the main checkout from Git's common directory at the recorded `repo` (or `cwd`). For a deleted worktree named `<repo>-<suffix>`, it uses the longest matching repo name resolved in the same report. With no match it keeps the directory name, and with no recorded path it shows `-`.
-
-The newest counted attempt determines the outcome. If it is `done` and its metadata has no `changes` key, the work predates recorded reviews. The footer counts these exclusions. Every group with settled or open work gets a tab-separated row.
-
-| Column | Means |
-|---|---|
-| Selected `--by` fields | where the work started, with `-` for missing values. `type` uses the recorded worker type or the worker's configured type |
-| `settled` | accepted work plus work whose newest counted attempt failed |
-| `accepted` | settled work whose current diff has an `Approved` or `User override` verdict, or a `Needs fixes` verdict on an empty diff, and whose status is `done` |
-| `open` | running work, completed work awaiting a current review or a requested fix, or work waiting for a rerun after a provider, infra or interruption failure |
-| `first_pass` | share of accepted work that needed no rework, including fixes by Claude, and had no `Fixed in:` line, or `-` |
-| `attempts_per_work` | mean attempts per settled piece, excluding provider and infra failures and interruptions |
-| `blocked` | settled pieces with at least one attempt marked blocked after the worker reported `BLOCKED` or `NEEDS_CONTEXT` |
-| `check_failed` | settled pieces with at least one failed done check |
-| `needs_fixes` | settled pieces where an attempt's last verdict was `Needs fixes` on a non-empty diff, or the newest attempt's review has a `Fixed in:` line |
-| `claude_fixed` | settled pieces with a `Fixed by: Claude: <what changed>` line in any counted attempt's review. Claude records this when it patches the worker's diff before approval |
-| `outside_failures` | number of provider failures, infra failures and interruptions, counting each attempt across both settled and open work |
-| `median_minutes` | median minutes per settled piece, summing recorded attempt durations for each piece |
-| `tokens_per_accepted` | input plus output tokens across settled work, divided by the accepted count |
-| `usd_per_accepted` | recorded cost across settled work divided by the accepted count, with `≥` when only some attempts have a price and `-` when none do |
-| `billing` | `metered`, `subscription` or `mixed` across settled attempts, or `-` when unknown |
-
-A settled piece can count in more than one failure column, even if a later attempt was accepted. A row with only open work shows `-` for all rates, costs, timing and billing. Work whose newest attempt failed for a provider, infra or interruption reason is open: it waits for its rerun. Work accepted after an escalation stays in its starting row, so `first_pass` shows how often the starting tier was enough. A failed attempt on settled work contributes its cost, including provider and infra failures and interruptions. Subscription dollars express the API-equivalent cost. With fewer than 30 settled pieces, only large differences are meaningful.
+`python3 <plugin>/skills/muster/muster.py stats` reports, per tier, worker and model, how much work was accepted, how often it passed first time, how many attempts and minutes it took, and what each accepted piece cost. History is kept in a SQLite ledger at `~/.muster/ledger.db`, so stats outlive deleted runs; `/muster-stats` shows the same data in a pane. Options, how work is counted and every column: **[docs/stats.md](docs/stats.md)**.
 
 ## How it works
 
@@ -356,9 +271,17 @@ Architecture, a run's sequence, a task's states and what each pane row reads are
 ## Safety
 
 > [!WARNING]
-> Workers run with approvals and sandboxing off (`agy` workers with `--dangerously-skip-permissions`): they can run any command in the folder you give them. An `agy` worker gets its prompt as a command-line argument, so other local users can read it in the process list. Use Muster in repos you trust, keep secrets out of prompts, and read the diffs before merging. Claude merges an approved task's `muster/*` worktree branch into the local branch it was made from without asking, committing the worker's leftover changes on that branch first and stashing your uncommitted edits around the merge if git needs it; it never pushes, force-pushes or opens a pull request unless you ask. `muster.py run` detaches its runner into its own session so tasks survive the launching session; killing the `run` process no longer stops the task, and `muster.py cancel` is the way to stop one. `muster.py cancel` sends SIGTERM only to the runner pid in that task's `meta`, and only while that task is queued or running. Around each task the runner snapshots the cwd's repo with `git add -A` into a throwaway copy of the index and `git write-tree`, before and after, to write `changes.diff`: that adds objects to the repo's `.git` (unreferenced, so git's automatic gc removes them once they are about two weeks old; with Git LFS, `git add` also copies tracked large files into `.git/lfs/objects`), but never touches the real index, a branch or a working file. `--check` runs the given command in the cwd with `sh -c`, with the same rights as the worker, one check at a time per `runsDir`, and is skipped when the worker reports `BLOCKED` or `NEEDS_CONTEXT`; `muster.py recheck` reruns a check-failed task's check command the same way in its recorded `cwd` (only when its status starts with `failed: done check failed`), updating `status` to `done` only if that run passes; `muster.py watch` only reads a run and records in each task's `meta` which silence it has reported, and never stops a task; stopping a task stops every process its worker or check started. The runner does not merge and does not police merges: the pane keeps each finished task out of Done, under `Needs review` or `Needs fixes`, until its `review.md` approves the current `changes.diff`; use your repo's branch protection if merges need a hard gate. While the session has runs, the pane runs `muster.py worktrees <session>` in the background (when another of its tasks finishes, and every 10 minutes) to show that session's worktrees: it only reads, with `git rev-parse`, `git status`, `git log` and `du`, and deletes nothing. The first time you use `/muster` (or `muster:`) in a session, the pane runs `git ls-remote --tags https://github.com/jandyx/muster` and shows a toast when a newer release is out; offline or on failure it stays quiet.
+> Workers run with approvals and sandboxing off (`agy` workers with `--dangerously-skip-permissions`): they can run any command in the folder you give them. Use Muster in repos you trust, keep secrets out of prompts, and read the diffs before merging.
 
-Before dispatch, and when `muster.py workers` (or the pane's background `workers --json`, every 5 minutes once Muster is active in the session, when a task finishes, or when you press `r` to refresh) runs, the runner checks live remaining quota: for Codex workers with a ChatGPT login (`auth_mode: "chatgpt"` in `codexHome/auth.json`), it sends a read-only GET to `https://chatgpt.com/backend-api/wham/usage` with that home's access token (falling back to reading the newest rollout in `codexHome/sessions/` read-only if offline or unauthorized); for `agy` workers, it runs `<command> usage --json`. Live responses are cached for 5 minutes in `<runsDir>/.quota-cache.json`; transient errors preserve the last good snapshot and back off exponentially (1m → 2m → 5m → 15m → 60m), honoring HTTP 429 `Retry-After` even on `--refresh` (manual refresh in the pane is also throttled to once per 15 seconds). When any worker, whatever its type, fails on a usage limit, quota, rate limit, HTTP 429 or `RESOURCE_EXHAUSTED`, the runner records it in `<runsDir>/.quota.json` until the time the error names (for a spent quota with no named time, the worker's snapshot reset time or 30 minutes; 2 minutes for a plain rate limit, 429, `RESOURCE_EXHAUSTED` or a per-minute quota), so tasks start on the next listed worker in the meantime. If a later live check reports the account has quota again (for example after a limit reset), the runner clears its stale exhaustion entry from `<runsDir>/.quota.json` automatically (brief rate-limit records stay until they expire). When `stats` (with repo resolution, such as `stats --json` or `--by repo`) or `clean` runs, the runner also creates and updates the SQLite stats ledger at `~/.muster/ledger.db` (or the configured `ledger` path, with its SQLite WAL sidecar files); it never deletes rows or run folders. `muster.py worktree <repo> <task-id> [--base REF]` manages reusable slot worktrees (`<parent>/<repo>-muster-<n>`, up to `slots`, default 3), locking `<runsDir>/.lock` around slot selection and writing a 30-minute lease in `<runsDir>/.slots/<slot-dir>` (superseded once a task dir with that `cwd` exists). It runs `git switch -C` and `git clean -fd` (without `-x`, so ignored build output stays) inside Muster's own slot worktrees only, and only when they are clean (empty `git status --porcelain`, not counting untracked symlinks into the main checkout such as a shared `node_modules`; `git clean` removes such a link, never its target), have no unmerged `muster/*` branch, have no live queued or running task, and hold no live lease; it deletes a slot's previous `muster/*` branch only after `unmerged()` confirms it is merged and nothing else has it checked out, and creates new slots with `git worktree add --detach`. `muster.py clean` deletes nothing on its own; `muster.py clean --apply` (without `--only`) deletes, in runs untouched for N days with no live task, files and folders of 1 MB and up that the pane does not read (worker logs, copies a worker made; a failed task keeps `log.txt`), never a run folder or `status`, `meta`, `prompt.md`, `result.md`, `usage`, `review.md`, `decision.md`, `changes.diff` or `check.txt`; `muster.py clean --apply [--only <worktree>]` (which the skill runs with `--only` after merging a non-slot worktree) never removes slot worktrees (`<repo>-muster-<n>`), and removes only merged, clean non-slot task worktrees (using `git worktree remove --force` only after verifying `git status --porcelain` is clean (untracked symlinks into the main checkout do not count; removing the worktree removes the link, not its target) and no queued or running task uses that folder — this also deletes ignored files (build output, local config such as .env) in the removed worktree) and merged `muster/*` branches that are not checked out anywhere (`git branch -D`); run folders, slot worktrees, unmerged or dirty worktrees, the main checkout and anything not named `muster/*` are never deleted and stay manual. During task lifecycles (`run`, `cancel`, `recheck`, and lost-task reaping), the runner also appends one JSON line per event to `~/.muster/events.jsonl` (or the configured `events` path, outside `runsDir`), recording queue waits, skipped workers, starts, exits, checks and final statuses without prompt text, worker output, diffs or check output (`error` is capped at 300 characters); `clean` never touches this file.
+- **Merges, never pushes.** Claude merges an approved task's `muster/*` branch into the local branch it came from without asking, committing the worker's leftovers there and stashing your uncommitted edits around the merge if git needs it; it never pushes, force-pushes or opens a pull request unless you ask. The runner itself does not merge.
+- **Diffs without touching your work.** `changes.diff` comes from a throwaway copy of the index; the real index, branches and files are untouched (the unreferenced git objects it adds are garbage-collected).
+- **Deletes only what is provably safe.** `muster.py clean` only lists; `clean --apply` removes large unread run files, merged clean task worktrees (with their ignored files, such as build output or a local `.env`) and merged `muster/*` branches. Run folders, slot worktrees, unmerged or dirty work and the main checkout stay manual.
+- **Cancels only its own tasks.** `muster.py cancel` signals only the runner recorded for that task; `watch` reports silence and never stops anything.
+- **Network.** Codex quota is read with a read-only GET using that account's token; `agy` quota with `agy usage`; the first `/muster` of a session checks GitHub for a newer release.
+- **Prompts are visible locally.** An `agy` worker gets its prompt as a command-line argument, so other local users can see it in the process list.
+- **Event log without content.** `~/.muster/events.jsonl` records task events and statuses, never prompt text, worker output, diffs or check output.
+
+Every command's exact reads, writes and deletes: **[docs/safety.md](docs/safety.md)**.
 
 ## FAQ
 

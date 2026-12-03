@@ -36,8 +36,8 @@ claude plugin validate .                  # manifest, hooks module, marketplace
 - Colors in the pane are theme keys (`success`, `merged`, …), never hex, so both terminal themes work.
 - Prices in `prices.json` carry their source and check date in `_note`; update both together. `scripts/update_prices.py` does both: run it rather than editing prices by hand, and add a model by naming it.
 - Keep user data out of the repo: no real account names, paths, repos or branches in docs, tests or screenshots. `assets/screenshot.html` is the source of `assets/screenshot.png`.
-- A change to what the pane shows (new or changed rows, sections, layout, keys) updates the README's preview in the same change: the "The same pane as text" block and `assets/screenshot.html`, then re-render `assets/screenshot.png` from it and look at the result, e.g. `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --hide-scrollbars --default-background-color=00000000 --force-device-scale-factor=1.3 --window-size=1800,<height> --screenshot=assets/screenshot.png "file://$PWD/assets/screenshot.html"` (raise `<height>` and the `.body` height if the pane grows).
-- Workers run with approvals off. Do not widen what the runner does without saying so in the README's Safety section.
+- A change to what the pane shows (new or changed rows, sections, layout, keys) updates the README's screenshot in the same change: edit `assets/screenshot.html`, then re-render `assets/screenshot.png` from it and look at the result, e.g. `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --hide-scrollbars --default-background-color=00000000 --force-device-scale-factor=1.3 --window-size=1800,<height> --screenshot=assets/screenshot.png "file://$PWD/assets/screenshot.html"` (raise `<height>` and the `.body` height if the pane grows).
+- Workers run with approvals off. Do not widen what the runner does without saying so in `docs/safety.md` (and in the README's Safety summary when it changes a bullet there).
 
 ## Releases
 

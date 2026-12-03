@@ -20,8 +20,9 @@ Start with the [README](../README.md) to install and use Muster. These pages go 
 | The dispatch loop Claude follows | the [`muster` skill](../skills/muster/SKILL.md) |
 | The pane and band | [README: The pane](../README.md#the-pane) |
 | Tokens, cost and prices | [README: Tokens and cost](../README.md#tokens-and-cost), [`prices.json`](../prices.json) |
-| How tiers perform (`stats`) | [README: How the tiers perform](../README.md#how-the-tiers-perform) |
-| Safety, FAQ, limits | [Safety](../README.md#safety), [FAQ](../README.md#faq), [Limits](../README.md#limits) |
+| How tiers perform (`stats`) | [Stats](stats.md) |
+| Safety: what Muster runs, reads, writes and deletes | [Safety](safety.md) (summary in the [README](../README.md#safety)) |
+| FAQ, limits | [FAQ](../README.md#faq), [Limits](../README.md#limits) |
 
 ## Work on it
 
