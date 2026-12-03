@@ -781,6 +781,54 @@ class Setup(unittest.TestCase):
                "caps": {"claude": 2}, "preamble": ["No secrets."]}
         self.assertEqual(M.doctor(cfg), [])
 
+    def test_doctor_validates_balance_key_file(self):
+        secret = "sk-fake-never-printed-999"
+        with tempfile.TemporaryDirectory() as d:
+            key_file = pathlib.Path(d) / "ds-key"
+            key_file.write_text(secret + "\n")
+            home = pathlib.Path(d) / "codex-home"
+            home.mkdir()
+            (home / "auth.json").write_text("{}")
+
+            good = {
+                "workers": {"ds": {"type": "claude", "command": sys.executable, "balanceKeyFile": str(key_file)}},
+                "routing": [{"match": "*", "workers": ["ds"]}],
+            }
+            self.assertEqual(M.doctor(good), [])
+
+            bad = {
+                "workers": {
+                    "cx": {"type": "codex", "command": sys.executable, "codexHome": str(home), "balanceKeyFile": str(key_file)},
+                    "nonstr": {"type": "claude", "command": sys.executable, "balanceKeyFile": 42},
+                    "blank": {"type": "claude", "command": sys.executable, "balanceKeyFile": "  "},
+                    "missing": {"type": "claude", "command": sys.executable, "balanceKeyFile": str(pathlib.Path(d) / "no-such-key")},
+                },
+                "routing": [{"match": "*", "workers": ["cx", "nonstr", "blank", "missing"]}],
+            }
+            probs = "\n".join(M.doctor(bad))
+            self.assertIn("workers.cx.balanceKeyFile: only supported on claude workers", probs)
+            self.assertIn("workers.nonstr.balanceKeyFile: expected a path string", probs)
+            self.assertIn("workers.blank.balanceKeyFile: expected a path string", probs)
+            self.assertIn("workers.missing.balanceKeyFile:", probs)
+            self.assertIn("not found", probs)
+            self.assertNotIn(secret, probs)
+
+            if os.geteuid() != 0:
+                unreadable = pathlib.Path(d) / "locked-key"
+                unreadable.write_text(secret + "\n")
+                unreadable.chmod(0o000)
+                try:
+                    unreadable_cfg = {
+                        "workers": {"ds": {"type": "claude", "command": sys.executable, "balanceKeyFile": str(unreadable)}},
+                        "routing": [{"match": "*", "workers": ["ds"]}],
+                    }
+                    uprobs = "\n".join(M.doctor(unreadable_cfg))
+                    self.assertIn("workers.ds.balanceKeyFile:", uprobs)
+                    self.assertIn("not readable", uprobs)
+                    self.assertNotIn(secret, uprobs)
+                finally:
+                    unreadable.chmod(0o600)
+
     def test_detect_finds_wrappers_and_skips_backups(self):
         with tempfile.TemporaryDirectory() as d:
             bin_ = pathlib.Path(d)
@@ -1154,6 +1202,147 @@ class CodexQuota(unittest.TestCase):
         mode[0] = "ok"
         M.workers(self.cfg, refresh=True, now_ts=t0 + 671, codex_fetcher=fake_fetch)
         self.assertEqual(len(calls), 5)
+
+    def test_fetch_deepseek_balance_parses_currencies_and_rejects_malformed(self):
+        import urllib.error
+        key_file = self.root / "deepseek.key"
+        key_file.write_text("  sk-test-balance-000  \n")
+        seen_reqs = []
+
+        def make_opener(payload):
+            raw = json.dumps(payload).encode("utf-8")
+
+            def opener(req, timeout=None):
+                seen_reqs.append((req.full_url, req.get_header("Authorization"), req.get_header("Accept"), timeout))
+                return io.BytesIO(raw)
+
+            return opener
+
+        cny = M.fetch_deepseek_balance(str(key_file), opener=make_opener({
+            "is_available": True,
+            "balance_infos": [{"currency": "CNY", "total_balance": "103.20", "granted_balance": "3.20", "topped_up_balance": "100.00"}],
+        }))
+        self.assertEqual(cny, {"available": True, "currency": "CNY", "total": 103.2})
+        self.assertEqual(seen_reqs[0], (M.DEEPSEEK_BALANCE_URL, "Bearer sk-test-balance-000", "application/json", M.QUOTA_LIVE_TIMEOUT))
+
+        usd = M.fetch_deepseek_balance(str(key_file), opener=make_opener({
+            "is_available": True,
+            "balance_infos": [{"currency": "USD", "total_balance": "5.00"}],
+        }))
+        self.assertEqual(usd, {"available": True, "currency": "USD", "total": 5.0})
+
+        unavail = M.fetch_deepseek_balance(str(key_file), opener=make_opener({
+            "is_available": False,
+            "balance_infos": [{"currency": "CNY", "total_balance": "-1.25"}],
+        }))
+        self.assertEqual(unavail, {"available": False, "currency": "CNY", "total": -1.25})
+
+        for bad_body in (
+            [],
+            {},
+            {"is_available": "true", "balance_infos": [{"currency": "CNY", "total_balance": "1.00"}]},
+            {"is_available": True, "balance_infos": []},
+            {"is_available": True, "balance_infos": ["bad"]},
+            {"is_available": True, "balance_infos": [{"currency": "", "total_balance": "1.00"}]},
+            {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "not-a-number"}]},
+            {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "nan"}]},
+            {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": True}]},
+        ):
+            with self.assertRaises(ValueError):
+                M.fetch_deepseek_balance(str(key_file), opener=make_opener(bad_body))
+
+        err_stream = io.BytesIO(b"rate limited")
+
+        def failing_opener(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {"Retry-After": "30"}, err_stream)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            M.fetch_deepseek_balance(str(key_file), opener=failing_opener)
+        self.assertEqual(ctx.exception.code, 429)
+        self.assertTrue(err_stream.closed)
+
+    def test_balance_cache_keeps_last_good_snapshot_backs_off_and_formats_workers(self):
+        import urllib.error
+        key_file = self.root / "ds.key"
+        key_file.write_text("sk-fake-key\n")
+        # Old cache format without a "balance" section must still load cleanly.
+        (self.root / ".quota-cache.json").write_text(json.dumps({"version": 1, "codex": {}, "agy": {}}))
+        cfg = {
+            "runsDir": str(self.root),
+            "workers": {
+                "dsd": {"type": "claude", "command": "/bin/echo", "billing": "metered", "balanceKeyFile": str(key_file)},
+                "dsd-r": {"type": "claude", "command": "/bin/echo", "billing": "metered", "balanceKeyFile": str(key_file)},
+                "plain": {"type": "claude", "command": "/bin/echo", "billing": "metered"},
+            },
+        }
+        t0 = time.time()
+        calls = []
+        mode = ["cny"]
+
+        def fake_balance(path):
+            calls.append(path)
+            if mode[0] == "cny":
+                return {"available": True, "currency": "CNY", "total": 103.2}
+            if mode[0] == "usd_unavail":
+                return {"available": False, "currency": "USD", "total": 0.0}
+            if mode[0] == "eur":
+                return {"available": True, "currency": "EUR", "total": 12.5}
+            if mode[0] == "neg":
+                return {"available": False, "currency": "CNY", "total": -1.25}
+            if mode[0] == "429":
+                raise urllib.error.HTTPError(M.DEEPSEEK_BALANCE_URL, 429, "Too Many Requests", {"Retry-After": "180"}, None)
+            raise OSError("network down")
+
+        # Initial JSON fetch deduplicates shared balanceKeyFile and includes balance (null when unset).
+        view = json.loads(M.workers(cfg, as_json=True, now_ts=t0, balance_fetcher=fake_balance))
+        self.assertEqual(calls, [str(key_file)])
+        by_name = {w["name"]: w for w in view["workers"]}
+        self.assertEqual(by_name["dsd"]["balance"], {"available": True, "currency": "CNY", "total": 103.2})
+        self.assertEqual(by_name["dsd-r"]["balance"], {"available": True, "currency": "CNY", "total": 103.2})
+        self.assertIsNone(by_name["plain"]["balance"])
+
+        # Plain text hits cache and prints `balance ¥103.20` in place of `-`.
+        text = M.workers(cfg, now_ts=t0 + 10, balance_fetcher=fake_balance)
+        self.assertEqual(len(calls), 1)
+        rows = [l for l in text.splitlines() if not l.startswith("disk:")]
+        self.assertEqual(rows[0].split("\t")[-1], "balance ¥103.20")
+        self.assertEqual(rows[2].split("\t")[-1], "-")
+
+        # After 5m TTL, transient error keeps the last good snapshot and backs off for 60s.
+        mode[0] = "err"
+        text2 = M.workers(cfg, now_ts=t0 + 301, balance_fetcher=fake_balance)
+        self.assertIn("balance ¥103.20", text2)
+        self.assertEqual(len(calls), 2)
+        M.workers(cfg, now_ts=t0 + 330, balance_fetcher=fake_balance)
+        self.assertEqual(len(calls), 2)
+
+        # Second failure backs off for 120s.
+        M.workers(cfg, now_ts=t0 + 362, balance_fetcher=fake_balance)
+        self.assertEqual(len(calls), 3)
+        M.workers(cfg, now_ts=t0 + 450, balance_fetcher=fake_balance)
+        self.assertEqual(len(calls), 3)
+
+        # HTTP 429 with Retry-After blocks even --refresh while preserving the last good snapshot.
+        mode[0] = "429"
+        M.workers(cfg, now_ts=t0 + 490, balance_fetcher=fake_balance)
+        self.assertEqual(len(calls), 4)
+        text3 = M.workers(cfg, refresh=True, now_ts=t0 + 600, balance_fetcher=fake_balance)
+        self.assertEqual(len(calls), 4)
+        self.assertIn("balance ¥103.20", text3)
+
+        # Recovery updates snapshot: USD unavailable, other currency, and negative CNY.
+        mode[0] = "usd_unavail"
+        text4 = M.workers(cfg, refresh=True, now_ts=t0 + 671, balance_fetcher=fake_balance)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual([l for l in text4.splitlines() if not l.startswith("disk:")][0].split("\t")[-1], "balance $0.00 (unavailable)")
+
+        mode[0] = "eur"
+        text5 = M.workers(cfg, refresh=True, now_ts=t0 + 672, balance_fetcher=fake_balance)
+        self.assertEqual([l for l in text5.splitlines() if not l.startswith("disk:")][0].split("\t")[-1], "balance EUR 12.50")
+
+        mode[0] = "neg"
+        text6 = M.workers(cfg, refresh=True, now_ts=t0 + 673, balance_fetcher=fake_balance)
+        self.assertEqual([l for l in text6.splitlines() if not l.startswith("disk:")][0].split("\t")[-1], "balance -¥1.25 (unavailable)")
 
 
 class Pricing(unittest.TestCase):

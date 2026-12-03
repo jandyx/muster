@@ -771,15 +771,18 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
         name: 'ayd', type: 'agy', billing: 'subscription', left_percent: left, resets_at: resetAt,
         out_until: 0, plan: 'gemini', source: 'live', credits: false, observed: Math.floor(start / 1000),
         windows: [{ label: '7d', left_percent: left, resets_at: resetAt }, { label: '5h', left_percent: 94, resets_at: resetAt }],
+        balance: null,
       },
       {
         name: 'cxd-a', type: 'codex', billing: 'subscription', left_percent: 0, resets_at: outUntil,
         out_until: outUntil, plan: 'prolite', source: 'live', credits: false, observed: Math.floor(start / 1000),
         windows: [{ label: '7d', left_percent: 0, resets_at: outUntil }],
+        balance: null,
       },
       {
         name: 'dsd', type: 'claude', billing: 'metered', left_percent: null, resets_at: 0,
         out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
+        balance: null,
       },
     ],
   })
@@ -822,6 +825,60 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
   await clock.settle()
   expect(calls.length).toBeGreaterThanOrEqual(4)
   expect(calls.at(-1)).toEqual(['python3', '/plugin/skills/muster/muster.py', 'workers', '--json'])
+  await ui.unmount()
+})
+
+test('the Quota section renders metered worker balance and colors it by threshold', async ($, on) => {
+  const start = new Date('2026-11-05T11:32:00').getTime()
+  const clock = mock.clock(on, { now: start })
+  const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: task('done') } })
+  const payload = {
+    version: 1,
+    checked_at: Math.floor(start / 1000),
+    workers: [
+      {
+        name: 'dsd', type: 'claude', billing: 'metered', left_percent: null, resets_at: 0,
+        out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
+        balance: { available: true, currency: 'CNY', total: 103.2 },
+      },
+      {
+        name: 'dsd-low', type: 'claude', billing: 'metered', left_percent: null, resets_at: 0,
+        out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
+        balance: { available: true, currency: 'USD', total: 4.5 },
+      },
+      {
+        name: 'dsd-dry', type: 'claude', billing: 'metered', left_percent: null, resets_at: 0,
+        out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
+        balance: { available: false, currency: 'CNY', total: -1.25 },
+      },
+      {
+        name: 'dsd-zero', type: 'claude', billing: 'metered', left_percent: null, resets_at: 0,
+        out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
+        balance: { available: true, currency: 'CNY', total: 0 },
+      },
+      {
+        name: 'plain', type: 'claude', billing: 'metered', left_percent: null, resets_at: 0,
+        out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
+        balance: null,
+      },
+    ],
+  }
+  await mountWith($, on, t, {
+    clock: true,
+    run: argv => (argv[2] === 'workers' ? { stdout: JSON.stringify(payload), stderr: '', exitCode: 0 } : undefined),
+  })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /metered · ¥103\.20 left/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^¥103\.20$/ }))?.props.color).toBe('success')
+  expect((await ui.find({ type: 'Text', text: /metered · \$4\.50 left/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^\$4\.50$/ }))?.props.color).toBe('warning')
+  expect((await ui.find({ type: 'Text', text: /metered · -¥1\.25 left/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^-¥1\.25$/ }))?.props.color).toBe('error')
+  expect((await ui.find({ type: 'Text', text: /metered · ¥0\.00 left/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^¥0\.00$/ }))?.props.color).toBe('error')
+  const plainRow = (await ui.findAll({ type: 'Text', text: /plain/ })).find(n => n.text.includes('metered'))
+  expect(plainRow?.text).not.toContain('left')
   await ui.unmount()
 })
 

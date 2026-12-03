@@ -26,7 +26,7 @@ Also worth a look, read-only: shell aliases that set `CODEX_HOME` (`grep -n CODE
 
 From what you found, draft workers:
 - one `codex` worker per logged-in Codex home: `{ "type": "codex", "codexHome": "<path>" }`
-- one `claude` worker per wrapper: `{ "type": "claude", "command": "<path>", "args": ["--dangerously-skip-permissions"], "billing": "metered" }` (drop the flag if the wrapper already passes it)
+- one `claude` worker per wrapper: `{ "type": "claude", "command": "<path>", "args": ["--dangerously-skip-permissions"], "billing": "metered" }` (drop the flag if the wrapper already passes it); if the wrapper targets DeepSeek and its API key sits in a file, offer `"balanceKeyFile": "<path>"` so the pane shows the remaining balance
 - a plain `claude` worker only if the user asks for one; it bills the same account this session uses
 - one `agy` worker if `agy` is found: `{ "type": "agy", "command": "<path>" }` (billing defaults to `subscription`; it must be signed in once by running `agy`; pick a model with `"args": ["--model", "<id>"]` from `agy models`)
 
