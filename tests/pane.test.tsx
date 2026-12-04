@@ -705,6 +705,15 @@ test('the session line counts every run of the session, however many', async ($,
   await ui.unmount()
 })
 
+test('a task launched into a run another session started shows, without that session\'s tasks', async ($, on) => {
+  const other = { ...task('done'), meta: task('done').meta.replace('session=S1', 'session=S2'), title: 'Their task' }
+  await mountWith($, on, tree('/h/.muster/runs', { '20261118-1000-shared': { a: other, b: { ...task('running', 'pid=0\n'), title: 'My task' } } }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /My task/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /Their task/ })).toBeFalsy()
+  await ui.unmount()
+})
+
 test('the session share rows show even when only one worker ran', async ($, on) => {
   const t = tree('/h/.muster/runs', { '20261105-1000-solo': { a: task('done', 'worker=ayd\n') } })
   t['/h/.muster/runs/20261105-1000-solo/a/usage'] = JSON.stringify({ model: 'gemini', input: 50000, cached: 36000, output: 8000, usd: null, billing: 'subscription', api_s: 100 })
@@ -1053,7 +1062,7 @@ test('each task shows the model it ran on, from meta when done and from the log 
     '20261117-1200-model': {
       fin: { ...task('done', 'model=gpt-6-astra\neffort=high\n'), title: 'Finished one' },
       live: { status: 'running\n', meta: 'worker=w1\ntype=codex\nsession=S1\nstarted=2026-11-05 11:00:00\n', title: 'Live one' },
-      noisy: { status: 'running\n', meta: 'worker=w1\ntype=codex\nsession=S2\nstarted=2026-11-05 11:00:00\n', title: 'Noisy one' },
+      noisy: { status: 'running\n', meta: 'worker=w1\ntype=codex\nsession=S1\nstarted=2026-11-05 11:00:00\n', title: 'Noisy one' },
     },
   })
   t['/h/.muster/runs/20261117-1200-model/noisy/log.txt'] =

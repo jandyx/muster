@@ -667,7 +667,6 @@ export const register: Register = on => {
     // Runs are bound to the session that dispatched them (muster.py records it).
     // Unknown session id: show everything, as before.
     let sessionId = ''
-    // shortcut: a run belongs to the session that owns its first task's meta, so a task another session launched into it is not reminded there; upgrade if sessions start sharing runs.
     const isMine = (run: Run) => !sessionId || run.tasks.some(t => t.session === sessionId)
 
     const readText = (path: string) => $.fs.read(path).then(t => (typeof t === 'string' ? t : ''), () => '')
@@ -831,21 +830,25 @@ export const register: Register = on => {
       return tasks.filter((t): t is Task => t !== null)
     }
 
-    // A run's session never changes, so its owner is read once per run and kept.
-    const ownerOf = new Map<string, string>()
-    const runOwner = async (name: string) => {
-      const cached = ownerOf.get(name)
-      if (cached !== undefined) return cached
-      const dirs = (await $.fs.list(`${root}/${name}`).catch(() => [])).filter(d => d.kind === 'dir').map(d => d.name).sort()
-      // The runner makes a task dir before it writes meta; cache only once a meta has been read.
-      for (const dir of dirs) {
-        const meta = await readText(`${root}/${name}/${dir}/meta`)
-        if (!meta) continue
-        const owner = /^session=(.*)$/m.exec(meta)?.[1] ?? ''
-        ownerOf.set(name, owner)
-        return owner
+    // Any session may launch a task into any run, so a run belongs to every session that owns one of its tasks.
+    // A task's session never changes: each task dir's meta is read once and kept.
+    const sessionOf = new Map<string, string>()
+    const runSessions = async (name: string) => {
+      const dirs = (await $.fs.list(`${root}/${name}`).catch(() => [])).filter(d => d.kind === 'dir')
+      const out = new Set<string>()
+      for (const d of dirs) {
+        const key = `${name}/${d.name}`
+        let owner = sessionOf.get(key)
+        if (owner === undefined) {
+          // The runner makes a task dir before it writes meta; cache only once a meta has been read.
+          const meta = await readText(`${root}/${key}/meta`)
+          if (!meta) continue
+          owner = /^session=(.*)$/m.exec(meta)?.[1] ?? ''
+          sessionOf.set(key, owner)
+        }
+        out.add(owner)
       }
-      return ''
+      return out
     }
     // The pane keeps every run of this session: the session line on top sums them all.
     const loadRuns = async (): Promise<Run[]> => {
@@ -853,7 +856,7 @@ export const register: Register = on => {
       const names = (await $.fs.list(root)).filter(r => r.kind === 'dir').map(r => r.name).sort().reverse()
       const mine: string[] = []
       for (const name of names) {
-        if (!sessionId || (await runOwner(name)) === sessionId) mine.push(name)
+        if (!sessionId || (await runSessions(name)).has(sessionId)) mine.push(name)
       }
       return Promise.all(mine.reverse().map(async name => ({ name, tasks: await loadTasks(name).catch(() => []) })))
     }
@@ -919,7 +922,10 @@ export const register: Register = on => {
     const poll = async () => {
       // Re-read each poll: /clear and resume move the session to a new id.
       sessionId = await $.session.id().catch(() => '')
-      const all = (await loadRuns().catch(() => [] as Run[])).filter(isMine)
+      // A run another session also launched into shows only this session's tasks.
+      const all = (await loadRuns().catch(() => [] as Run[]))
+        .map(r => (sessionId ? { ...r, tasks: r.tasks.filter(t => t.session === sessionId) } : r))
+        .filter(isMine)
       const shown = [...all].reverse()
       await update($, runsAtom, () => shown)
       const settled = all.flatMap(r => r.tasks).filter(isFinished).length
