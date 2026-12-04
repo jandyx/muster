@@ -841,6 +841,17 @@ class Queue(unittest.TestCase):
         self.assertIn("w not in `routing`", status)
         self.assertEqual(M.run(self.cfg, "v", str(self.task("B")), str(self.d)), 0)
 
+    def test_a_low_disk_holds_the_task_queued(self):
+        self.cfg["minFreeGB"] = 1e12
+        self.cfg_path.write_text(json.dumps(self.cfg))
+        t = self.task("A")
+        p = self.launch(t)
+        self.wait_status(t, "queued, waiting for disk:")
+        self.assertIn("needs 1e+12G", (t / "status").read_text())
+        self.assertEqual(M.cancel(str(t), "test"), 0)
+        p.wait(timeout=20)
+        self.assertIn("minFreeGB: -1", "\n".join(M.doctor({"workers": {}, "minFreeGB": -1})))
+
     def test_cancel_stops_a_queued_task(self):
         self.task("B", "running", f"worker=w\npid={os.getpid()}\nstarted=2026-11-05 10:00:00\n")
         t = self.task("A")

@@ -136,6 +136,7 @@ Install and configure Muster (https://github.com/jandyx/muster) for me:
   "only":  { "codex-work": ["~/workspace/work-*"] },   // this worker refuses any other repo
   "caps":  { "codex": 3, "claude": 5, "agy": 3 },     // tasks at once per worker (by type or by name)
   "slots": 3,                                          // reusable worktree slots per repo (default 3)
+  "minFreeGB": 10,                                     // hold tasks queued while the cwd's disk has less free (0: off)
   "tiers": {                                         // optional: one setting per task, cheapest that suffices
     "low":      { "prefer": ["deepseek"], "args": { "codex": ["-c", "model_reasoning_effort=\"medium\""] } },
     "standard": { "args": { "codex": ["-c", "model_reasoning_effort=\"high\""] } },
@@ -178,6 +179,7 @@ Claude picks each task's tier; the runner applies `prefer` and `args`. `stats` s
 | `role` | puts a worker whose role fits the task first in that task's list; a fallback-only worker last | only its shape (`doctor`) |
 | `only` | never plans a fenced worker elsewhere | refuses a task that lists it outside its globs (exit 3) |
 | `caps` | passes each task its whole worker list | queues while every listed worker is full, starts on the first to free a slot (priority, then launch order); counts live processes only |
+| `minFreeGB` | nothing | keeps a task queued (`waiting for disk`) while the volume holding its cwd has less free space than this (default 10, 0 turns it off); starts it once space frees |
 | `slots` | runs `muster.py worktree <repo> <task-id>` for parallel writers (falling back to a one-off worktree on exit 4) | picks the lowest free slot `<repo>-muster-<n>` (up to `slots`, default 3) or creates the next one, switches it to `muster/<task-id>` keeping ignored build output, and writes a 30-minute lease under `<runsDir>/.slots/` |
 | `tiers` | picks each task's tier by its `when` (the matching `routing` entry's first) or the skill's default rule, and passes `--tier` | moves `prefer` workers to the front of the task's list (after the `only` and `routing` checks), so they win when several have a free slot; appends the tier's `args` after the worker's own |
 | `preamble` | adds the lines to every prompt, then the first matching `routing` entry's `preamble` | only its shape (`doctor`) |

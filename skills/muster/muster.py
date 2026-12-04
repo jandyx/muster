@@ -1220,6 +1220,7 @@ def write_usage(task, cfg):
 # ---------- guards ----------
 
 DEFAULT_CAPS = {"codex": 3, "claude": 5, "agy": 3}
+DEFAULT_MIN_FREE_GB = 10
 TYPES = ("codex", "claude", "agy")
 STREAM_TYPES = ("claude", "agy")  # workers that write stream.jsonl
 
@@ -1591,7 +1592,7 @@ def detect():
             "config_exists": os.path.isfile(CONFIG)}
 
 
-KEYS = {"": {"runsDir", "ledger", "events", "slots", "workers", "routing", "only", "caps", "tiers", "preamble"},
+KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "workers", "routing", "only", "caps", "tiers", "preamble"},
         "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile", "contextWindow"},
         "route": {"match", "workers", "preamble", "tiers"}}
 
@@ -1619,6 +1620,9 @@ def doctor(cfg):
     events_ok = "events" not in cfg or (isinstance(cfg["events"], str) and bool(cfg["events"].strip()))
     if not events_ok:
         probs.append("events: expected a path string")
+    if "minFreeGB" in cfg and (isinstance(cfg["minFreeGB"], bool) or not isinstance(cfg["minFreeGB"], (int, float))
+                               or cfg["minFreeGB"] < 0):
+        probs.append(f"minFreeGB: {cfg['minFreeGB']!r}, expected a number of at least 0 (0 turns the check off)")
     if "slots" in cfg:
         v = cfg["slots"]
         if not isinstance(v, int) or isinstance(v, bool) or v < 1:
@@ -3569,10 +3573,26 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
     shown, name, last_wait, skipped_seen = "queued", None, None, set()
     cache = refresh_quota_cache(cfg, runs, names)
     cache_refreshed = time.monotonic()
+    min_free = cfg.get("minFreeGB", DEFAULT_MIN_FREE_GB)
     while name is None:
         if time.monotonic() - cache_refreshed >= QUOTA_CACHE_TTL:
             cache = refresh_quota_cache(cfg, runs, names)
             cache_refreshed = time.monotonic()
+        # A worker started on a nearly full disk fails with ENOSPC midway and can break the others; hold it queued.
+        try:
+            free = free_gb(cwd)
+        except OSError:
+            free = min_free
+        if free < min_free:
+            status = f"queued, waiting for disk: {free:.1f}G free on {mount_of(cwd)}, needs {min_free:g}G (minFreeGB)"
+            if last_wait != "disk":
+                log_event(task, "waiting", cfg=cfg, reason="disk", workers=list(names))
+                last_wait = "disk"
+            if status != shown:
+                write_status(task, status)
+                shown = status
+            time.sleep(QUEUE_POLL_S)
+            continue
         # The lock makes count-then-claim atomic, so queued tasks cannot all slip under a cap at once.
         with open(os.path.join(runs, ".lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
