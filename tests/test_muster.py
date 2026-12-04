@@ -823,16 +823,23 @@ class Queue(unittest.TestCase):
                         runner.kill()
                         runner.wait()
 
-    def test_fenced_workers_drop_out_of_the_list(self):
+    def test_a_fenced_worker_in_the_list_refuses_the_task(self):
         self.cfg["workers"]["v"] = dict(self.cfg["workers"]["w"])
         self.cfg["only"] = {"w": ["/nowhere/*"]}
         t = self.task("A")
-        self.assertEqual(M.run(self.cfg, "w,v", str(t), str(self.d)), 0)
-        self.assertEqual(M.read_meta(str(t))["worker"], "v")
-        self.cfg["only"]["v"] = ["/nowhere/*"]
-        t2 = self.task("B")
-        self.assertEqual(M.run(self.cfg, "w,v", str(t2), str(self.d)), 3)
-        self.assertTrue((t2 / "status").read_text().startswith("failed: refused"))
+        self.assertEqual(M.run(self.cfg, "w,v", str(t), str(self.d)), 3)
+        self.assertTrue((t / "status").read_text().startswith("failed: refused"))
+        self.assertEqual(M.run(self.cfg, "v", str(self.task("B")), str(self.d)), 0)
+
+    def test_a_worker_outside_the_matching_route_refuses_the_task(self):
+        self.cfg["workers"]["v"] = dict(self.cfg["workers"]["w"])
+        self.cfg["routing"] = [{"match": "/nowhere/*", "workers": ["w", "v"]}, {"match": "*", "workers": ["v"]}]
+        t = self.task("A")
+        self.assertEqual(M.run(self.cfg, "v,w", str(t), str(self.d)), 3)
+        status = (t / "status").read_text()
+        self.assertTrue(status.startswith("failed: refused"))
+        self.assertIn("w not in `routing`", status)
+        self.assertEqual(M.run(self.cfg, "v", str(self.task("B")), str(self.d)), 0)
 
     def test_cancel_stops_a_queued_task(self):
         self.task("B", "running", f"worker=w\npid={os.getpid()}\nstarted=2026-11-05 10:00:00\n")
@@ -2325,8 +2332,7 @@ class TaskTier(unittest.TestCase):
 
             cfg["only"] = {"b": ["/nowhere/*"]}
             fenced = make_task(d, run="third")
-            self.assertEqual(M.run(cfg, "a,b", str(fenced), d, tier="low"), 0)
-            self.assertEqual(M.read_meta(str(fenced))["workers"], "a")  # prefer cannot un-fence b
+            self.assertEqual(M.run(cfg, "a,b", str(fenced), d, tier="low"), 3)  # prefer cannot un-fence b
 
     def test_a_bad_or_unconfigured_tier_exits_before_writing_meta(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3905,14 +3911,6 @@ class Events(unittest.TestCase):
             self.assertEqual(set(r_rows[0]), {"ts", "task", "event", "reason", "code"})
             self.assertEqual(r_rows[0]["code"], 3)
             self.assertIn("only", r_rows[0]["reason"])
-
-            # partial only fencing skips fenced worker with reason "only"
-            cfg_partial = {**cfg, "workers": {**cfg["workers"], "v": {"type": "claude", "command": ok}},
-                           "only": {"w": [os.path.join(d, "allowed")]}}
-            p_task = self.mk_task(runs, "run", "partial-only")
-            self.assertEqual(M.run(cfg_partial, "w,v", str(p_task), d), 0)
-            p_skips = [r for r in self.read_events(events, "run/partial-only") if r["event"] == "skipped"]
-            self.assertEqual([(r["worker"], r["reason"]) for r in p_skips], [("w", "only")])
 
             # lost
             l_task = self.mk_task(runs, "run", "gone", status="running",

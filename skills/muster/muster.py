@@ -1224,14 +1224,24 @@ TYPES = ("codex", "claude", "agy")
 STREAM_TYPES = ("claude", "agy")  # workers that write stream.jsonl
 
 
-def allowed_here(cfg, name, cwd):
-    # `only`: a fenced worker runs only where one of its globs matches the cwd (as given or resolved).
-    globs = (cfg.get("only") or {}).get(name)
-    if not globs:
-        return True
+def _cwd_matches(cwd, globs):
     paths = {os.path.abspath(cwd), os.path.realpath(cwd)}
     pats = [os.path.abspath(expand(g)) for g in globs]
     return any(fnmatch.fnmatch(p, pat) or fnmatch.fnmatch(p, pat + "/*") for p in paths for pat in pats)
+
+
+def allowed_here(cfg, name, cwd):
+    # `only`: a fenced worker runs only where one of its globs matches the cwd (as given or resolved).
+    globs = (cfg.get("only") or {}).get(name)
+    return not globs or _cwd_matches(cwd, globs)
+
+
+def route_workers(cfg, cwd):
+    """The first `routing` entry matching the cwd gives the workers a task there may use; None when no entry matches."""
+    for r in cfg.get("routing") or []:
+        if isinstance(r, dict) and isinstance(r.get("match"), str) and (r["match"] == "*" or _cwd_matches(cwd, [r["match"]])):
+            return r.get("workers") or []
+    return None
 
 
 def pid_alive(pid):
@@ -3460,11 +3470,15 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         if not os.path.isdir(os.path.join(os.path.dirname(task), dep)):
             sys.exit(f"muster: --after {dep}: no task {dep} next to {task}")
     retried = retry_ref(task, retry_of) if retry_of else ""
+    # Refuse, not filter: a silently dropped worker hides the caller's routing mistake.
     fenced = [n for n in names if not allowed_here(cfg, n, cwd)]
-    names = [n for n in names if n not in fenced]
-    if not names:
+    if fenced:
         limits = "; ".join(f"{n} to {cfg['only'][n]}" for n in fenced)
         return refuse(task, f"`only` limits {limits}; {cwd} is outside", 3, cfg=cfg)
+    route = route_workers(cfg, cwd)
+    off = [n for n in names if route is not None and n not in route]
+    if off:
+        return refuse(task, f"{', '.join(off)} not in `routing` for {cwd}; pick from {', '.join(route)}", 3, cfg=cfg)
     if t:
         # `prefer` moves listed workers to the front, after the fence; a stable sort adds nothing and keeps order.
         prefer = t.get("prefer") or []
@@ -3520,7 +3534,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         sys.stdin = open(0, "r", closefd=False)
         sys.stdout = open(1, "w", closefd=False)
         sys.stderr = open(2, "w", closefd=False)
-        rc = _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready, fenced)
+        rc = _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready)
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
         if isinstance(e.code, str):
@@ -3539,7 +3553,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         os._exit(rc)
 
 
-def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready, fenced=()):
+def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready):
     # `worker` and `type` are written when the task starts; until then `workers` lists where it may go.
     with open(os.path.join(task, "meta"), "w") as f:
         f.write(f"workers={','.join(names)}\ncwd={cwd}\nsession={os.environ.get('CLAUDE_CODE_SESSION_ID', '')}\n"
@@ -3550,8 +3564,6 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
     write_status(task, "queued")
     log_event(task, "queued", cfg=cfg, workers=list(names), after=list(after), priority=priority,
               tier=tier or None, retry_of=retried or None, cwd=cwd)
-    for n in dict.fromkeys(fenced):
-        log_event(task, "skipped", cfg=cfg, worker=n, reason="only")
     on_stop(task, cfg=cfg)
     close_ready()
     shown, name, last_wait, skipped_seen = "queued", None, None, set()

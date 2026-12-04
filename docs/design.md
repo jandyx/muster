@@ -23,7 +23,7 @@ flowchart LR
         escalate["when to escalate a tier"]
     end
     subgraph runner["muster.py: enforced"]
-        only["only: refuses fenced repos (exit 3)"]
+        only["only, routing: refuse off-route or fenced workers (exit 3)"]
         caps["caps: queues over the limit"]
         tierapply["tier prefer and args"]
         check["--check: fails the task"]

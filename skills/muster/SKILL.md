@@ -15,11 +15,11 @@ Read `~/.muster/config.json` (or `MUSTER_CONFIG`) at the start of every run. Bef
 
 - `workers.<name>.role`: optional, one sentence on the work that worker takes ("main implementer", "code review and fix loops", "fallback only"). When planning, put a worker whose role fits the task first in that task's list, within `routing` and `only`; a fallback-only worker goes last.
 - `workers.<name>.type`: `codex` (`codex exec` with its `codexHome`) `claude` (a Claude Code compatible command run with `-p`) or `agy` (the Antigravity CLI, Gemini; the prompt goes in as an argument).
-- `routing`: `{ match, workers, preamble? }` list. The first `match` glob (`~` allowed) that fits the cwd gives its workers, first choice first; `*` is the fallback.
-- `only.<worker>`: the only globs that worker may work in; never route elsewhere, not even as a quota fallback. The runner refuses outside them (exit 3).
+- `routing`: `{ match, workers, preamble? }` list. The first `match` glob (`~` allowed) that fits the cwd gives its workers, first choice first; `*` is the fallback. The runner refuses a task listing any worker outside that entry (exit 3): a worker the user wants there goes into the config first.
+- `only.<worker>`: the only globs that worker may work in; never route elsewhere, not even as a quota fallback. The runner refuses a task that lists it outside them (exit 3); it does not drop it for you.
 - `caps.<worker>` or `caps.<type>`: tasks at once per worker (default codex 3, claude 5, agy 3). The runner queues over the cap.
 - `slots`: reusable worktree slots per repo (default 3) for `muster.py worktree`.
-- `tiers.<low|standard|high>`: optional. `prefer` lists workers moved to the front of a task's worker list (after `only` has filtered it), so they win when several have a free slot; a busy preferred worker does not hold the task back; `args` maps a worker name or type to extra CLI arguments, passed after the worker's own `args`, with a worker name winning over its type; `when` describes which tasks get the tier. A `routing` entry may set `tiers.<name>.when` for its repos. Give a task one with `--tier`.
+- `tiers.<low|standard|high>`: optional. `prefer` lists workers moved to the front of a task's worker list (after the `only` and `routing` checks), so they win when several have a free slot; a busy preferred worker does not hold the task back; `args` maps a worker name or type to extra CLI arguments, passed after the worker's own `args`, with a worker name winning over its type; `when` describes which tasks get the tier. A `routing` entry may set `tiers.<name>.when` for its repos. Give a task one with `--tier`.
 - `preamble` and the matching `routing` entry's `preamble`: lines added to every prompt's rules block.
 - The user's explicit choice always wins over the config.
 

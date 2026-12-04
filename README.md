@@ -174,12 +174,12 @@ Claude picks each task's tier; the runner applies `prefer` and `args`. `stats` s
 
 | Setting | Claude, when planning | `muster.py`, when launching |
 |---|---|---|
-| `routing` | picks workers in that order, falls back on quota errors | not checked |
+| `routing` | picks workers in that order, falls back on quota errors | refuses a worker outside the matching entry's list (exit 3) |
 | `role` | puts a worker whose role fits the task first in that task's list; a fallback-only worker last | only its shape (`doctor`) |
-| `only` | never plans a fenced worker elsewhere | refuses outside its globs (exit 3) |
+| `only` | never plans a fenced worker elsewhere | refuses a task that lists it outside its globs (exit 3) |
 | `caps` | passes each task its whole worker list | queues while every listed worker is full, starts on the first to free a slot (priority, then launch order); counts live processes only |
 | `slots` | runs `muster.py worktree <repo> <task-id>` for parallel writers (falling back to a one-off worktree on exit 4) | picks the lowest free slot `<repo>-muster-<n>` (up to `slots`, default 3) or creates the next one, switches it to `muster/<task-id>` keeping ignored build output, and writes a 30-minute lease under `<runsDir>/.slots/` |
-| `tiers` | picks each task's tier by its `when` (the matching `routing` entry's first) or the skill's default rule, and passes `--tier` | moves `prefer` workers to the front of the task's list (after `only` has filtered it), so they win when several have a free slot; appends the tier's `args` after the worker's own |
+| `tiers` | picks each task's tier by its `when` (the matching `routing` entry's first) or the skill's default rule, and passes `--tier` | moves `prefer` workers to the front of the task's list (after the `only` and `routing` checks), so they win when several have a free slot; appends the tier's `args` after the worker's own |
 | `preamble` | adds the lines to every prompt, then the first matching `routing` entry's `preamble` | only its shape (`doctor`) |
 | `--check` | writes a done check for each task and passes it | runs it after the worker, one at a time per `runsDir`; a failing check fails the task |
 
@@ -198,8 +198,8 @@ Your words in the conversation win over the config ("run this on deepseek", "mak
 | Step | Rule | Who |
 |---|---|---|
 | Config file | `MUSTER_CONFIG` if set, else `~/.muster/config.json` | both |
-| Candidate workers | the workers you name; otherwise the **first** `routing` entry whose `match` fits the cwd, so put narrow globs (`~/work/app-ios*`) above broad ones (`~/work/app-*`) and `*` last | Claude |
-| Fences | `only` removes workers fenced away from the cwd, even ones you named; none left is a refusal (exit 3) | runner |
+| Candidate workers | the **first** `routing` entry whose `match` fits the cwd, so put narrow globs (`~/work/app-ios*`) above broad ones (`~/work/app-*`) and `*` last; to use another worker there, add it to that entry | Claude |
+| Fences | a listed worker outside the matching `routing` entry, or fenced away from the cwd by `only`, refuses the whole task (exit 3), even when you named it; no `routing` entry matching means no route check | runner |
 | Tier | the tier you name; otherwise the matching `routing` entry's `tiers.<name>.when`, then `tiers.<name>.when`, then the skill's default rule | Claude |
 | Order | the tier's `prefer` moves listed workers to the front; it never adds a worker | runner |
 | Start | the first listed worker under its cap takes the task; `caps.<name>` wins over `caps.<type>`, default 3 for `codex` and `agy` and 5 for `claude`; on a full worker, higher `--priority` starts first, then launch order | runner |
@@ -304,7 +304,7 @@ Yes. Configure only `claude` workers (Claude Code on another backend, or any CLI
 <details>
 <summary><b>Why is a task "failed: refused"?</b></summary>
 
-The runner stopped it before it started: exit 3 means every worker it was given is fenced away from that repo (`only`). A worker at its parallel cap (`caps`) does not refuse; the task shows `queued` until a slot frees.
+The runner stopped it before it started: exit 3 means a worker it was given is fenced away from that repo (`only`) or not in the `routing` entry matching it; `status` names which. A worker at its parallel cap (`caps`) does not refuse; the task shows `queued` until a slot frees.
 
 </details>
 

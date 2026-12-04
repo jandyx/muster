@@ -100,8 +100,8 @@ flowchart TB
     plan["Claude plans a task"] --> tier{"tiers in config?"}
     tier -- no --> list
     tier -- yes --> pick["pick low / standard / high<br/>(routing when, tiers when, or the skill's rubric)"]
-    pick --> list["workers from routing<br/>(user's choice wins)"]
-    list --> fence["only: drop fenced workers<br/>none left → refused, exit 3"]
+    pick --> list["workers from routing"]
+    list --> fence["any worker off the route or fenced by only<br/>→ refused, exit 3"]
     fence --> prefer["tier prefer: move to front"]
     prefer --> queue["queue: first listed worker<br/>under its cap takes it"]
     queue --> run["run with worker args + tier args"]
