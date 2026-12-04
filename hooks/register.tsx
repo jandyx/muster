@@ -922,9 +922,9 @@ export const register: Register = on => {
     const poll = async () => {
       // Re-read each poll: /clear and resume move the session to a new id.
       sessionId = await $.session.id().catch(() => '')
-      // A run another session also launched into shows only this session's tasks.
+      // A run another session also launched into shows only this session's tasks, and ones whose meta is not written yet.
       const all = (await loadRuns().catch(() => [] as Run[]))
-        .map(r => (sessionId ? { ...r, tasks: r.tasks.filter(t => t.session === sessionId) } : r))
+        .map(r => (sessionId ? { ...r, tasks: r.tasks.filter(t => t.session === sessionId || t.session === '') } : r))
         .filter(isMine)
       const shown = [...all].reverse()
       await update($, runsAtom, () => shown)
