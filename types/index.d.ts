@@ -36,11 +36,12 @@ export type Task = {
   // What a running task does once its worker has exited (the done check, saving results), and since when; else ''.
   phase: string
   phaseMs: number
-  // decision.md while it waits for the user (no `Decided:` line yet); else null.
+  // decision.md, open while `decided` is ''; else null.
   decision: Decision | null
 }
 // A question Claude hands the user, from decision.md, in the user's language.
-export type Decision = { question: string; context: string; options: string[]; recommend: string }
+// `decided` is the `Decided:` line's value once answered, else ''.
+export type Decision = { question: string; context: string; options: string[]; recommend: string; decided: string }
 export type TaskCtx = { now: number; peak: number; window: number | null }
 export type Usage = {
   model: string

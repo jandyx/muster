@@ -8,7 +8,7 @@ const TITLE = 'Muster'
 const POLL_MS = 5000
 
 // Change a tag when its value's fields change, so a reload declines old values.
-const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-18' })
+const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-19' })
 const STATS_TABLES = ['Repos', 'Workers', 'Models'] as const
 const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shape: 'stats-5' })
 // The session's own subagents (`$.agent.list()`), refreshed every poll. They are not Muster runs: no worker,
@@ -149,17 +149,18 @@ const retriedAttempts = (tasks: Task[], attempts: Lineage) => tasks.filter(t => 
 // Something in the run still runs, or its newest work waits for a review or fixes.
 const isOpen = (run: Run, attempts: Lineage) => run.tasks.some(t => isActive(t) || (attempts.latest.has(t) && needsAttention(t)))
 // decision.md, written by Claude when only the user can decide: `Question:`, `Context:` (may run on several
-// lines), `Options:` with one `- ` or `1. ` line each, `Recommend:`. A `Decided:` line closes it.
+// lines), `Options:` with one `- ` or `1. ` line each, `Recommend:`. A `Decided:` line closes it; the pane keeps it as history.
 const parseDecision = (text: string): Decision | null => {
-  if (text.trim() === '' || /^\W*Decided\W*:/im.test(text)) return null
-  const d: Decision = { question: '', context: '', options: [], recommend: '' }
+  if (text.trim() === '') return null
+  const d: Decision = { question: '', context: '', options: [], recommend: '', decided: '' }
   let field = ''
   for (const raw of text.split('\n')) {
     const line = raw.trim()
-    const head = /^\W*(Question|Context|Options|Recommend)\W*:\s*(.*)$/i.exec(line)
+    const head = /^\W*(Question|Context|Options|Recommend|Decided)\W*:\s*(.*)$/i.exec(line)
     if (head) {
       field = head[1]!.toLowerCase()
-      if (field !== 'options') d[field as 'question' | 'context' | 'recommend'] = head[2]!
+      if (field === 'decided') d.decided = head[2]! || '?'
+      else if (field !== 'options') d[field as 'question' | 'context' | 'recommend'] = head[2]!
       continue
     }
     if (line === '') continue
@@ -176,10 +177,14 @@ type InboxItem = { key: string; task: Task; decision: Decision }
 // Items the user hid (Hide) stay out, by the same id the sent record uses.
 const itemId = (i: InboxItem) => `${i.key}|${i.decision.question}`
 const HIDDEN = 'hidden'
-const inboxOf = (runs: Run[], attempts: Lineage, sent: Record<string, string>): InboxItem[] =>
+const decisionsOf = (runs: Run[], sent: Record<string, string>): InboxItem[] =>
   runs
-    .flatMap(r => r.tasks.filter(t => attempts.latest.has(t)).flatMap(t => (t.decision ? [{ key: `${r.name}/${t.id}`, task: t, decision: t.decision }] : [])))
+    .flatMap(r => r.tasks.flatMap(t => (t.decision ? [{ key: `${r.name}/${t.id}`, task: t, decision: t.decision }] : [])))
     .filter(i => sent[itemId(i)] !== HIDDEN)
+const inboxOf = (runs: Run[], attempts: Lineage, sent: Record<string, string>): InboxItem[] =>
+  decisionsOf(runs, sent).filter(i => i.decision.decided === '' && attempts.latest.has(i.task))
+// Answered questions, from every attempt: a rerun does not erase what the user chose.
+const decidedOf = (runs: Run[], sent: Record<string, string>) => decisionsOf(runs, sent).filter(i => i.decision.decided !== '')
 // Pane sections inside a run, in display order; a task falls into the first whose test it passes.
 const SECTIONS: [string, string | undefined, (t: Task) => boolean][] = [
   ['Running', 'yellow', isRunning],
@@ -479,16 +484,30 @@ const cells = (ch: string) => {
 const NO_LINE_START = '\u3002\uff0c\u3001\uff1b\uff1a\uff01\uff1f\uff09\u300d\u300f\u300b\u3011,.;:!?)'
 const width = (text: string) => [...text].reduce((a, c) => a + cells(c), 0)
 // Button labels for a decision's options: each choice's name, the text before a full-width colon or a `: ` (so 12:30 and URLs stay
-// whole), when it is short; else "Option N". Names that repeat, or a row wider than `cols`, number every button.
+// whole), when it fits one row; else "Option N". Names that repeat number every button.
 const choiceNames = (options: string[], cols: number) => {
   const numbered = options.map((_, i) => `Option ${i + 1}`)
   const names = options.map((o, i) => {
     const name = o.split(/\uff1a|:\s/)[0]!.trim()
-    return name !== o.trim() && name !== '' && width(name) <= 24 ? name : numbered[i]!
+    return name !== o.trim() && name !== '' && width(name) + 8 <= cols ? name : numbered[i]!
   })
-  // The row: a 4-cell lead, each button as "[ label ]", Other… and Hide, two cells between them.
-  const row = 4 + names.reduce((a, n) => a + width(n) + 4, 0) + 10 + 8 + 2 * (names.length + 2)
-  return new Set(names).size < names.length || row > cols ? numbered : names
+  return new Set(names).size < names.length ? numbered : names
+}
+// Packs buttons, each drawn as "[ label ]", into rows of `cols` cells after a 4-cell lead, two cells between them.
+const buttonRows = <T,>(items: T[], label: (t: T) => string, cols: number) => {
+  const rows: T[][] = []
+  let used = cols
+  for (const it of items) {
+    const w = width(label(it)) + 4
+    if (rows.length === 0 || used + 2 + w > cols) {
+      rows.push([it])
+      used = 4 + w
+    } else {
+      rows.at(-1)!.push(it)
+      used += 2 + w
+    }
+  }
+  return rows
 }
 // Splits text into lines of `width` cells, breaking at the last space when there is one; past `max` lines it
 // keeps `max` and ends the last with "…".
@@ -1346,10 +1365,14 @@ export const register: Register = on => {
     const isFolded = (run: Run) => folds[run.name] ?? !isOpen(run, attempts)
     const isAgentsFolded = folds.agents ?? !agents.some(isAgentActive)
     const isFinishedAgentsFolded = folds['agents/finished'] ?? true
+    const isInboxFolded = folds.inbox ?? false
+    const isDecidedFolded = folds['inbox/decided'] ?? true
     const finishedAgents = agents.filter(isAgentFinished)
     const keys = [
       ...runs.flatMap(r => [r.name, ...SECTIONS.map(([label]) => `${r.name}/${label}`)]),
       ...(agents.length > 0 ? ['agents', 'agents/finished'] : []),
+      'inbox',
+      'inbox/decided',
     ]
     const setAll = (folded: boolean) => () => void update($, foldsAtom, old => ({ ...old, ...Object.fromEntries(keys.map(k => [k, folded])) }))
     const toggle = (run: Run) => () => void update($, foldsAtom, old => ({ ...old, [run.name]: !isFolded(run) }))
@@ -1431,6 +1454,7 @@ export const register: Register = on => {
     // fills the prompt box for the user's own answer.
     const sent = await read($, sentAtom)
     const inbox = inboxOf(runs, attempts, sent)
+    const decided = decidedOf(runs, sent)
     const record = (id: string, label: string | undefined) =>
       update($, sentAtom, old => Object.fromEntries([...Object.entries(old).filter(([k]) => k !== id), ...(label === undefined ? [] : [[id, label]])].slice(-50)))
     // Marked before sending: submit resolves only once the prompt has gone through every UserPromptSubmit hook, which
@@ -1458,26 +1482,41 @@ export const register: Register = on => {
       const after = (n: string) => ` (Append "Decided: ${n}" to that task's decision.md in the muster runsDir, then carry it out as step 6 of the muster skill says. The pane wrote this message in English; reply in the language of my own earlier messages.)`
       return (
         <Box flexDirection="column" marginTop={1}>
-          <Text bold color="warning">{'  '}⚖️ {d.question}</Text>
+          <Text bold color="warning">{'  '}{d.question}</Text>
           {lines(d.context, 4)}
           {d.options.map((o, i) => wrapCells(`${i + 1}. ${o}`, detailWidth - 1, 2).map((line, j) => <Text>{'     '}{j === 0 ? '' : '   '}{line}</Text>))}
           {d.recommend !== '' && lines(`→ ${d.recommend}`, 2)}
           {said !== undefined ? (
             <Text color="success">{'     '}✓ sent: {said} · waiting for Claude</Text>
           ) : (
-            <Box flexDirection="row" gap={2}>
-              <Text>{'    '}</Text>
-              {d.options.map((o, i) => (
-                <Button key={`decide:${key}:${i + 1}`} onPress={choose(id, names[i]!, `${ask}: option ${i + 1}, ${o}.${after(`option ${i + 1}`)}`)}>{names[i]}</Button>
-              ))}
-              <Button key={`other:${key}`} onPress={fill(`${ask}: `)}>Other…</Button>
-              <Button key={`hide:${key}`} onPress={() => void record(id, HIDDEN)}>Hide</Button>
-            </Box>
+            buttonRows(
+              [
+                ...d.options.map((o, i) => (
+                  <Button key={`decide:${key}:${i + 1}`} onPress={choose(id, names[i]!, `${ask}: option ${i + 1}, ${o}.${after(`option ${i + 1}`)}`)}>{names[i]}</Button>
+                )),
+                <Button key={`other:${key}`} onPress={fill(`${ask}: `)}>Other…</Button>,
+                <Button key={`hide:${key}`} onPress={() => void record(id, HIDDEN)}>Hide</Button>,
+              ].map((b, i) => [b, i < names.length ? names[i]! : i === names.length ? 'Other…' : 'Hide'] as const),
+              ([, label]) => label,
+              detailWidth - 1,
+            ).map(row => (
+              <Box flexDirection="row" gap={2}>
+                <Text>{'    '}</Text>
+                {row.map(([b]) => b)}
+              </Box>
+            ))
           )}
           <Text dimColor>{'     '}{key}{branchNote(t)}</Text>
         </Box>
       )
     }
+    // An answered question: what was asked and what the user chose (the button's name, else the Decided line).
+    const DecidedRow = (item: InboxItem) => (
+      <Box flexDirection="column" marginTop={1}>
+        <Text dimColor>{'    '}{item.decision.question}</Text>
+        <Text>{'     '}<Text color="success">✓ {sent[itemId(item)] ?? item.decision.decided}</Text><Text dimColor> · {item.key}</Text></Text>
+      </Box>
+    )
     // Subagent rows: running first, then waiting; finished ones sit under their own fold.
     const agentRows = (list: Agent[]) =>
       [...list]
@@ -1514,10 +1553,20 @@ export const register: Register = on => {
         <Text> </Text>
         {WorkersHeader()}
         {runs.length > 0 && SessionHeader()}
-        {inbox.length > 0 && (
+        {(inbox.length > 0 || decided.length > 0) && (
           <Box flexDirection="column" marginBottom={1}>
-            <Text bold>⚖️ To decide · {inbox.length}</Text>
-            {inbox.map(InboxRow)}
+            <Button key="inbox" plain onPress={() => void update($, foldsAtom, old => ({ ...old, inbox: !isInboxFolded }))}>
+              {isInboxFolded ? '▸' : '▾'} <Text bold>⚖️ To decide · {inbox.length}</Text>
+            </Button>
+            {!isInboxFolded && inbox.map(InboxRow)}
+            {!isInboxFolded && decided.length > 0 && (
+              <Box marginTop={1}>
+                <Button key="inbox/decided" plain onPress={() => void update($, foldsAtom, old => ({ ...old, 'inbox/decided': !isDecidedFolded }))}>
+                  <Text dimColor>{'  '}{isDecidedFolded ? '▸' : '▾'} Decided · {decided.length}</Text>
+                </Button>
+              </Box>
+            )}
+            {!isInboxFolded && !isDecidedFolded && decided.map(DecidedRow)}
           </Box>
         )}
         {agents.length > 0 && (

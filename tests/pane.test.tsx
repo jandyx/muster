@@ -1193,7 +1193,9 @@ test('the inbox shows a decision with its options, reviewed work stays out of it
   await mountWith($, on, inboxTree())
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: 120 } })
   expect((await ui.find({ type: 'Text', text: /To decide/ }))?.text).toMatch(/⚖️ To decide · 1/)
-  expect((await ui.find({ type: 'Text', text: /⚖️ Which/ }))?.text).toMatch(/⚖️ Which name should the section key use\?/)
+  // The section header carries the scale; each question does not repeat it.
+  expect((await ui.find({ type: 'Text', text: /Which name/ }))?.text).toMatch(/^ {2}Which name should the section key use\?/)
+  expect(await ui.findAll({ type: 'Text', text: /⚖️/ })).toHaveLength(1)
   expect((await ui.find({ type: 'Text', text: /TweakSection/ }))?.text).toMatch(/The doc says TweakSection, the code says GenerativeUI\. The split task waits on this\./)
   expect((await ui.find({ type: 'Text', text: /2\. Keep the code name/ }))?.text).toMatch(/2\. Keep the code name: the doc changes/)
   expect((await ui.find({ type: 'Text', text: /→/ }))?.text).toMatch(/→ 1, the doc is not merged yet/)
@@ -1234,13 +1236,28 @@ test('the band counts what waits for the user even after the run finished', asyn
   await band.unmount()
 })
 
-test('a decided question leaves the inbox', async ($, on) => {
+test('a decided question leaves the inbox and stays in its Decided history', async ($, on) => {
   const t = inboxTree()
-  t['/h/.muster/runs/20261123-1100-inbox/ask/decision.md'] += 'Decided: 2\n'
+  t['/h/.muster/runs/20261123-1100-inbox/ask/decision.md'] += 'Decided: option 2\n'
   await mountWith($, on, t)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /⚖️/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /To decide/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /To decide/ }))?.text).toMatch(/To decide · 0/)
+  expect(await ui.find({ type: 'Button', text: /Keep the doc name|Option 1/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /Decided ·/ }))?.text).toMatch(/▸ Decided · 1/)
+  expect(await ui.find({ type: 'Text', text: /Which name/ })).toBeUndefined()
+  await ui.press({ key: 'inbox/decided' })
+  expect((await ui.find({ type: 'Text', text: /Which name/ }))?.text).toMatch(/Which name should the section key use\?/)
+  expect((await ui.find({ type: 'Text', text: /✓ option 2/ }))?.text).toMatch(/✓ option 2 · 20261123-1100-inbox\/ask/)
+  await ui.unmount()
+})
+
+test('the inbox folds', async ($, on) => {
+  await mountWith($, on, inboxTree())
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: 120 } })
+  await ui.press({ key: 'inbox' })
+  expect((await ui.find({ type: 'Text', text: /To decide/ }))?.text).toMatch(/To decide · 1/)
+  expect(await ui.find({ type: 'Text', text: /Which name/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', text: /Keep the doc name/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -1286,8 +1303,13 @@ test('choice names that repeat number every button', async ($, on) => {
 })
 
 const LONG = ['Keep the generated name', 'Rename every call site', 'Split into two sections']
-test('choice names that do not fit the row next to Other… and Hide number every button', async ($, on) => {
-  expect(await choiceButtons($, on, LONG.map(n => `${n}: x`), 80)).toEqual(['Option 1', 'Option 2', 'Option 3'])
+test('choice names that do not fit one row wrap onto more rows and keep their names', async ($, on) => {
+  expect(await choiceButtons($, on, LONG.map(n => `${n}: x`), 80)).toEqual(LONG)
+})
+
+test('a long CJK choice name shows whole', async ($, on) => {
+  const cjk = '\u6682\u4e0d\u91c7\u7528\uff0c\u5148\u4eba\u5de5\u590d\u6838\u5bf9\u7167\u96c6\u4e0e\u62bd\u68c0'
+  expect(await choiceButtons($, on, [`${cjk}\uff1ax`, '\u91c7\u7528\uff1ay'], 80)).toEqual([cjk, '\u91c7\u7528'])
 })
 
 test('long choice names show when the row fits them', async ($, on) => {
