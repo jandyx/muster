@@ -65,6 +65,8 @@ export type Worktree = {
   mb?: number
   commits?: number
 }
+// Free space on the volume of the session's worktrees, and the runner's `minFreeGB` (0: off).
+export type Disk = { free_gb: number; min_free_gb: number }
 
 // One quota window of a worker (e.g. 5h or 7d), from `muster.py workers --json`.
 export type WorkerWindow = { label: string; left_percent: number; resets_at: number }

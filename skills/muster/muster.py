@@ -2407,6 +2407,16 @@ def stats_bound(value, *, until=False):
     return bound
 
 
+def session_disk(cfg, items):
+    """Free space on the volume of the session's first worktree (else runsDir), with the runner's `minFreeGB`."""
+    paths = [w["path"] for w in items if w.get("state") != "removed" and os.path.isdir(w["path"])]
+    try:
+        free = free_gb(paths[0] if paths else expand(cfg.get("runsDir", "~/.muster/runs")))
+    except OSError:
+        return None
+    return {"free_gb": round(free, 1), "min_free_gb": cfg.get("minFreeGB", DEFAULT_MIN_FREE_GB)}
+
+
 def session_worktrees(cfg, session):
     """The worktrees `session`'s tasks ran in, one entry per worktree: `state` is `in use` (a task of the session
     still runs or waits there), `dirty`, `unmerged`, `merged`, `unknown`, or `removed` (the folder is gone). Read-only."""
@@ -3973,7 +3983,8 @@ def main():
         print(clean(cfg, days, apply="--apply" in opts, only=opts.get("--only")))
         return
     if cmd == "worktrees" and len(args) == 1:
-        print(json.dumps({"version": 1, "worktrees": session_worktrees(cfg, args[0])}))
+        items = session_worktrees(cfg, args[0])
+        print(json.dumps({"version": 1, "worktrees": items, "disk": session_disk(cfg, items)}))
         return
     if cmd == "workers":
         if any(a not in ("--json", "--refresh") for a in args) or len(args) != len(set(args)):

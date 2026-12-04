@@ -741,6 +741,29 @@ test('the session share rows compute tok/s from api_s and fall back to worker ru
   await ui.unmount()
 })
 
+for (const [free, want, color] of [[50, null, null], [15, / · 15\.0 GB free · checked/, 'warning'], [8.3, / · 8\.3 GB free, new tasks held · checked/, 'error']] as const) {
+  test(`free disk shows on the worktree line only when it runs short (${free} GB free, limit 10)`, async ($, on) => {
+    const clock = mock.clock(on, { now: new Date('2026-11-05T11:32:00').getTime() })
+    const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: task('done') } })
+    // Under the limit the line shows even with no worktree left.
+    const items = free === 8.3 ? [] : [{ path: '/w/a', state: 'unmerged', mb: 2900 }]
+    await mountWith($, on, t, {
+      clock: true,
+      run: argv => (argv[2] === 'worktrees' ? { stdout: JSON.stringify({ version: 1, worktrees: items, disk: { free_gb: free, min_free_gb: 10 } }), stderr: '', exitCode: 0 } : undefined),
+    })
+    await clock.settle()
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const line = await ui.find({ type: 'Text', text: /⎇ \d+ worktrees/ })
+    if (want === null) {
+      expect(line?.text).toMatch(/⎇ 1 worktrees · 1 unmerged · 2\.8 GB · checked/)
+    } else {
+      expect(line?.text).toMatch(want)
+      expect((await ui.find({ type: 'Text', text: /^ · [0-9.]+ GB free/ }))?.props.color).toBe(color)
+    }
+    await ui.unmount()
+  })
+}
+
 test('the session line shows its worktrees from a background check, and a finished task checks again', async ($, on) => {
   const clock = mock.clock(on, { now: new Date('2026-11-05T11:32:00').getTime() })
   const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: task('done'), B: task('running', 'pid=0\n') } })
