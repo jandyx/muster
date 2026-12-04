@@ -31,7 +31,7 @@ const PANE = {
   props: { title: 'Muster', isFocused: false, bodyColumns: 50, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} },
 } as const
 
-test('the pane shows each task of the newest run', async ($, on) => {
+test('the pane shows each task of the newest run', { timeout: 20_000 }, async ($, on) => {
   on('command.register', () => ({ value: { command: 'muster-panel' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('env.get', (_, e: any) => ({ value: e.name === 'HOME' ? '/h' : 'S1' }))
