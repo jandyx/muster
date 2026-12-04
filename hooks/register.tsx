@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, TaskCtx, Usage, WorkerBalance, WorkerQuota, WorkerWindow, Worktree, Disk } from '../types'
+import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, TaskCtx, Usage, WorkerBalance, WorkerQuota, WorkerWindow, Worktree } from '../types'
 
 const PANE = 'muster'
 const TITLE = 'Muster'
@@ -14,7 +14,7 @@ const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shap
 // The session's own subagents (`$.agent.list()`), refreshed every poll. They are not Muster runs: no worker,
 // no cost; the list is already bound to this session, so it needs no session filter.
 // This session's worktrees from `muster.py worktrees`, checked in the background: git and du are too slow to poll.
-const worktreesAtom = atom({ plugin: 'muster', key: 'worktrees' } as const, null as { checkedMs: number; items: Worktree[]; disk: Disk | null } | null, { shape: 'worktrees-2' })
+const worktreesAtom = atom({ plugin: 'muster', key: 'worktrees' } as const, null as { checkedMs: number; items: Worktree[] } | null, { shape: 'worktrees-1' })
 // Worktrees are checked this often, and whenever another task of the session finishes.
 const WORKTREES_MS = 10 * 60_000
 // Configured workers and their remaining quota from `muster.py workers --json` (5m cache, matching OpenUsage).
@@ -874,10 +874,10 @@ export const register: Register = on => {
           env: config === undefined ? env : { ...env, MUSTER_CONFIG: config }, timeoutMs: 120_000,
         })
         if (r.exitCode !== 0 || r.isStdoutTruncated) return
-        const view = JSON.parse(r.stdout) as { version?: number; worktrees?: Worktree[]; disk?: Disk | null }
+        const view = JSON.parse(r.stdout) as { version?: number; worktrees?: Worktree[] }
         if (view?.version !== 1 || !Array.isArray(view.worktrees)) return
         const checkedMs = await $.clock.now()
-        await update($, worktreesAtom, () => ({ checkedMs, items: view.worktrees!, disk: view.disk ?? null }))
+        await update($, worktreesAtom, () => ({ checkedMs, items: view.worktrees! }))
       } catch {
         // A failed check keeps the last one; the next finish or timer tries again.
       } finally {
@@ -1418,11 +1418,7 @@ export const register: Register = on => {
     const tpsWidth = Math.max(0, ...shareRows.map(r => String(r.tps ?? '').length))
     const worktrees = await read($, worktreesAtom)
     const WorktreeLine = () => {
-      // Free space shows only when it runs short: warning under twice the runner's limit, error once tasks are held.
-      const disk = worktrees?.disk
-      const limit = disk ? disk.min_free_gb || 10 : 0
-      const low = disk && disk.free_gb < 2 * limit ? (disk.free_gb < limit ? 'error' : 'warning') : null
-      if (worktrees === null || (worktrees.items.length === 0 && !low)) return null
+      if (worktrees === null || worktrees.items.length === 0) return null
       const here = worktrees.items.filter(w => w.state !== 'removed')
       const n = (state: Worktree['state']) => worktrees.items.filter(w => w.state === state).length
       const mb = here.reduce((a, w) => a + (w.mb ?? 0), 0)
@@ -1431,8 +1427,7 @@ export const register: Register = on => {
         <Text dimColor>
           {'  '}⎇ {here.length} worktrees
           {parts.map(([label, k]) => <Text color={label === 'dirty' ? 'warning' : undefined}> · {k} {label}</Text>)}
-          {mb > 0 ? <Text color={low ?? undefined}> · {mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`}</Text> : ''}
-          {low ? <Text color={low} bold> · {disk!.free_gb.toFixed(1)} GB free{low === 'error' ? ', new tasks held' : ''}</Text> : ''} · checked {fmtElapsed(now - worktrees.checkedMs)} ago
+          {mb > 0 ? ` · ${mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`}` : ''} · checked {fmtElapsed(now - worktrees.checkedMs)} ago
         </Text>
       )
     }

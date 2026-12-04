@@ -4280,10 +4280,6 @@ class Worktree(unittest.TestCase):
             self.assertEqual(got["repo-unmerged"]["commits"], 1)
             self.assertEqual(got["repo-merged"]["branch"], "muster/merged")
             self.assertIsInstance(got["repo-merged"]["mb"], int)
-            disk = M.session_disk({**cfg, "minFreeGB": 7}, list(got.values()))
-            self.assertEqual(disk["min_free_gb"], 7)
-            self.assertAlmostEqual(disk["free_gb"], M.free_gb(d), delta=1)
-            self.assertIsNone(M.session_disk({"runsDir": str(pathlib.Path(d, "nowhere"))}, []))
             # Nothing was changed: every worktree and branch is still there.
             self.assertTrue(trees["merged"].is_dir() and (trees["dirty"] / "x.txt").exists())
 
