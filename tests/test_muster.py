@@ -1703,14 +1703,14 @@ class Watch(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def task(self, tid, status="running", kind="codex", silent=3600, pid=None, extra=""):
+    def task(self, tid, status="running", kind="codex", silent=3600, pid=None, extra="", log_text=None):
         t = self.run_dir / tid
         t.mkdir(parents=True)
         (t / "status").write_text(status + "\n")
         started = datetime.datetime.fromtimestamp(time.time() - 7200).strftime("%Y-%m-%d %H:%M:%S")
         (t / "meta").write_text(f"worker=w1\ntype={kind}\npid={pid or os.getpid()}\nstarted={started}\n{extra}")
-        log = t / ("stream.jsonl" if kind == "claude" else "log.txt")
-        log.write_text("first line\nlast line token=abc\n")
+        log = t / ("stream.jsonl" if kind in M.STREAM_TYPES else "log.txt")
+        log.write_text("first line\nlast line token=abc\n" if log_text is None else log_text)
         os.utime(log, (time.time() - silent,) * 2)
         return t
 
@@ -1780,6 +1780,131 @@ class Watch(unittest.TestCase):
         out2 = self.watch()
         self.assertTrue(out2.startswith("all tasks finished"))
         self.assertNotIn("ctx 663k", out2)
+
+    def test_stall_report_names_open_call_for_codex(self):
+        log = (
+            "exec\n"
+            '/bin/zsh -lc "make lint" in /some/dir\n'
+            " succeeded in 120ms:\n"
+            "ok\n"
+            "exec\n"
+            "bash -lc 'make check' in /some/dir\n"
+            " exited 1 in 2.3s:\n"
+            "err\n"
+            "exec\n"
+            '/bin/zsh -lc "make test token=s3cr3t" in /some/dir\n'
+            "hook: PreToolUse Completed\n"
+        )
+        self.task("codex-open", kind="codex", log_text=log)
+        lines = self.watch().splitlines()
+        self.assertRegex(lines[0], r"^stalled: codex-open on w1,")
+        self.assertEqual(lines[1], "running: make test token=***")
+        self.assertTrue(lines[2].startswith("log: "))
+        self.assertNotIn("make lint", lines[1])
+        self.assertNotIn("make check", lines[1])
+
+    def test_stall_report_names_open_call_for_claude(self):
+        log = "\n".join([
+            "not valid json",
+            json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make lint"}},
+            ]}}),
+            json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+            ]}}),
+            json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "make test"}},
+            ]}}),
+        ]) + "\n"
+        self.task("claude-open", kind="claude", log_text=log)
+        lines = self.watch().splitlines()
+        self.assertRegex(lines[0], r"^stalled: claude-open on w1,")
+        self.assertEqual(lines[1], "running: Bash: make test")
+        self.assertTrue(lines[2].startswith("log: "))
+        self.assertNotIn("make lint", lines[1])
+
+        no_cmd = self.task("claude-read", kind="claude", silent=5, log_text=json.dumps({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "t3", "name": "Read", "input": {"file_path": "/some/file"}}]},
+        }) + "\n")
+        self.assertEqual(M.open_call(str(no_cmd), {"type": "claude"}), "Read")
+
+    def test_stall_report_names_open_call_for_agy(self):
+        log = "\n".join([
+            "{broken",
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "make lint"}},
+            }}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "make lint"}},
+            }}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "make test"}},
+            }}),
+        ]) + "\n"
+        self.task("agy-open", kind="agy", log_text=log)
+        lines = self.watch().splitlines()
+        self.assertRegex(lines[0], r"^stalled: agy-open on w1,")
+        self.assertEqual(lines[1], "running: run_command: make test")
+        self.assertTrue(lines[2].startswith("log: "))
+        self.assertNotIn("make lint", lines[1])
+
+        lower_cmd = self.task("agy-lower", kind="agy", silent=5, log_text=json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 0, "state": "ACTIVE", "step_type": "tool", "tool_name": "shell",
+                "tool_info": {"name": "shell", "parameters": {"command": "pytest"}},
+            },
+        }) + "\n")
+        self.assertEqual(M.open_call(str(lower_cmd), {"type": "agy"}), "shell: pytest")
+
+        no_cmd = self.task("agy-read", kind="agy", silent=5, log_text=json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 0, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "/some/file"}},
+            },
+        }) + "\n")
+        self.assertEqual(M.open_call(str(no_cmd), {"type": "agy"}), "read_file")
+
+    def test_stall_report_when_all_calls_finished(self):
+        self.task("a-codex", kind="codex", log_text=(
+            "exec\n"
+            '/bin/zsh -lc "make build" in /some/dir\n'
+            " succeeded in 1.0s:\n"
+            "done\n"
+        ))
+        self.task("b-claude", kind="claude", log_text="\n".join([
+            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "earlier"}]}}),
+            json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make build"}},
+            ]}}),
+            json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+            ]}}),
+        ]) + "\n")
+        self.task("c-agy", kind="agy", log_text="\n".join([
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 0, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file",
+            }}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 0, "state": "ERROR", "step_type": "tool", "tool_name": "read_file",
+            }}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "make build"}},
+            }}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "run_command",
+            }}),
+        ]) + "\n")
+        out = self.watch()
+        running_lines = [ln for ln in out.splitlines() if ln.startswith("running: ")]
+        self.assertEqual(running_lines, ["running: no open tool call (the worker itself is silent)"] * 3)
+        self.assertIsNone(M.open_call(str(self.run_dir / "missing"), {"type": "codex"}))
 
 
 class MoreGuards(unittest.TestCase):

@@ -45,7 +45,7 @@ Muster turns that into a habit Claude already knows and a screen you can glance 
 - **A live pane and band.** Task title, worker, the model it runs on, elapsed time, the worker's latest note and command, a red warning after 2 minutes of silence, the done check while it runs, a one-line result, separate `Needs review` and `Needs fixes` sections so only accepted work counts as Done, foldable runs — and the session's own Claude subagents, running first, finished ones folded.
 - **Honest cost accounting.** Billed `$` for metered APIs, with DeepSeek's peak-hour price; API-equivalent `≈$` for Codex on a ChatGPT subscription; long-context pricing per request.
 - **Session-bound.** A session sees only the runs it started; `claude --resume` brings them back.
-- **Stall reports.** `muster.py watch <run-dir>` wakes Claude when a running worker has been silent for 10 minutes (`--stall-min N`), once per silence. It only reports: Claude decides whether to wait, cancel or relaunch.
+- **Stall reports.** `muster.py watch <run-dir>` wakes Claude when a running worker has been silent for 10 minutes (`--stall-min N`), once per silence, naming any open tool call (or noting that none is open). It only reports: Claude decides whether to wait, cancel or relaunch.
 - **Rechecking a fixed failure.** `muster.py recheck <task-dir> [--check CMD]` reruns a check-failed task's done check (defaulting to the saved `check_cmd`) and marks the task `done` only when the check passes.
 - **A clean-up list.** `muster.py clean` lists old runs, task worktrees and `muster/*` branches, merged or not, with the command for each; it deletes nothing.
 - **No dependencies.** The runner is one Python file on the standard library.

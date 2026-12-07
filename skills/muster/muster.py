@@ -16,7 +16,7 @@
                                               check_cmd); updates status to done on pass
     muster.py watch <run-dir> [--stall-min N] wait until every task has finished, a running worker's log has been
                                               silent for N minutes (default 10), or its context reaches 80% of its
-                                              window, and say which; stops nothing
+                                              window, and say which (with any open tool call on a stall); stops nothing
     muster.py usage <task-dir>                (re)compute <task-dir>/usage for a finished task
     muster.py worktree <repo> <task-id> [--base REF]
                                               pick or create a reusable slot worktree (<repo>-muster-<n>, up to
@@ -3321,6 +3321,111 @@ def stalled_log(task, m, stall_min):
     return log, mtime
 
 
+def open_call(task, m):
+    """Short one-line description of the worker's last tool call that started and has not finished, or None."""
+    kind = m.get("type")
+    log = os.path.join(task, "stream.jsonl" if kind in STREAM_TYPES else "log.txt")
+    lines = tail_lines(log, 262144)
+    if not lines:
+        return None
+    desc = None
+    if kind == "codex":
+        cmd, want_cmd = None, False
+        for line in lines:
+            if line == "exec":
+                cmd, want_cmd = None, True
+            elif line.startswith((" succeeded in ", " exited ")):
+                cmd, want_cmd = None, False
+            elif want_cmd and line.strip():
+                cmd, want_cmd = line.strip(), False
+        if cmd:
+            cmd = re.sub(r"^(.*) in (?:/|~/)[^\"']+$", r"\1", cmd).strip()
+            sh_m = re.match(r"^(?:(?:/usr)?/bin/)?(?:z|ba)?sh\s+-l?c\s+(.+)$", cmd)
+            if sh_m:
+                inner = sh_m.group(1).strip()
+                if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+                    inner = inner[1:-1]
+                cmd = inner
+            desc = cmd
+    elif kind == "claude":
+        open_calls = {}
+        for line in lines:
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                o = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(o, dict):
+                continue
+            msg = o.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, list):
+                continue
+            t = o.get("type")
+            if t == "assistant":
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        continue
+                    cid, name = block.get("id"), block.get("name")
+                    if not isinstance(cid, str) or not cid or not isinstance(name, str) or not name:
+                        continue
+                    inp = block.get("input")
+                    cmd = inp.get("command") if isinstance(inp, dict) else None
+                    open_calls.pop(cid, None)
+                    open_calls[cid] = f"{name}: {cmd}" if isinstance(cmd, str) and cmd.strip() else name
+            elif t == "user":
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        tid = block.get("tool_use_id")
+                        if isinstance(tid, str):
+                            open_calls.pop(tid, None)
+        if open_calls:
+            desc = list(open_calls.values())[-1]
+    elif kind == "agy":
+        open_steps = {}
+        for line in lines:
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                o = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(o, dict) or o.get("event") != "step_update":
+                continue
+            su = o.get("step_update")
+            if not isinstance(su, dict):
+                continue
+            idx = su.get("step_index")
+            if not isinstance(idx, int) or isinstance(idx, bool):
+                continue
+            if su.get("state") != "ACTIVE":  # DONE, or ERROR when the tool call failed
+                open_steps.pop(idx, None)
+                continue
+            if su.get("step_type") != "tool":
+                continue
+            ti = su.get("tool_info")
+            name = su.get("tool_name") or (ti.get("name") if isinstance(ti, dict) else None)
+            if not isinstance(name, str) or not name:
+                continue
+            params = ti.get("parameters") if isinstance(ti, dict) else None
+            cmd = None
+            if isinstance(params, dict):
+                for key in ("CommandLine", "command"):
+                    val = params.get(key)
+                    if isinstance(val, str) and val.strip():
+                        cmd = val
+                        break
+            step_desc = f"{name}: {cmd}" if cmd else name
+            if idx not in open_steps or cmd:
+                open_steps[idx] = step_desc
+        if open_steps:
+            desc = list(open_steps.values())[-1]
+    return short(desc) or None if desc else None
+
+
 def high_ctx(task, m):
     """(now, window) when this running task's context reaches 80% of its known window and has not been reported yet."""
     if "worker_exited" in m or m.get("ctx_reported"):
@@ -3374,6 +3479,8 @@ def watch(run_dir, stall_min=10):
         for task, m, log, mtime in stalls:
             silent = int(time.time() - mtime)
             print(f"stalled: {os.path.basename(task)} on {m.get('worker', '?')}, silent for {silent // 60}m{silent % 60:02d}s")
+            call = open_call(task, m)
+            print(f"running: {call}" if call else "running: no open tool call (the worker itself is silent)")
             print(f"log: {os.path.abspath(log)}")
             for line in [ln for ln in tail_lines(log) if ln.strip()][-5:]:
                 print(f"  {short(line)}")
