@@ -65,6 +65,7 @@ import shutil
 import shlex
 import signal
 import sqlite3
+import stat
 import statistics
 import subprocess
 import sys
@@ -1835,8 +1836,51 @@ def run_trimmable(run_dir):
     return [(path, kb) for path, kb in found if kb >= 1024]
 
 
+def _is_thinking_tick(line):
+    if b"thinking_tokens" not in line:
+        return False
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(ev, dict) and ev.get("type") == "system" and ev.get("subtype") == "thinking_tokens"
+
+
+def compact_stream(path):
+    """Rewrite a stream.jsonl without Claude's system/thinking_tokens progress lines; returns bytes saved."""
+    tmp = None
+    try:
+        with open(path, "rb") as src:
+            if not any(_is_thinking_tick(line) for line in src):
+                return 0
+            src.seek(0)
+            mode = stat.S_IMODE(os.fstat(src.fileno()).st_mode)
+            fd, tmp = tempfile.mkstemp(prefix=".stream-compact-", dir=os.path.dirname(os.path.abspath(path)))
+            saved = 0
+            with os.fdopen(fd, "wb") as dst:
+                for line in src:
+                    if _is_thinking_tick(line):
+                        saved += len(line)
+                        continue
+                    dst.write(line)
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+        tmp = None
+        return saved
+    except OSError:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return 0
+
+
 def trim_run(run_dir):
-    """Delete what run_trimmable lists; returns the KB freed."""
+    """Delete what run_trimmable lists and compact kept stream.jsonl files; returns the KB freed."""
     freed = 0
     for path, kb in run_trimmable(run_dir):
         try:
@@ -1844,6 +1888,19 @@ def trim_run(run_dir):
             freed += kb
         except OSError:
             pass
+    saved_bytes = 0
+    for t in sorted(glob.glob(os.path.join(run_dir, "*"))):
+        if not os.path.isdir(t) or os.path.islink(t):
+            continue
+        st = os.path.join(t, "status")
+        status = read_text(st).strip() if os.path.isfile(st) else ""
+        if status.startswith(("queued", "running")):
+            continue
+        stream = os.path.join(t, "stream.jsonl")
+        if os.path.isfile(stream) and not os.path.islink(stream):
+            saved_bytes += compact_stream(stream)
+    if saved_bytes:
+        freed += (saved_bytes + 1023) // 1024
     return freed
 
 
@@ -2168,7 +2225,7 @@ def clean(cfg, days=14, apply=False, only=None):
     cutoff, lines = now_ts - days * 86400, []
     if ledger_errors:
         lines.append(f"Warning: could not update stats ledger ({ledger_errors[0]}).")
-    old, total, repos, task_cwds, active_cwds, run_tasks = [], 0, {}, set(), set(), []
+    old, old_runs, total, repos, task_cwds, active_cwds, run_tasks = [], [], 0, {}, set(), set(), []
     for name in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
         d = os.path.join(runs, name)
         if name.startswith(".") or not os.path.isdir(d):
@@ -2199,9 +2256,12 @@ def clean(cfg, days=14, apply=False, only=None):
         if only is None:
             newest = max((os.path.getmtime(f) for f in glob.glob(os.path.join(d, "**"), recursive=True)), default=0)
             if newest < cutoff and not busy:
-                trim_kb = sum(kb for _, kb in run_trimmable(d))
-                if trim_kb:
-                    old.append((name, int((now_ts - newest) // 86400), trim_kb // 1024, len(tasks)))
+                if apply:
+                    old_runs.append(name)
+                else:
+                    trim_kb = sum(kb for _, kb in run_trimmable(d))
+                    if trim_kb:
+                        old.append((name, int((now_ts - newest) // 86400), trim_kb // 1024, len(tasks)))
     slots_dir = os.path.join(runs, ".slots")
     if os.path.isdir(slots_dir):
         for name in sorted(os.listdir(slots_dir)):
@@ -2222,8 +2282,12 @@ def clean(cfg, days=14, apply=False, only=None):
                 repo = main_checkout(only_real)
                 if repo:
                     repos.setdefault(os.path.realpath(repo), set())
-        for n, _, _, _ in old:
-            lines.append(f"trimmed run {n}: {trim_run(os.path.join(runs, n)) // 1024} MB of logs and work files")
+        trimmed = False
+        for n in old_runs:
+            freed_kb = trim_run(os.path.join(runs, n))
+            if freed_kb:
+                trimmed = True
+                lines.append(f"trimmed run {n}: {fmt_size(freed_kb)} of logs and work files")
         matched_only = False
         for repo in sorted(repos):
             trunk = trunk_of(repo)
@@ -2329,7 +2393,7 @@ def clean(cfg, days=14, apply=False, only=None):
         if only_real is not None and not matched_only:
             reason = "not found" if not os.path.exists(expand(only)) else "not a git worktree"
             lines.append(f"kept worktree {only}: {reason}")
-        elif not repos and only_real is None and not old:
+        elif not repos and only_real is None and not trimmed:
             lines.append("Nothing to clean.")
         return "\n".join(lines)
     lines.append(f"Runs in {runs}: {total} MB in all. Untouched for {days}+ days, none running, with logs and work "
@@ -3787,8 +3851,10 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
             rc = supervise(task, cmd, ctx_watch=(kind, worker), stdin=stdin, stdout=log, stderr=subprocess.STDOUT, cwd=cwd, env=env)
         elif kind == "claude":
             cmd = [expand(worker.get("command", "claude")), "-p", "--output-format", "stream-json", "--verbose", *extra]
-            with open(os.path.join(task, "stream.jsonl"), "w") as out:
+            stream_path = os.path.join(task, "stream.jsonl")
+            with open(stream_path, "w") as out:
                 rc = supervise(task, cmd, ctx_watch=(kind, worker), stdin=stdin, stdout=out, stderr=log, cwd=cwd, env=env)
+            compact_stream(stream_path)
         elif kind == "agy":
             # agy reads no prompt from stdin: `-p -` is taken as the prompt itself. It names no model in its stream.
             model = next((b for a, b in reversed(list(zip(extra, extra[1:]))) if a == "--model"), "")  # the last one wins

@@ -260,6 +260,73 @@ class Run(unittest.TestCase):
             self.assertEqual((u["input"], u["output"], u["billing"]), (1000000, 1000000, "metered"))
             self.assertIn(u["usd"], (0.75, 1.5))  # off-peak or peak, by when the test runs
 
+    def test_compact_stream_drops_thinking_ticks_and_preserves_other_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            stream = pathlib.Path(d, "stream.jsonl")
+            init_line = b'{"type":"system","subtype":"init","model":"claude-sonnet-4-6"}\n'
+            tick1 = b'{"type":"system","subtype":"thinking_tokens","thinking_tokens":10}\n'
+            assistant_line = b'{"type":"assistant","message":{"content":[{"type":"text","text":"thinking_tokens note"}]}}\n'
+            tick2 = b'{"type":"system","subtype":"thinking_tokens","thinking_tokens":42}\r\n'
+            user_line = b'{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}\n'
+            bad_line = b'not json thinking_tokens \xff\xfe\n'
+            result_line = b'{"type":"result","result":"DONE","thinking_tokens":42}\n'
+            original = init_line + tick1 + assistant_line + tick2 + user_line + bad_line + result_line
+            expected = init_line + assistant_line + user_line + bad_line + result_line
+            stream.write_bytes(original)
+
+            saved = M.compact_stream(str(stream))
+            self.assertEqual(saved, len(original) - len(expected))
+            self.assertEqual(saved, len(original) - stream.stat().st_size)
+            self.assertEqual(stream.read_bytes(), expected)
+            self.assertEqual(list(pathlib.Path(d).iterdir()), [stream])
+            # Re-running on an already clean file is a no-op.
+            self.assertEqual(M.compact_stream(str(stream)), 0)
+            self.assertEqual(M.compact_stream(os.path.join(d, "missing.jsonl")), 0)
+
+            # An OSError while writing leaves the original intact and removes no temp files behind.
+            ro_dir = pathlib.Path(d, "ro")
+            ro_dir.mkdir()
+            ro_stream = ro_dir / "stream.jsonl"
+            ro_stream.write_bytes(original)
+            if os.geteuid() != 0:
+                ro_dir.chmod(0o555)
+                try:
+                    self.assertEqual(M.compact_stream(str(ro_stream)), 0)
+                    self.assertEqual(ro_stream.read_bytes(), original)
+                    self.assertEqual(list(ro_dir.iterdir()), [ro_stream])
+                finally:
+                    ro_dir.chmod(0o755)
+
+    def test_claude_worker_compacts_thinking_tokens_after_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = pathlib.Path(d, "fake-claude")
+            fake.write_text(
+                "#!/bin/sh\ncat >/dev/null\n"
+                "echo '{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"deepseek-flash\"}'\n"
+                "echo '{\"type\":\"system\",\"subtype\":\"thinking_tokens\",\"thinking_tokens\":10}'\n"
+                "echo '{\"type\":\"system\",\"subtype\":\"thinking_tokens\",\"thinking_tokens\":25}'\n"
+                "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n"
+                "echo '{\"type\":\"system\",\"subtype\":\"thinking_tokens\",\"thinking_tokens\":99}'\n"
+                "echo '{\"type\":\"result\",\"result\":\"DONE\",\"modelUsage\":{\"deepseek-flash\":"
+                "{\"inputTokens\":1000000,\"outputTokens\":1000000,\"cacheReadInputTokens\":0}}}'\n"
+            )
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            task = pathlib.Path(d, "run/A")
+            task.mkdir(parents=True)
+            (task / "prompt.md").write_text("# t\nsay DONE\n")
+            cfg = {"runsDir": d, "workers": {"ds": {"type": "claude", "command": str(fake), "billing": "metered"}}}
+            self.assertEqual(M.run(cfg, "ds", str(task), d), 0)
+            self.assertEqual((task / "status").read_text().strip(), "done")
+            self.assertEqual((task / "result.md").read_text(), "DONE")
+            u = json.loads((task / "usage").read_text())
+            self.assertEqual((u["input"], u["output"], u["billing"]), (1000000, 1000000, "metered"))
+            self.assertIn(u["usd"], (0.75, 1.5))
+            lines = (task / "stream.jsonl").read_text().splitlines()
+            parsed = [json.loads(line) for line in lines]
+            self.assertFalse(any(o.get("type") == "system" and o.get("subtype") == "thinking_tokens" for o in parsed))
+            self.assertEqual([o.get("type") for o in parsed], ["system", "assistant", "result"])
+            self.assertEqual(parsed[0].get("subtype"), "init")
+
 
     def test_agy_worker_gets_the_prompt_as_an_argument_and_its_usage_is_read(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3481,6 +3548,40 @@ class Ledger(unittest.TestCase):
             self.assertTrue((bad / "stream.jsonl").exists())
             self.assertTrue((new / "stream.jsonl").exists())
             self.assertNotIn("20260101-0000-old", M.clean(cfg, days=14))
+
+    def test_clean_apply_compacts_kept_stream_jsonl_in_old_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            init_line = b'{"type":"system","subtype":"init","model":"claude-sonnet-4-6"}\n'
+            tick = b'{"type":"system","subtype":"thinking_tokens","thinking_tokens":123456}\n'
+            result_line = b'{"type":"result","result":"DONE"}\n'
+            # Failed task keeps its >1 MB stream.jsonl; done task keeps its <1 MB stream.jsonl.
+            failed = self.add(runs, "20260101-0000-old", "failed-task", worker="w")
+            (failed / "status").write_text("failed: worker exited 1\n")
+            (failed / "stream.jsonl").write_bytes(init_line + tick * 32000 + result_line)
+            small = self.add(runs, "20260101-0000-old", "small-done", worker="w")
+            (small / "stream.jsonl").write_bytes(init_line + tick * 20 + result_line)
+            # A live task in an old run must not be touched.
+            live_task = self.add(runs, "20260102-0000-live", "running-task", worker="w")
+            (live_task / "status").write_text("running\n")
+            (live_task / "meta").write_text(f"worker=w\ntype=claude\npid={os.getpid()}\n")
+            (live_task / "stream.jsonl").write_bytes(init_line + tick * 20 + result_line)
+            old_time = time.time() - 40 * 86400
+            for t in (failed, small, live_task):
+                for p in (*t.iterdir(), t, t.parent):
+                    os.utime(p, (old_time, old_time))
+
+            # Read-only clean leaves files alone.
+            M.clean(cfg, days=14)
+            self.assertIn(b"thinking_tokens", (failed / "stream.jsonl").read_bytes())
+
+            out = M.clean(cfg, days=14, apply=True)
+            self.assertIn("trimmed run 20260101-0000-old: 2 MB", out)
+            self.assertEqual((failed / "stream.jsonl").read_bytes(), init_line + result_line)
+            self.assertEqual((small / "stream.jsonl").read_bytes(), init_line + result_line)
+            self.assertEqual((live_task / "stream.jsonl").read_bytes(), init_line + tick * 20 + result_line)
+            # Second clean --apply finds nothing more to compact.
+            self.assertEqual(M.clean(cfg, days=14, apply=True), "Nothing to clean.")
 
     def test_doctor_reports_ledger_inside_runs_dir_and_non_string_ledger(self):
         worker = {"type": "claude", "command": sys.executable}
