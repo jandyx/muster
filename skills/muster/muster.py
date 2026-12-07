@@ -3646,6 +3646,12 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
     prompt = os.path.join(task, "prompt.md")
     if not os.path.isfile(prompt) or not os.path.isdir(cwd):
         sys.exit(f"muster: need {prompt} and an existing cwd {cwd}")
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    task_real, runs_real = os.path.realpath(task), os.path.realpath(runs)
+    run_dir = os.path.dirname(task_real)
+    if task_real == run_dir or run_dir == runs_real or os.path.dirname(run_dir) != runs_real:
+        sys.exit(f"muster: task dir {task} is not under runsDir {runs} (from {CONFIG}); "
+                 f"create it as {runs}/<YYYYMMDD-HHMM>-<slug>/<task-id>/")
     tid = os.path.basename(os.path.abspath(task))
     if not TASK_ID.match(tid) or len(tid) > 63:
         # Warn, not exit: only the naming convention is wrong, and callers outside the skill may pass old-style ids.
@@ -3673,7 +3679,6 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
             return 0  # canceled before its runner started
     except OSError:
         pass
-    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
     os.makedirs(runs, exist_ok=True)
     # Double-fork into a new session so killing the launching process or its process group does not stop the task.
     sys.stdout.flush()

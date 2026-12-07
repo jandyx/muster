@@ -697,6 +697,56 @@ class Guards(unittest.TestCase):
         self.assertTrue(M.allowed_here(cfg, "w", str(self.repo)))
         self.assertTrue(M.allowed_here(cfg, "w", str(self.repo / "sub")))
 
+    def test_run_refuses_task_outside_runs_dir(self):
+        import subprocess
+        cfg = self.cfg()
+        with tempfile.TemporaryDirectory() as elsewhere:
+            outside = pathlib.Path(elsewhere, "20260101-1200-slug", "task-a")
+            direct = pathlib.Path(self.d, "task-direct")
+            deep = pathlib.Path(self.d, "20260101-1200-slug", "extra", "task-deep")
+            for bad in (outside, direct, deep):
+                bad.mkdir(parents=True)
+                (bad / "prompt.md").write_text("# t\n")
+                expected = (f"muster: task dir {bad} is not under runsDir {self.d} (from {M.CONFIG}); "
+                            f"create it as {self.d}/<YYYYMMDD-HHMM>-<slug>/<task-id>/")
+                with self.assertRaises(SystemExit) as cm:
+                    M.run(cfg, "w", str(bad), str(self.repo))
+                self.assertEqual(str(cm.exception), expected)
+                self.assertEqual([p.name for p in bad.iterdir()], ["prompt.md"])
+            cfg_path = pathlib.Path(self.d, "custom-config.json")
+            cfg_path.write_text(json.dumps(cfg))
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "skills/muster/muster.py"), "run", "w", str(outside), str(self.repo)],
+                env=dict(os.environ, MUSTER_CONFIG=str(cfg_path)),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(
+                proc.stderr.strip(),
+                f"muster: task dir {outside} is not under runsDir {self.d} (from {cfg_path}); "
+                f"create it as {self.d}/<YYYYMMDD-HHMM>-<slug>/<task-id>/",
+            )
+            self.assertEqual([p.name for p in outside.iterdir()], ["prompt.md"])
+
+    def test_run_accepts_symlinked_runs_dir(self):
+        ok = fake_cli(self.d, "ok", "cat >/dev/null\n")
+        real_runs = pathlib.Path(self.d, "real-runs")
+        real_runs.mkdir()
+        link_runs = pathlib.Path(self.d, "runs-link")
+        link_runs.symlink_to(real_runs)
+        task_real = real_runs / "20260101-1200-slug" / "task-a"
+        task_real.mkdir(parents=True)
+        (task_real / "prompt.md").write_text("# t\n")
+        cfg_link = {"runsDir": str(link_runs), "workers": {"w": {"type": "claude", "command": ok}}}
+        self.assertEqual(M.run(cfg_link, "w", str(task_real), str(self.repo)), 0)
+        self.assertEqual((task_real / "status").read_text().strip(), "done")
+        task_via_link = link_runs / "20260101-1200-slug" / "task-b"
+        task_via_link.mkdir(parents=True)
+        (task_via_link / "prompt.md").write_text("# t\n")
+        cfg_real = {"runsDir": str(real_runs), "workers": {"w": {"type": "claude", "command": ok}}}
+        self.assertEqual(M.run(cfg_real, "w", str(task_via_link), str(self.repo)), 0)
+        self.assertEqual((task_via_link / "status").read_text().strip(), "done")
+
     def test_caps_counts_live_tasks_only(self):
         busy = pathlib.Path(self.d, "run/B")
         busy.mkdir()
