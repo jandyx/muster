@@ -6,6 +6,8 @@ export type Task = {
   model: string
   branch: string
   session: string
+  goalId: string
+  autoRefused: boolean
   status: string
   // 'reviewed', 'needs review' or 'needs fixes' for a done task with a recorded diff (review.md vs meta's
   // changes_sha256); else ''.
@@ -22,6 +24,7 @@ export type Task = {
   reason: string
   logPath: string
   usage: Usage | null
+  usageUnreadable: boolean
   // Per-call context tokens (live `now`, max `peak`, and known `window`), from `ctx` or finished `usage`.
   ctx: TaskCtx | null
   progress: string
@@ -56,6 +59,49 @@ export type Usage = {
   ctx_window?: number
 }
 export type Run = { name: string; tasks: Task[] }
+export type AutoState = {
+  version: 1
+  id: string
+  session_id: string
+  status: 'active' | 'complete' | 'blocked' | 'time_limited' | 'task_limited' | 'budget_limited' | 'stopped'
+  started: string
+  started_at: number
+  deadline: string
+  deadline_at: number
+  max_tasks: number
+  max_attempts?: number
+  budget_tokens: number | null
+  tasks_started: number
+  attempts_started: number
+  last_cycle_kind: '' | 'progress' | 'verified_wait' | 'no_progress'
+  cycle_at: number
+  acceptance_done: number
+  acceptance_total: number
+  blocker_key: string
+  blocker_streak: number
+  no_progress: number
+  ended: string
+  ended_at: number
+  end_reason: string
+}
+export type AutoDecision = {
+  kind: 'decision'
+  goal_id: string
+  at: string
+  task?: string
+  question: string
+  choice: string
+  why: string
+  alternatives?: string
+  risk?: string
+}
+export type AutoGoal = {
+  state: AutoState
+  path: string
+  title: string
+  decisions: (AutoDecision | null)[]
+  summary: string
+}
 // One worktree a session's tasks ran in, from `muster.py worktrees <session>`. `removed`: the folder is gone.
 export type Worktree = {
   path: string
@@ -136,6 +182,7 @@ declare module 'claude-code' {
   interface PluginState {
     'muster': {
       runs: Shaped<Run[]>
+      auto: Shaped<AutoGoal | null>
       stats: Shaped<StatsState | null>
       agents: Shaped<Agent[]>
       notified: Shaped<string[]>
