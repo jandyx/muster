@@ -2,7 +2,7 @@
 import datetime
 import statistics
 
-from muster import stats_groups, stats_summary
+from muster import auto_summary, stats_groups, stats_summary
 
 TABS = ("Overview", "Repos", "Workers", "Models")
 RANGES = ("All time", "Last 7 days", "Last 30 days")
@@ -53,7 +53,7 @@ def comparison(summary):
     return f"Workers {verb} {compact(value)} of the ~{compact(size)} {unit} in {title}."
 
 
-def range_view(name, records, counts, span, today):
+def range_view(name, records, counts, span, today, goals):
     hotkey = RANGE_KEYS[RANGES.index(name)]
     g = stats_summary(records)
     longest = current = streak = 0
@@ -88,6 +88,16 @@ def range_view(name, records, counts, span, today):
         ["Tokens used", compact(g["tokens_in"] + g["tokens_out"])],
         ["Tokens per accepted", per_accepted(g, g["tokens_in"] + g["tokens_out"])],
     ]
+    if goals:
+        auto = auto_summary(goals)
+        metrics.extend([
+            ["Auto goals", auto["goals"]],
+            ["Goal success rate", auto["goal_success"]],
+            ["Auto wall duration", auto["wall"]],
+            ["Auto accepted", str(auto["accepted"])],
+            ["Auto task success rate", auto["task_success"]],
+            ["Auto decisions", str(auto["decisions"])],
+        ])
     usage = f"Input {compact(g['tokens_in'])} · Output {compact(g['tokens_out'])} · Cost {cost(g)}"
     changed = f"Lines +{compact(g['lines_added'])} -{compact(g['lines_removed'])}"
     # Name the rate once so the type comparison reads as a single sentence.
@@ -181,7 +191,7 @@ def models_table(records):
     return table_view([(s, ["  " + k[0]], g) for s, k, g in groups], ["Model"], SPEED, MATCHUP_NOTE)
 
 
-def view(records, legacy, today):
+def view(records, legacy, today, goals=()):
     counts = {}
     for record in records:
         if record["started"]:
@@ -201,11 +211,13 @@ def view(records, legacy, today):
                       "starts_month": start.day == 1 or start.month != end.month,
                       "first_label": (end + 7 * DAY).month == end.month})
     span = (today - min(counts)).days + 1 if counts else 0
-    ranges = [range_view(RANGES[0], records, counts, span, today)]
+    ranges = [range_view(RANGES[0], records, counts, span, today, goals)]
     for name, span in zip(RANGES[1:], (7, 30)):
         since = today - span * DAY
         recent = [r for r in records if r["started"] and since < r["started"].date() <= today]
-        ranges.append(range_view(name, recent, {day: n for day, n in counts.items() if day > since}, span, today))
+        recent_goals = [g for g in goals if since < g["started"].date() <= today]
+        ranges.append(range_view(name, recent, {day: n for day, n in counts.items() if day > since},
+                                 span, today, recent_goals))
     labels = {"tabs": list(TABS), "weekdays": ["Mon", "", "Wed", "", "Fri", "", ""],
               "less": "Less", "more": "More", "shades": SHADES,
               "pane_hint": "the keys shown or tab select · ↑/↓ scroll · esc to prompt"}

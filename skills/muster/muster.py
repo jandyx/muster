@@ -42,7 +42,7 @@
                                               for the stats screen's view model. Reads the ledger
                                               (~/.muster/ledger.db, config `ledger`) so stats outlive deleted
                                               runs; `stats --json`, `stats --by` with `repo`, and `clean` write
-                                              settled work to it.
+                                              settled work to it. Auto goals are selected by start time.
     muster.py auto start <session> --goal-file PATH [--title T] [--hours N | --until DATETIME] [--max-tasks N]
                                               [--budget-tokens N] [--acceptance-total N]
                                               start a managed auto goal for <session>, archiving any ended goal
@@ -187,17 +187,20 @@ def append_meta(task, **kv):
 DEFAULT_EVENTS = "~/.muster/events.jsonl"
 
 
+def _optional_config():
+    cfg_file = expand(os.environ.get("MUSTER_CONFIG", "~/.muster/config.json"))
+    try:
+        with open(cfg_file, encoding="utf-8") as f:
+            text = f.read()
+        cfg = json.loads(JSON_COMMENT.sub(lambda m: m[0] if m[0][0] == '"' else "", text))
+    except (OSError, ValueError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
 def events_path(cfg=None):
     if cfg is None:
-        cfg_file = expand(os.environ.get("MUSTER_CONFIG", "~/.muster/config.json"))
-        try:
-            with open(cfg_file, encoding="utf-8") as f:
-                text = f.read()
-            cfg = json.loads(JSON_COMMENT.sub(lambda m: m[0] if m[0][0] == '"' else "", text))
-        except (OSError, ValueError):
-            cfg = {}
-        if not isinstance(cfg, dict):
-            cfg = {}
+        cfg = _optional_config()
     raw = DEFAULT_EVENTS if "events" not in cfg else cfg["events"]
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"expected a path string, got {raw!r}")
@@ -2589,7 +2592,10 @@ def stats_billing(kinds):
     return "mixed" if kinds else "-"
 
 
-LEDGER_SCHEMA = 2
+LEDGER_SCHEMA = 3
+AUTO_GOAL_SCHEMA = 1
+AUTO_GOAL_COUNTS = ("new_tasks", "retries", "attempts", "settled", "accepted", "open", "first_pass",
+                    "blocked", "check_failed", "decisions", "tokens_in", "tokens_out")
 DEFAULT_LEDGER = "~/.muster/ledger.db"
 LEDGER_TABLE = """
 CREATE TABLE IF NOT EXISTS pieces (
@@ -2601,8 +2607,21 @@ CREATE TABLE IF NOT EXISTS pieces (
   updated TEXT NOT NULL
 )
 """
+AUTO_GOAL_TABLE = """
+CREATE TABLE IF NOT EXISTS auto_goals (
+  id      TEXT PRIMARY KEY,
+  session TEXT NOT NULL,
+  started TEXT NOT NULL,
+  ended   TEXT,
+  status  TEXT NOT NULL,
+  schema  INTEGER NOT NULL,
+  data    TEXT NOT NULL,
+  updated TEXT NOT NULL
+)
+"""
 RECORD_DEFAULTS = {
     "tier": "-", "worker": "-", "type": "-", "model": "-", "repo": "-",
+    "goal_id": None,
     "started": None, "settled": False, "accepted": False, "open": False, "first_pass": False,
     "attempts": 0, "outside_failures": 0, "needs_fixes": False, "claude_fixed": False,
     "blocked": False, "check_failed": False, "tokens_in": 0, "tokens_out": 0,
@@ -2629,6 +2648,7 @@ def open_ledger(path, *, create=True):
         if create:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute(LEDGER_TABLE)
+            conn.execute(AUTO_GOAL_TABLE)
         return conn
     except Exception:
         conn.close()
@@ -2667,11 +2687,135 @@ def decode_ledger_row(data_text, schema):
     return row
 
 
-def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True, ledger_errors=None):
+def _stats_auto_states(runs):
+    """Stats can recover an end from state.json alone, even without the goal card."""
+    states = {}
+    for folder in glob.glob(os.path.join(glob.escape(runs), ".auto-*")):
+        session = os.path.basename(folder)[len(".auto-"):]
+        for directory in [*glob.glob(os.path.join(glob.escape(folder), "history", "*")), folder]:
+            st = load_json(os.path.join(directory, "state.json"), None)
+            if _validate_auto_state_dict(st, session):
+                continue
+            if not stats_when(st["started"]) or not stats_when(st["deadline"]):
+                continue
+            if st["status"] != AUTO_ACTIVE and not stats_when(st["ended"]):
+                continue
+            if directory != folder and (st["status"] == AUTO_ACTIVE or os.path.basename(directory) != st["id"]):
+                continue
+            states[st["id"]] = (st, directory)
+    return states
+
+
+def _read_auto_goals(conn, ledger_fail):
+    goals = {}
+    for gid, started, ended, status, data in conn.execute("SELECT id, started, ended, status, data FROM auto_goals"):
+        try:
+            snapshot = json.loads(data)
+            start, end = stats_when(started), stats_when(ended)
+            if not start or status not in AUTO_STATUSES or (status == AUTO_ACTIVE) != (end is None):
+                raise ValueError(f"invalid auto goal state for {gid}")
+            if not isinstance(snapshot, dict):
+                raise ValueError(f"invalid auto goal snapshot for {gid}")
+            for key in (*AUTO_GOAL_COUNTS, "usd"):
+                value = snapshot.get(key, 0)
+                if key == "usd" and value is None:
+                    continue
+                if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f"invalid auto goal {key} for {gid}")
+            goals[gid] = dict(started=start, ended=end, status=status, data=snapshot)
+        except (ValueError, TypeError, OverflowError) as e:
+            ledger_fail(e)
+    return goals
+
+
+def _write_auto_goal(conn, st, data):
+    # Only an active row can change. A concurrent start or backfill must never thaw an end.
+    conn.execute(
+        "INSERT INTO auto_goals (id, session, started, ended, status, schema, data, updated) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+        "session=excluded.session, started=excluded.started, ended=excluded.ended, status=excluded.status, "
+        "schema=excluded.schema, data=excluded.data, updated=excluded.updated WHERE auto_goals.status='active'",
+        (st["id"], st["session_id"], st["started"], st["ended"] or None, st["status"],
+         AUTO_GOAL_SCHEMA, json.dumps(data), now()),
+    )
+
+
+def _record_auto_ledger(cfg, start=None):
+    """After releasing .lock, insert a start or freeze ends using the same scan as stats."""
+    path = cfg.get("ledger", DEFAULT_LEDGER)
+    try:
+        if start is None:
+            stats_records(cfg, resolve_repos=False)
+        else:
+            path = ledger_path(cfg)
+            with contextlib.closing(open_ledger(path)) as conn, conn:
+                _write_auto_goal(conn, start, {})
+    except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+        print(f"muster: ledger {path}: {e}", file=sys.stderr)
+
+
+def _auto_attempt_usage(attempts):
+    tokens_in = tokens_out = 0
+    usd = 0.0
+    priced = 0
+    complete = True
+    for a in attempts:
+        usage = a["usage"] or {}
+        tokens = _valid_usage_tokens(usage)
+        if tokens is None:
+            complete = False
+        else:
+            tokens_in += tokens[0]
+            tokens_out += tokens[1]
+        if type(usage.get("usd")) in (float, int) and math.isfinite(usage["usd"]):
+            usd += usage["usd"]
+            priced += 1
+    return tokens_in, tokens_out, usd, priced, complete
+
+
+def _auto_snapshot(st, directory, pieces, attempts, saved):
+    """Outcomes follow the first counted attempt. Starts and usage follow each worker launch."""
+    data = {field: sum(r[field] for r in pieces)
+            for field in ("settled", "accepted", "open", "first_pass", "blocked", "check_failed")}
+    entries = _read_decisions_file(os.path.join(directory, "decisions.jsonl"))
+    data["decisions"] = sum(e.get("kind") == "decision" and e.get("goal_id") == st["id"] for e in entries)
+    tokens_in, tokens_out, usd, priced, complete = _auto_attempt_usage(attempts)
+    # Subtract surviving attempts from each saved aggregate. Their usage follows their own goal.
+    recorded = len(attempts)
+    saved_starts = 0
+    for r, surviving in saved:
+        recorded += r["attempts"] + r["outside_failures"] - len(surviving)
+        if all(a["meta"].get("retry_of") for a in surviving):
+            saved_starts += 1
+        inp, out, cost, prices, valid = _auto_attempt_usage(surviving)
+        tokens_in += r["tokens_in"] - inp
+        tokens_out += r["tokens_out"] - out
+        usd += (r["usd"] or 0) - cost
+        priced += len(r["attempt_costs"]) - prices
+        complete = complete and valid
+    # Slot claims are authoritative, including launches whose folders have disappeared.
+    total, new_tasks = st["attempts_started"], st["tasks_started"]
+    if not total and recorded:
+        total = recorded
+        new_tasks = saved_starts + sum(not a["meta"].get("retry_of") for a in attempts)
+    data.update(new_tasks=new_tasks, attempts=total, retries=total - new_tasks,
+                tokens_in=tokens_in, tokens_out=tokens_out, usd=usd if priced else None,
+                usage_complete=complete and recorded == total, priced_partially=0 < priced < total,
+                max_tasks=st["max_tasks"], budget_tokens=st["budget_tokens"], deadline=st["deadline"])
+    return data
+
+
+def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True, ledger_errors=None, goals=None):
     """Read one record per piece of work and count pieces that predate reviews.
     Attempts of one piece of work are joined as the pane joins them (`retry_of`, then `x`/`x-r2` naming)."""
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
     today = datetime.date.today()
+    states = _stats_auto_states(runs)
+
+    def in_window(run, started):
+        return (run_in_days(run, days, today)
+                and (not since or started is not None and started >= since)
+                and (not until or started is not None and started < until))
 
     def text(path):
         try:
@@ -2688,7 +2832,7 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
     attempts = {}
     for run in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
         d = os.path.join(runs, run)
-        if not os.path.isdir(d):
+        if run.startswith(".") or not os.path.isdir(d):
             continue
         for tid in sorted(os.listdir(d)):
             t = os.path.join(d, tid)
@@ -2714,18 +2858,19 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
         msg = f"muster: ledger {path}: {err}"
         if ledger_errors is not None:
             ledger_errors.append(msg)
-        else:
-            print(msg, file=sys.stderr)
+        print(msg, file=sys.stderr)
 
     conn = None
     ledger_rows = []
     ledger_attempts = {}
     owner = {}
+    goal_rows = {}
     try:
         try:
             path = ledger_path(cfg)
-            if resolve_repos or os.path.exists(path):
-                conn = open_ledger(path, create=resolve_repos)
+            create = resolve_repos or bool(states)
+            if create or os.path.exists(path):
+                conn = open_ledger(path, create=create)
                 rows = conn.execute("SELECT key, run, started, schema, data FROM pieces ORDER BY key").fetchall()
                 parsed_attempts = {}
                 parsed_owner = {}
@@ -2741,6 +2886,8 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
                 ledger_rows = rows
                 ledger_attempts = parsed_attempts
                 owner = parsed_owner
+                if create or conn.execute("SELECT 1 FROM sqlite_master WHERE name='auto_goals'").fetchone():
+                    goal_rows = _read_auto_goals(conn, ledger_fail)
         except (sqlite3.Error, OSError, ValueError, TypeError) as e:
             if conn is not None:
                 conn.close()
@@ -2756,7 +2903,18 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
             if not parent and retry_of in owner:
                 return owner[retry_of], 2
             hit = re.match(r"^(.*)-r(\d+)$", a["id"])
-            return f"{a['run']}/{hit[1] if hit else a['id']}", int(hit[2]) if hit else 1
+            if not hit:
+                return a["key"], 1
+            base, rnd = f"{a['run']}/{hit[1]}", int(hit[2])
+            # The preceding attempt can itself be a retry from another run.
+            previous = f"{base}-r{rnd - 1}"
+            if rnd > 2 and previous in attempts and previous not in seen:
+                work, prev_round = trace(attempts[previous], seen | {previous})
+                return work, prev_round + 1
+            if base in attempts and base not in seen:
+                work, first_round = trace(attempts[base], seen | {base})
+                return work, first_round + rnd - 1
+            return owner.get(base, base), rnd
 
         works = {}
         for a in attempts.values():
@@ -2769,9 +2927,10 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
 
         # Unfiltered live keys: a piece whose folder exists in runsDir is never pulled back from the ledger.
         live_keys = set(works)
-        if days is not None:
-            works = {work: items for work, items in works.items()
-                     if run_in_days(work.split("/", 1)[0], days, today)}
+        # Collect complete goals before applying the independent piece date window.
+        goal_pieces = {gid: [] for gid, (st, _) in states.items()
+                       if st["status"] != AUTO_ACTIVE and not goal_rows.get(gid, {}).get("ended")}
+        saved_pieces = {gid: [] for gid in goal_pieces}
 
         def last_verdict(a):
             verdicts = VERDICT.findall(a["review"])
@@ -2789,7 +2948,8 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
                 (fixes and (m.get("changes") or "").startswith("0 files"))
 
         if resolve_repos:
-            resolve_stats_repos([a for items in works.values() for a in items])
+            resolve_stats_repos([a for work, items in works.items()
+                                 if run_in_days(work.split("/", 1)[0], days, today) for a in items])
         records = []
         legacy = 0
         to_write = []
@@ -2799,15 +2959,16 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
                 continue
             first = min(counted, key=lambda a: (a["started"] or datetime.datetime.min, a["round"]))
             started = first["started"]
-            if since and (started is None or started < since):
-                continue
-            if until and (started is None or started >= until):
+            run_name = work.split("/", 1)[0]
+            selected = in_window(run_name, started)
+            if not selected and first["meta"].get("goal_id") not in goal_pieces:
                 continue
             started_str = started.strftime("%Y-%m-%d %H:%M:%S") if started else None
-            run_name = work.split("/", 1)[0]
             attempt_keys = sorted(a["key"] for a in items)
             newest = max(counted, key=lambda a: (a["round"], a["started"] or datetime.datetime.min))
             if newest["status"] == "done" and "changes" not in newest["meta"]:
+                if not selected:
+                    continue
                 legacy += 1
                 if resolve_repos:
                     data = json.dumps({"legacy": True, "_attempts": attempt_keys}, ensure_ascii=False)
@@ -2862,6 +3023,7 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
                     lines_removed += int(changes[2])
 
             record.update(
+                goal_id=meta.get("goal_id") or None,
                 started=started, settled=settled, accepted=ok, open=not settled,
                 first_pass=ok and rounds == 1 and not claude_fixed and "Fixed in:" not in newest["review"],
                 attempts=rounds, outside_failures=len(counted) - rounds, needs_fixes=sent_back, claude_fixed=claude_fixed,
@@ -2877,6 +3039,10 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
                 worker_s=round(sum(worker_secs), 1) if worker_secs else None,
                 billing=stats_billing(billing),
             )
+            if record["goal_id"] in goal_pieces:
+                goal_pieces[record["goal_id"]].append(record)
+            if not selected:
+                continue
             records.append(record)
             if resolve_repos and settled:
                 data = json.dumps({**record, "started": started_str, "_attempts": attempt_keys}, ensure_ascii=False)
@@ -2900,14 +3066,18 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
         extra_records, extra_legacy = [], 0
         try:
             for key, row_run, row_started, row_schema, row_data in ledger_rows:
-                if key in live_keys or not run_in_days(row_run, days, today):
+                if key in live_keys:
                     continue
-                row_dt = stats_when(row_started)
-                if since and (row_dt is None or row_dt < since):
-                    continue
-                if until and (row_dt is None or row_dt >= until):
+                selected = in_window(row_run, stats_when(row_started))
+                if not selected and not goal_pieces:
                     continue
                 rec = decode_ledger_row(row_data, row_schema)
+                if rec and rec.get("goal_id") in goal_pieces:
+                    goal_pieces[rec["goal_id"]].append(rec)
+                    surviving = [attempts[k] for k in ledger_attempts[key] if k in attempts and attempts[k]["counted"]]
+                    saved_pieces[rec["goal_id"]].append((rec, surviving))
+                if not selected:
+                    continue
                 if rec is None:
                     extra_legacy += 1
                 else:
@@ -2916,6 +3086,36 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
             legacy += extra_legacy
         except (ValueError, TypeError) as e:
             ledger_fail(e)
+
+        launches = {gid: [] for gid in goal_pieces}
+        if launches:
+            for a in attempts.values():
+                gid = a["meta"].get("goal_id")
+                if gid in launches and a["meta"].get("started"):
+                    launches[gid].append(a)
+        for gid, (st, directory) in states.items():
+            stored = goal_rows.get(gid, {})
+            if stored.get("ended") and st["status"] == AUTO_ACTIVE:
+                continue
+            data = stored.get("data", {})
+            if gid in goal_pieces:
+                data = _auto_snapshot(st, directory, goal_pieces[gid], launches[gid], saved_pieces[gid])
+                # The terminal state is visible before stop/deadline cancellation finishes.
+                canceling = st["status"] not in ("task_limited", "budget_limited") and any(
+                    not a["finished"] and a["status"].startswith(("queued", "running")) for a in launches[gid])
+                if conn is not None and not canceling:
+                    try:
+                        with conn:
+                            _write_auto_goal(conn, st, data)
+                    except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+                        ledger_fail(e)
+            goal_rows[gid] = dict(started=stats_when(st["started"]), ended=stats_when(st["ended"]),
+                                  status=st["status"], data=data)
+        if goals is not None:
+            for goal in goal_rows.values():
+                started = goal["started"]
+                if started and in_window(started.strftime("%Y%m%d"), started):
+                    goals.append(goal)
     finally:
         if conn is not None:
             conn.close()
@@ -2965,8 +3165,39 @@ def stats_groups(records, by):
         yield key, groups[key]
 
 
+def auto_summary(goals):
+    """Only terminal snapshots contribute to outcomes, time, work and usage."""
+    ended = [g for g in goals if g["ended"] and g["status"] != AUTO_ACTIVE]
+    snapshots = [g["data"] for g in ended]
+    totals = {field: sum(s.get(field, 0) for s in snapshots) for field in AUTO_GOAL_COUNTS}
+    outcomes = {status: sum(g["status"] == status for g in ended)
+                for status in (*AUTO_MODEL_END_STATUSES, *AUTO_LIMIT_STATUSES)}
+    seconds = [(g["ended"] - g["started"]).total_seconds() for g in ended]
+    wall = "-"
+    if seconds:
+        wall = f"{_fmt_auto_duration(sum(seconds))} total, {_fmt_auto_duration(statistics.median(seconds))} median"
+    complete = all(s.get("usage_complete", True) for s in snapshots)
+    costs = [s["usd"] for s in snapshots if s.get("usd") is not None]
+    partial = not complete or any(s.get("priced_partially") or (s.get("attempts") and s.get("usd") is None)
+                                  for s in snapshots)
+
+    def rate(count, total):
+        return f"{100 * count / total:.0f}%" if total else "-"
+
+    totals.update(
+        goals=f"{len(goals)} ({len(ended)} ended, {len(goals) - len(ended)} active)",
+        goal_success=rate(outcomes["complete"], len(ended)), outcomes=outcomes, wall=wall,
+        task_success=rate(totals["accepted"], totals["settled"]),
+        first_pass_rate=rate(totals["first_pass"], totals["accepted"]),
+        tokens=("" if complete else "≥") + str(round(totals["tokens_in"] + totals["tokens_out"])),
+        cost=(("≥" if partial else "") + f"${sum(costs):.2f}") if costs else "-",
+    )
+    return totals
+
+
 def stats(cfg, days=None, since=None, until=None, by=DEFAULT_STATS_FIELDS):
-    records, legacy = stats_records(cfg, days, since, until, resolve_repos="repo" in by)
+    goals = []
+    records, legacy = stats_records(cfg, days, since, until, resolve_repos="repo" in by, goals=goals)
     header = (*by, "settled", "accepted", "open", "first_pass", "attempts_per_work",
               "blocked", "check_failed", "needs_fixes", "claude_fixed", "outside_failures",
               "median_minutes", "tokens_per_accepted", "usd_per_accepted", "billing")
@@ -2993,6 +3224,21 @@ def stats(cfg, days=None, since=None, until=None, by=DEFAULT_STATS_FIELDS):
         lines.append(f"{legacy} pieces of work from before reviews were recorded are left out.")
     if small_sample:
         lines.append("Rows with fewer than 30 settled pieces of work are small samples: only large differences are meaningful.")
+    if goals:
+        g = auto_summary(goals)
+        lines.extend([
+            "", "Auto",
+            f"Goals started: {g['goals']}",
+            f"Goal success rate: {g['goal_success']}",
+            "Outcomes: " + ", ".join(f"{status} {n}" for status, n in g["outcomes"].items()),
+            f"Wall duration: {g['wall']}",
+            f"New tasks: {g['new_tasks']}, retries: {g['retries']}, attempts: {g['attempts']}",
+            f"Settled: {g['settled']}, accepted: {g['accepted']}, open: {g['open']}",
+            f"Task success rate: {g['task_success']}, first pass: {g['first_pass_rate']}",
+            f"Blocked: {g['blocked']}, check failed: {g['check_failed']}",
+            f"Decisions: {g['decisions']}",
+            f"Worker tokens recorded: {g['tokens']}, cost: {g['cost']}",
+        ])
     return "\n".join(lines)
 
 
@@ -3265,13 +3511,8 @@ def _archive_auto_dir_locked(runs, session, now_ts):
     return dest
 
 
-def _valid_usage_tokens(path):
-    """Return (input, output) ints when `usage` is valid JSON with non-negative int input/output, else None."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            u = json.load(f)
-    except (OSError, ValueError):
-        return None
+def _valid_usage_tokens(u):
+    """Return (input, output) ints for non-negative integer token counts, else None."""
     if not isinstance(u, dict):
         return None
     inp, out = u.get("input"), u.get("output")
@@ -3315,7 +3556,7 @@ def auto_goal_usage(runs, goal_id):
             status = ""
         if "finished" not in m and (live(m, status) or status.startswith(("queued", "running"))):
             in_flight += 1
-        tok = _valid_usage_tokens(os.path.join(task, "usage"))
+        tok = _valid_usage_tokens(load_json(os.path.join(task, "usage"), None))
         if tok is not None:
             tokens_in += tok[0]
             tokens_out += tok[1]
@@ -3333,11 +3574,15 @@ def auto_goal_usage(runs, goal_id):
 
 def read_auto_decisions(runs, session):
     """Read `decisions.jsonl`, preserving valid entries and marking malformed lines as corrupt."""
-    entries = []
     try:
         path = auto_decisions_path(runs, session)
     except ValueError:
-        return entries
+        return []
+    return _read_decisions_file(path)
+
+
+def _read_decisions_file(path):
+    entries = []
     if not os.path.isfile(path):
         return entries
     try:
@@ -3392,6 +3637,7 @@ def _finish_auto_deadline(task, runs, session, goal_id, cfg, *, check_note=False
     append_meta(task, canceled="auto deadline", **extra)
     log_event(task, "canceled", cfg=cfg, reason="auto deadline")
     finish(task, 128 + signal.SIGTERM, "canceled: auto deadline", cfg=cfg)
+    _record_auto_ledger(cfg)
     return 128 + signal.SIGTERM
 
 
@@ -3578,6 +3824,8 @@ def auto_start(cfg, session, goal_file, *, title=None, hours=None, until=None,
             pass
     if expired_old_id:
         _cancel_goal_tasks(runs, expired_old_id, "auto deadline", cfg=cfg)
+        _record_auto_ledger(cfg)
+    _record_auto_ledger(cfg, start=state)
     tz = datetime.datetime.fromtimestamp(deadline_ts).astimezone().strftime("%z")
     tz_fmt = f"{tz[:3]}:{tz[3:]}" if len(tz) == 5 else tz
     print(f"goal_id={goal_id}")
@@ -3651,6 +3899,7 @@ def auto_cycle(cfg, session, kind, *, blocker=None, acceptance=None, now_ts=None
             gid = st["id"]
     if cancel_id:
         _cancel_goal_tasks(runs, cancel_id, cancel_reason, cfg=cfg)
+        _record_auto_ledger(cfg)
     if end_st is not None:
         print(f"muster: auto goal {gid} is {end_st}, not active", file=sys.stderr)
         return 1
@@ -3701,6 +3950,7 @@ def auto_decide(cfg, session, *, why, question="", choice="", alternatives="", r
             gid = st["id"]
     if cancel_id:
         _cancel_goal_tasks(runs, cancel_id, cancel_reason, cfg=cfg)
+        _record_auto_ledger(cfg)
     if end_st is not None:
         print(f"muster: auto goal {gid} is {end_st}, not active", file=sys.stderr)
         return 1
@@ -3872,9 +4122,11 @@ def auto_end(cfg, session, target_status, *, reason, summary_file=None, now_ts=N
             ended_id = st["id"]
     if expired_id:
         _cancel_goal_tasks(runs, expired_id, "auto deadline", cfg=cfg)
+        _record_auto_ledger(cfg)
         print(f"muster: auto goal {expired_id} reached its deadline (time_limited cannot be overwritten)", file=sys.stderr)
         return 1
     _cancel_goal_tasks(runs, ended_id, short(f"auto {target_status}: {clean_reason}", 120), cfg=cfg)
+    _record_auto_ledger(cfg)
     print(f"auto ended: {ended_id} ({target_status})")
     return 0
 
@@ -4053,25 +4305,34 @@ def _auto_eval_locked(runs, session, goal_id, *, is_retry=False, check_limits=Tr
         if st["attempts_started"] >= max_attempts:
             _flip_auto_terminal_locked(runs, session, st, "task_limited",
                                        f"attempt limit reached ({st['attempts_started']}/{max_attempts})", now_ts=ts)
-            return {"ok": False, "status": "task_limited", "state": st, "cancel_goal": None, "cancel_reason": ""}
+            return {"ok": False, "status": "task_limited", "state": st, "cancel_goal": None, "freeze": True}
         if not is_retry and st["tasks_started"] >= st["max_tasks"]:
             _flip_auto_terminal_locked(runs, session, st, "task_limited",
                                        f"new-task limit reached ({st['tasks_started']}/{st['max_tasks']})", now_ts=ts)
-            return {"ok": False, "status": "task_limited", "state": st, "cancel_goal": None, "cancel_reason": ""}
+            return {"ok": False, "status": "task_limited", "state": st, "cancel_goal": None, "freeze": True}
         if st["budget_tokens"] is not None:
             usage = auto_goal_usage(runs, goal_id)
             if not usage["usage_complete"]:
                 _flip_auto_terminal_locked(
                     runs, session, st, "budget_limited",
                     f"usage incomplete on finished attempt ({', '.join(usage['missing_usage'][:3])})", now_ts=ts)
-                return {"ok": False, "status": "budget_limited", "state": st, "cancel_goal": None, "cancel_reason": ""}
+                return {"ok": False, "status": "budget_limited", "state": st, "cancel_goal": None, "freeze": True}
             if usage["tokens_used"] >= st["budget_tokens"]:
                 _flip_auto_terminal_locked(
                     runs, session, st, "budget_limited",
                     f"token budget reached ({usage['tokens_used']}/{st['budget_tokens']} worker tokens recorded)",
                     now_ts=ts)
-                return {"ok": False, "status": "budget_limited", "state": st, "cancel_goal": None, "cancel_reason": ""}
+                return {"ok": False, "status": "budget_limited", "state": st, "cancel_goal": None, "freeze": True}
     return {"ok": True, "state": st}
+
+
+def _finish_auto_refusal(runs, ev, cfg=None, exclude_task=None):
+    if ev["cancel_goal"]:
+        _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"], cfg=cfg, exclude_task=exclude_task)
+    if ev["cancel_goal"] or ev.get("freeze"):
+        if cfg is None:  # wait also works without a config file.
+            cfg = {**_optional_config(), "runsDir": runs}
+        _record_auto_ledger(cfg)
 
 
 # ---------- running ----------
@@ -4495,8 +4756,7 @@ def recheck(cfg, task, check=None):
         with _runs_lock(runs):
             ev = _auto_eval_locked(runs, session, goal_id, check_limits=False)
         if not ev["ok"]:
-            if ev["cancel_goal"]:
-                _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"], cfg=cfg, exclude_task=task)
+            _finish_auto_refusal(runs, ev, cfg, task)
             print(_format_auto_refused(ev["status"], ev["state"]), file=sys.stderr)
             return 3
         goal_deadline_at = ev["state"]["deadline_at"]
@@ -4531,6 +4791,7 @@ def recheck(cfg, task, check=None):
         append_meta(task, canceled="auto deadline", exit=128 + signal.SIGTERM)
         write_status(task, "canceled: auto deadline")
         log_event(task, "canceled", cfg=cfg, reason="auto deadline")
+        _record_auto_ledger(cfg)
         return 128 + signal.SIGTERM
     log_event(task, "recheck", cfg=cfg, result="pass" if crc == 0 else "fail", exit=crc)
     if crc == 0:
@@ -4828,8 +5089,7 @@ def wait_task(task, grace=0, *, _from_run=False):
             with _runs_lock(runs):
                 ev = _auto_eval_locked(runs, session, gid, check_limits=False)
             if not ev["ok"]:
-                if ev["cancel_goal"]:
-                    _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"])
+                _finish_auto_refusal(runs, ev)
                 print(_format_auto_refused(ev["status"], ev["state"]), file=sys.stderr)
                 return 3
     deadline = time.time() + grace
@@ -4898,8 +5158,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         with _runs_lock(runs):
             ev = _auto_eval_locked(runs, session, goal_id, check_limits=False)
         if not ev["ok"]:
-            if ev["cancel_goal"]:
-                _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"], cfg=cfg, exclude_task=task)
+            _finish_auto_refusal(runs, ev, cfg, task)
             return refuse_auto(task, cfg, goal_id, ev["status"], ev["state"], names=names, cwd=cwd,
                                session=session, after=after, priority=priority, retried="", tier=tier)
     elif _valid_session_id(session):
@@ -4917,6 +5176,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
                     active_st = st
         if cancel_gid:
             _cancel_goal_tasks(runs, cancel_gid, cancel_why, cfg=cfg, exclude_task=task)
+            _record_auto_ledger(cfg)
         if active_st is not None:
             return refuse_auto(task, cfg, active_st["id"], "active", active_st, missing_id=True,
                                names=names, cwd=cwd, session=session, after=after, priority=priority,
@@ -4935,8 +5195,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         with _runs_lock(runs):
             ev = _auto_eval_locked(runs, session, goal_id, is_retry=bool(retried), check_limits=True)
         if not ev["ok"]:
-            if ev["cancel_goal"]:
-                _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"], cfg=cfg, exclude_task=task)
+            _finish_auto_refusal(runs, ev, cfg, task)
             return refuse_auto(task, cfg, goal_id, ev["status"], ev["state"], names=names, cwd=cwd,
                                session=session, after=after, priority=priority, retried=retried, tier=tier)
     if t:
@@ -5049,8 +5308,7 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 with _runs_lock(runs):
                     ev = _auto_eval_locked(runs, session, goal_id, is_retry=bool(retried), check_limits=True)
                 if not ev["ok"]:
-                    if ev["cancel_goal"]:
-                        _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"], cfg=cfg, exclude_task=task)
+                    _finish_auto_refusal(runs, ev, cfg, task)
                     return refuse_auto(task, cfg, goal_id, ev["status"], ev["state"], in_detached=True)
                 sleep_s = min(QUEUE_POLL_S, max(0.05, ev["state"]["deadline_at"] - time.time()))
             status = f"queued, waiting for disk: {free:.1f}G free on {mount_of(cwd)}, needs {min_free:g}G (minFreeGB)"
@@ -5138,9 +5396,7 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                     write_status(task, status)
                     shown = status
         if auto_refusal is not None:
-            if auto_refusal["cancel_goal"]:
-                _cancel_goal_tasks(runs, auto_refusal["cancel_goal"], auto_refusal["cancel_reason"],
-                                   cfg=cfg, exclude_task=task)
+            _finish_auto_refusal(runs, auto_refusal, cfg, task)
             return refuse_auto(task, cfg, goal_id, auto_refusal["status"], auto_refusal["state"], in_detached=True)
         sleep_s = min(QUEUE_POLL_S, max(0.05, poll_deadline - time.time())) if poll_deadline is not None else QUEUE_POLL_S
         time.sleep(sleep_s)
@@ -5440,8 +5696,9 @@ def main():
             sys.exit(__doc__)
         if "--json" in opts:
             import stats_view
-            records, legacy = stats_records(load_config(), days, since, until)
-            print(json.dumps(stats_view.view(records, legacy, datetime.date.today()), ensure_ascii=False))
+            goals = []
+            records, legacy = stats_records(load_config(), days, since, until, goals=goals)
+            print(json.dumps(stats_view.view(records, legacy, datetime.date.today(), goals), ensure_ascii=False))
         else:
             print(stats(load_config(), days, since, until, by))
         return

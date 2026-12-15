@@ -3316,6 +3316,255 @@ class Ledger(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(ledger)) as conn:
             return conn.execute("SELECT key, run, started, schema, data FROM pieces ORDER BY key").fetchall()
 
+    @staticmethod
+    def goal_rows(ledger):
+        with contextlib.closing(sqlite3.connect(ledger)) as conn:
+            return {gid: (status, ended, schema, json.loads(data)) for gid, status, ended, schema, data in
+                    conn.execute("SELECT id, status, ended, schema, data FROM auto_goals")}
+
+    def test_goal_freezes_outcomes_and_charges_each_started_attempt(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            runs, ledger, cfg = self.env(d)
+            card = pathlib.Path(d, "goal.md")
+            card.write_text("Private objective and acceptance")
+            self.assertEqual(M.auto_start(cfg, "s", card, title="Private title", budget_tokens=1234), 0)
+            gid, = self.goal_rows(ledger)
+            self.assertEqual(self.goal_rows(ledger)[gid], ("active", None, 1, {}))
+            self.assertEqual(M.auto_decide(cfg, "s", why="Private decision"), 0)
+            with (runs / ".auto-s" / "decisions.jsonl").open("a") as f:
+                f.write("broken\n" + json.dumps({"kind": "summary", "goal_id": gid}) + "\n")
+                f.write(json.dumps({"kind": "decision", "goal_id": "other"}) + "\n")
+            self.add(runs, "run", "manual", usage=self.usage(500, 500, 50))
+            self.add(runs, "run", "retake", retry_of="run/manual", goal_id=gid, usage=self.usage(1, 2, 1))
+            self.add(runs, "run", "first", goal_id=gid, status="failed: blocked", failure="blocked",
+                     usage=self.usage(3, 4, 2))
+            self.add(runs, "run", "fix", retry_of="run/first", goal_id=gid, check_before="fail",
+                     usage=self.usage(5, 6, None))
+            pending = self.add(runs, "run", "pending", goal_id=gid, review="", usage=self.usage(7, 8, 3))
+            self.add(runs, "run", "canceled", goal_id=gid, status="canceled: auto deadline",
+                     usage=self.usage(9, 10, 4))
+            self.add(runs, "run", "refused", goal_id=gid, started="", status="failed: refused, auto task_limited")
+            self.assertEqual(M.auto_end(cfg, "s", "blocked", reason="Private reason"), 0)
+            row = self.goal_rows(ledger)[gid]
+            status, ended, schema, data = row
+            self.assertEqual((status, schema), ("blocked", 1))
+            self.assertTrue(ended)
+            self.assertEqual((data["new_tasks"], data["retries"], data["attempts"]), (3, 2, 5))
+            self.assertEqual((data["settled"], data["accepted"], data["open"], data["first_pass"]), (1, 1, 1, 0))
+            self.assertEqual((data["blocked"], data["check_failed"], data["decisions"]), (1, 1, 1))
+            self.assertEqual((data["tokens_in"], data["tokens_out"], data["usd"]), (25, 30, 10))
+            self.assertTrue(data["usage_complete"] and data["priced_partially"])
+            self.assertEqual((data["max_tasks"], data["budget_tokens"]), (60, 1234))
+            self.assertTrue(M.stats_when(data["deadline"]))
+            (pending / "review.md").write_text("Verdict: Approved\nchanges-sha256: sha\n")
+            records, _ = M.stats_records(cfg)
+            self.assertEqual(sum(r["accepted"] for r in records), 3)
+            self.assertEqual(self.goal_rows(ledger)[gid], row)
+            with contextlib.closing(sqlite3.connect(ledger)) as conn:
+                self.assertNotIn("Private", "\n".join(conn.iterdump()))
+            text = M.stats(cfg)
+            self.assertIn("Worker tokens recorded: 55, cost: ≥$10.00", text)
+            self.assertIn("Task success rate: 100%, first pass: 0%", text)
+            self.assertIn("Blocked: 1, check failed: 1", text)
+
+    def test_cross_goal_retry_charges_usage_without_moving_the_outcome(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            runs, ledger, cfg = self.env(d)
+            card = pathlib.Path(d, "goal.md")
+            card.write_text("Goal")
+            start = int(time.time()) - 2
+            for i, session in enumerate(("a", "b")):
+                self.assertEqual(M.auto_start(cfg, session, card, now_ts=start + i), 0)
+            first, second = [M.load_auto_state(str(runs), session)[0]["id"] for session in ("a", "b")]
+            self.add(runs, "one", "root", goal_id=first, status="failed: unavailable", failure="provider",
+                     usage=self.usage(1, 2, 0.25))
+            self.add(runs, "two", "retry", goal_id=second, retry_of="one/root", usage=self.usage(3, 4, 0.5))
+            self.add(runs, "two", "open", goal_id=second, status="failed: unavailable", failure="infra",
+                     usage=self.usage(5, 6, 1))
+            for session in ("a", "b"):
+                self.assertEqual(M.auto_end(cfg, session, "stopped", reason="stop"), 0)
+            rows = self.goal_rows(ledger)
+            a, b = rows[first][3], rows[second][3]
+            self.assertEqual((a["accepted"], a["first_pass"], a["tokens_in"], a["usd"]), (1, 1, 1, 0.25))
+            self.assertEqual((b["accepted"], b["open"], b["new_tasks"], b["retries"]), (0, 1, 1, 1))
+            self.assertEqual((b["tokens_in"], b["tokens_out"], b["usd"]), (8, 10, 1.5))
+            M.stats_records(cfg)
+            shutil.rmtree(runs / "one")
+            with contextlib.closing(sqlite3.connect(ledger)) as conn, conn:
+                conn.execute("DELETE FROM auto_goals")
+            M.stats(cfg)
+            self.assertEqual(self.goal_rows(ledger), rows)
+
+    def test_stats_does_not_freeze_before_deadline_cancellation_finishes(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            runs, ledger, cfg = self.env(d)
+            card = pathlib.Path(d, "goal.md")
+            card.write_text("Goal")
+            self.assertEqual(M.auto_start(cfg, "s", card), 0)
+            gid, = self.goal_rows(ledger)
+            task = self.add(runs, "run", "working", goal_id=gid, status="running", finished="")
+            self.assertTrue(M._auto_flip_time_limited(str(runs), "s", gid))
+            M.stats(cfg)
+            self.assertEqual(self.goal_rows(ledger)[gid][0], "active")
+            (task / "usage").write_text(json.dumps(self.usage(7, 2, None)))
+            M.write_status(str(task), "canceled: auto deadline")
+            M.stats(cfg)
+            status, _, _, data = self.goal_rows(ledger)[gid]
+            self.assertEqual((status, data["open"], data["tokens_in"]), ("time_limited", 0, 7))
+
+    def test_goals_by_start_keep_overnight_work_and_leave_tsv_and_overview_ranges_alone(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            runs, ledger, cfg = self.env(d)
+            card = pathlib.Path(d, "goal.md")
+            card.write_text("Goal")
+            today = datetime.date.today()
+            day = today - datetime.timedelta(days=10)
+            start = datetime.datetime.combine(day, datetime.time(23))
+            end = start + datetime.timedelta(hours=7)
+            since = M.stats_bound(f"{day} 23:00")
+            until = M.stats_bound(str(day), until=True)
+            no_goals = M.stats(cfg)
+            self.assertEqual(M.auto_start(cfg, "s", card, now_ts=start.timestamp(), hours=12), 0)
+            gid, = self.goal_rows(ledger)
+            run = end.strftime("%Y%m%d-run")
+            self.add(runs, run, "done", goal_id=gid, started=str(end - datetime.timedelta(hours=2)),
+                     finished=str(end), usage=self.usage(12, 4, 0.5))
+            self.add(runs, run, "failed", goal_id=gid, started=str(end - datetime.timedelta(hours=1)),
+                     finished=str(end), status="failed: check", failure="task")
+            self.assertEqual(M.auto_end(cfg, "s", "complete", reason="finished", now_ts=end.timestamp()), 0)
+            # Force a date-filtered call to backfill before the piece window drops the overnight tasks.
+            ledger.unlink()
+            text = M.stats(cfg, since=since, until=until)
+            table, auto = text.split("\n\nAuto\n")
+            self.assertEqual(table, no_goals)
+            self.assertNotIn("\t", auto)
+            self.assertIn("Goals started: 1 (1 ended, 0 active)", auto)
+            self.assertIn("Wall duration: 7h 00m total, 7h 00m median", auto)
+            self.assertIn("Settled: 2, accepted: 1, open: 0", auto)
+            self.assertIn("Task success rate: 50%, first pass: 100%", auto)
+            self.assertIn("Worker tokens recorded: ≥16, cost: ≥$0.50", auto)
+            self.assertEqual(self.goal_rows(ledger)[gid][3]["accepted"], 1)
+            self.assertEqual(M.stats(cfg, until=since), no_goals)
+            self.assertNotIn("\nAuto\n", M.stats(cfg, days=10))
+            self.assertIn(auto, M.stats(cfg, days=11, by=("repo", "type", "worker")))
+            next_day = M.stats(cfg, since=M.stats_bound(str(end.date())))
+            self.assertNotIn("\nAuto\n", next_day)
+            self.assertEqual(self.table(next_day)[0]["settled"], "2")
+            result = Cli.run_cli(cfg, "stats", "--json", "--since", f"{day} 23:00", "--until", str(day))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            view = json.loads(result.stdout)
+            self.assertEqual((view["version"], view["labels"]["tabs"]), (3, ["Overview", "Repos", "Workers", "Models"]))
+            all_time, week, month = [dict(r["metrics"]) for r in view["ranges"]]
+            self.assertNotIn("Auto goals", week)
+            for metrics in (all_time, month):
+                self.assertEqual(metrics["Accepted"], "0")
+                self.assertEqual(metrics["Auto goals"], "1 (1 ended, 0 active)")
+                self.assertEqual(metrics["Goal success rate"], "100%")
+                self.assertEqual(metrics["Auto wall duration"], "7h 00m total, 7h 00m median")
+                self.assertEqual(metrics["Auto accepted"], "1")
+                self.assertEqual(metrics["Auto task success rate"], "50%")
+                self.assertEqual(metrics["Auto decisions"], "0")
+
+    def test_live_active_and_frozen_zero_task_goals(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            runs, ledger, cfg = self.env(d)
+            card = pathlib.Path(d, "goal.md")
+            card.write_text("Goal")
+            start = datetime.datetime(2026, 11, 18, 10)
+            self.assertEqual(M.auto_start(cfg, "s", card, now_ts=start.timestamp()), 0)
+            active_path = runs / ".auto-s" / "state.json"
+            active = json.loads(active_path.read_text())
+            with contextlib.closing(sqlite3.connect(ledger)) as conn, conn:
+                conn.execute("UPDATE auto_goals SET started='2000-01-01 00:00:00'")
+            live = M.stats(cfg, since=start)
+            self.assertIn("Goals started: 1 (0 ended, 1 active)", live)
+            self.assertIn("Goal success rate: -", live)
+            self.assertIn("Wall duration: -", live)
+            self.assertEqual(M.auto_end(cfg, "s", "complete", reason="met", now_ts=start.timestamp() + 60), 0)
+            frozen = self.goal_rows(ledger)[active["id"]]
+            self.assertEqual((frozen[0], frozen[3]["attempts"], frozen[3]["open"]), ("complete", 0, 0))
+            M._record_auto_ledger(cfg, start=active)
+            self.assertEqual(self.goal_rows(ledger)[active["id"]], frozen)
+            with contextlib.closing(sqlite3.connect(ledger)) as conn, conn:
+                conn.execute("UPDATE auto_goals SET status='blocked', started='2000-01-01 00:00:00'")
+            self.assertIn("Goal success rate: 100%", M.stats(cfg, since=start))
+            with contextlib.closing(sqlite3.connect(ledger)) as conn, conn:
+                conn.execute("UPDATE auto_goals SET status='complete', started=?", (str(start),))
+            active_path.write_text(json.dumps(active))
+            for i, session in enumerate(("stopped", "active"), 1):
+                self.assertEqual(M.auto_start(cfg, session, card, now_ts=start.timestamp() + i), 0)
+            self.assertEqual(M.auto_end(cfg, "stopped", "stopped", reason="stop", now_ts=start.timestamp() + 181), 0)
+            text = M.stats(cfg)
+            self.assertIn("Goals started: 3 (2 ended, 1 active)", text)
+            self.assertIn("Goal success rate: 50%", text)
+            self.assertIn("complete 1, blocked 0, stopped 1", text)
+            self.assertIn("Wall duration: 4m00s total, 2m00s median", text)
+            self.assertIn("Task success rate: -, first pass: -", text)
+            self.assertIn("Worker tokens recorded: 0, cost: -", text)
+            shutil.rmtree(runs)
+            self.assertEqual(M.stats(cfg), text)
+
+    def test_backfill_current_and_archived_state_from_live_then_ledger_pieces(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            runs, ledger, cfg = self.env(d)
+            card = pathlib.Path(d, "goal.md")
+            card.write_text("Goal")
+            folder = runs / ".auto-s"
+            self.assertEqual(M.auto_start(cfg, "s", card), 0)
+            first, = self.goal_rows(ledger)
+            self.assertEqual(M.auto_decide(cfg, "s", why="Keep this private"), 0)
+            self.add(runs, "run", "work", goal_id=first, usage=self.usage(7, 3, 0.25))
+            self.assertEqual(M.auto_end(cfg, "s", "complete", reason="ok"), 0)
+            self.assertEqual(M.auto_start(cfg, "s", card), 0)
+            second = json.loads((folder / "state.json").read_text())["id"]
+            self.assertEqual(M.auto_end(cfg, "s", "blocked", reason="blocked"), 0)
+            (folder / "goal.md").unlink()
+            (folder / "history" / first / "goal.md").unlink()
+            for args in (("stats", "--by", "repo"), ("stats", "--json"), ("clean",)):
+                with self.subTest(args=args):
+                    with contextlib.closing(sqlite3.connect(ledger)) as conn, conn:
+                        conn.execute("DELETE FROM auto_goals WHERE id=?", (first,))
+                        conn.execute("UPDATE auto_goals SET status='active', ended=NULL, data='{}' WHERE id=?", (second,))
+                    result = Cli.run_cli(cfg, *args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    rows = self.goal_rows(ledger)
+                    self.assertEqual((rows[first][0], rows[second][0]), ("complete", "blocked"))
+                    data = rows[first][3]
+                    self.assertEqual((data["accepted"], data["decisions"], data["tokens_in"], data["usd"]),
+                                     (1, 1, 7, 0.25))
+                    if (runs / "run").exists():
+                        shutil.rmtree(runs / "run")
+            saved = M.stats(cfg)
+            shutil.rmtree(folder)
+            self.assertEqual(M.stats(cfg), saved)
+
+    def test_auto_ledger_errors_warn_and_keep_live_stats(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            ledger.mkdir()
+            card = pathlib.Path(d, "goal.md")
+            card.write_text("Goal")
+            for args in (("auto", "start", "s", "--goal-file", str(card)),
+                         ("auto", "end", "s", "complete", "--reason", "done"), ("stats",)):
+                result = Cli.run_cli(cfg, *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"muster: ledger {ledger}:", result.stderr)
+            self.assertIn("Goals started: 1 (1 ended, 0 active)", result.stdout)
+            self.assertIn("Goal success rate: 100%", result.stdout)
+
+    def test_bad_goal_snapshot_warns_without_hiding_other_goals(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            with contextlib.closing(M.open_ledger(str(ledger))) as conn, conn:
+                for gid, data in (("bad", '{"accepted":"bad"}'), ("good", '{"accepted":1,"settled":1}')):
+                    conn.execute("INSERT INTO auto_goals VALUES (?, 's', '2026-11-18 10:00:00', "
+                                 "'2026-11-18 10:01:00', 'complete', 1, ?, '2026-11-18 10:01:00')", (gid, data))
+            result = Cli.run_cli(cfg, "stats", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"muster: ledger {ledger}:", result.stderr)
+            metrics = dict(json.loads(result.stdout)["ranges"][0]["metrics"])
+            self.assertEqual(metrics["Auto goals"], "1 (1 ended, 0 active)")
+
     def test_settled_piece_survives_deleting_its_run_folder(self):
         with tempfile.TemporaryDirectory() as d:
             runs, ledger, cfg = self.env(d)
@@ -3494,6 +3743,31 @@ class Ledger(unittest.TestCase):
                         self.assertEqual(dict(data["ranges"][0]["metrics"])["Accepted"], "1")
                     else:
                         self.assertEqual(self.table(res.stdout)[0]["accepted"], "1")
+
+    def test_goal_id_follows_first_counted_attempt_across_mixed_retries(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, ledger, cfg = self.env(d)
+            self.add(runs, ".auto-hidden", "ignored")
+            self.add(runs, "one", "queued", started="", goal_id="queued")
+            self.add(runs, "one", "cancel", retry_of="one/queued", goal_id="canceled",
+                     status="canceled: auto deadline")
+            self.add(runs, "one", "first", retry_of="one/cancel", goal_id="first",
+                     status="failed: blocked", failure="blocked")
+            self.add(runs, "two", "fix", retry_of="one/first", goal_id="second", status="failed: check")
+            self.add(runs, "two", "fix-r2", goal_id="second")
+            self.add(runs, "two", "manual")
+            self.add(runs, "two", "retake", retry_of="two/manual", goal_id="second")
+            records, _ = M.stats_records(cfg)
+            self.assertEqual(len(records), 2)
+            piece, manual = records
+            self.assertEqual((piece["goal_id"], piece["accepted"], piece["blocked"], piece["attempts"]),
+                             ("first", True, True, 3))
+            self.assertIsNone(manual["goal_id"])
+            row = self.db_rows(ledger)[0]
+            self.assertEqual((row[3], json.loads(row[4])["goal_id"]), (3, "first"))
+            old = json.loads(row[4])
+            del old["goal_id"]
+            self.assertIsNone(M.decode_ledger_row(json.dumps(old), 2)["goal_id"])
 
     def test_older_schema_row_fills_missing_fields_with_zero_values(self):
         with tempfile.TemporaryDirectory() as d:
@@ -5314,6 +5588,9 @@ class AutoMode(unittest.TestCase):
             self.assertIn("MUSTER_AUTO_REFUSED status=task_limited tasks=1/1", r4.stderr)
             st = json.loads((runs / ".auto-sess-r" / "state.json").read_text())
             self.assertEqual(st["status"], "task_limited")
+            status, _, _, data = Ledger.goal_rows(cfg["ledger"])[gid]
+            self.assertEqual((status, data["new_tasks"], data["retries"], data["attempts"]),
+                             ("task_limited", 1, 2, 3))
 
     def test_budget_tokens_prelaunch_gate_and_incomplete_usage(self):
         with tempfile.TemporaryDirectory() as d:
@@ -5351,6 +5628,9 @@ class AutoMode(unittest.TestCase):
             self.assertEqual(r3.returncode, 3)
             self.assertIn("MUSTER_AUTO_REFUSED status=budget_limited tasks=2/60", r3.stderr)
             self.assertEqual(json.loads((runs / ".auto-sess-tok" / "state.json").read_text())["status"], "budget_limited")
+            status, _, _, data = Ledger.goal_rows(cfg["ledger"])[gid]
+            self.assertEqual((status, data["tokens_in"], data["tokens_out"], data["usd"]),
+                             ("budget_limited", 700, 200, None))
 
             # Missing/corrupt usage on a finished attempt sets usage_complete=False and blocks launches when budget set.
             r_new = self._env_cli(cfg, "auto", "start", "sess-tok", "--goal-file", str(g), "--budget-tokens", "10000")
@@ -5365,6 +5645,7 @@ class AutoMode(unittest.TestCase):
             r5 = self._env_cli(cfg, "run", "w", str(t5), d, "--goal-id", gid2, session="sess-tok")
             self.assertEqual(r5.returncode, 3)
             self.assertIn("MUSTER_AUTO_REFUSED status=budget_limited", r5.stderr)
+            self.assertFalse(Ledger.goal_rows(cfg["ledger"])[gid2][3]["usage_complete"])
 
     def test_deadline_cancels_inflight_worker_and_waiting_or_running_check(self):
         # Case A: in-flight worker killed on deadline expiry.
@@ -5386,6 +5667,8 @@ class AutoMode(unittest.TestCase):
             self.assertNotEqual(r1.returncode, 0)
             self.assertEqual((t1 / "status").read_text().strip(), "canceled: auto deadline")
             self.assertEqual(json.loads((runs / ".auto-sess-dl1" / "state.json").read_text())["status"], "time_limited")
+            status, _, _, data = Ledger.goal_rows(cfg["ledger"])[gid]
+            self.assertEqual((status, data["new_tasks"], data["settled"], data["open"]), ("time_limited", 1, 0, 0))
 
             # Subsequent launch is refused as time_limited.
             t2 = self._make_task(runs, "after-dl")
