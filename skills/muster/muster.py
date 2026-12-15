@@ -2,12 +2,14 @@
 """Muster worker runner: run one task on one configured worker and record what happened.
 
     muster.py run <worker[,worker…]> <task-dir> <cwd> [--after A,B] [--priority N] [--check CMD] [--retry-of TASK-DIR]
-                                              [--tier low|standard|high]
+                                              [--tier low|standard|high] [--goal-id ID]
                                               queue until deps are done and one of the workers has a free slot
                                               (first in the list wins a tie), then run prompt.md on it; then run
                                               CMD (sh -c, in cwd) and fail the task if it fails;
-                                              exit 3 refused (`only`), 5 dependency failed, 1 the worker reported
-                                              BLOCKED or NEEDS_CONTEXT
+                                              --goal-id binds the launch to an active auto goal (required while
+                                              one is active for this session; terminal goals are refused forever);
+                                              exit 3 refused (`only`, `routing`, or auto limit/state), 5 dependency
+                                              failed, 1 the worker reported BLOCKED or NEEDS_CONTEXT
     muster.py wait <task-dir>                 wait for a detached task to finish (or mark it lost), print its
                                               runner.log and exit with the task's exit code (2 if no meta/status)
     muster.py cancel <task-dir> [reason]      stop a queued or running task; status becomes "canceled: reason"
@@ -41,6 +43,19 @@
                                               (~/.muster/ledger.db, config `ledger`) so stats outlive deleted
                                               runs; `stats --json`, `stats --by` with `repo`, and `clean` write
                                               settled work to it.
+    muster.py auto start <session> --goal-file PATH [--title T] [--hours N | --until DATETIME] [--max-tasks N]
+                                              [--budget-tokens N] [--acceptance-total N]
+                                              start a managed auto goal for <session>, archiving any ended goal
+                                              (--budget-tokens is a pre-launch gate on recorded worker tokens, not
+                                              an absolute ceiling)
+    muster.py auto cycle <session> progress|verified_wait|no_progress [--blocker KEY] [--acceptance K]
+                                              record one auto loop cycle, update streaks and acceptance progress
+    muster.py auto decide <session> [--task T] [--question Q] [--choice C] --why W [--alternatives A] [--risk R]
+                                              atomically append one decision entry to decisions.jsonl
+    muster.py auto status <session> [--json]  read-only live status (remaining time, tasks, attempts, worker tokens)
+    muster.py auto end <session> complete|blocked|stopped --reason TEXT [--summary-file PATH]
+                                              end an active auto goal and cancel its queued/running tasks (refuses
+                                              runner-owned limit statuses and overwriting *_limited states)
     muster.py workers [--json] [--refresh]    list configured workers and their live quota (5m cache; --refresh bypasses)
     muster.py detect                          JSON: Codex homes and claude-like CLIs found on this machine
     muster.py doctor                          check the config; exit 1 when something is wrong
@@ -50,6 +65,7 @@ root, overridden key by key by ~/.muster/prices.json. Events: ~/.muster/events.j
 (config `events`, append-only). Standard library only.
 """
 import concurrent.futures
+import contextlib
 import datetime
 import email.utils
 import fcntl
@@ -2980,6 +2996,1084 @@ def stats(cfg, days=None, since=None, until=None, by=DEFAULT_STATS_FIELDS):
     return "\n".join(lines)
 
 
+# ---------- auto ----------
+
+AUTO_STATE_VERSION = 1
+AUTO_DEFAULT_HOURS = 8.0
+AUTO_DEFAULT_MAX_TASKS = 60
+AUTO_ACTIVE = "active"
+AUTO_MODEL_END_STATUSES = ("complete", "blocked", "stopped")
+AUTO_LIMIT_STATUSES = ("time_limited", "task_limited", "budget_limited")
+AUTO_STATUSES = (AUTO_ACTIVE, *AUTO_MODEL_END_STATUSES, *AUTO_LIMIT_STATUSES)
+AUTO_CYCLE_KINDS = ("progress", "verified_wait", "no_progress")
+AUTO_GOAL_FILES = ("goal.md", "state.json", "decisions.jsonl", "summary.md")
+
+
+@contextlib.contextmanager
+def _runs_lock(runs):
+    os.makedirs(runs, exist_ok=True)
+    with open(os.path.join(runs, ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _valid_session_id(session):
+    if not isinstance(session, str) or not session or session.strip() != session:
+        return False
+    if session in (".", "..") or ".." in session or "/" in session or "\\" in session:
+        return False
+    if any(c in session for c in ("\x00", "\n", "\r")):
+        return False
+    return os.path.basename(session) == session
+
+
+def auto_dir(runs, session):
+    if not _valid_session_id(session):
+        raise ValueError(f"invalid session id {session!r}")
+    return os.path.join(runs, f".auto-{session}")
+
+
+def auto_state_path(runs, session):
+    return os.path.join(auto_dir(runs, session), "state.json")
+
+
+def auto_goal_path(runs, session):
+    return os.path.join(auto_dir(runs, session), "goal.md")
+
+
+def auto_decisions_path(runs, session):
+    return os.path.join(auto_dir(runs, session), "decisions.jsonl")
+
+
+def auto_summary_path(runs, session):
+    return os.path.join(auto_dir(runs, session), "summary.md")
+
+
+def auto_history_dir(runs, session):
+    return os.path.join(auto_dir(runs, session), "history")
+
+
+def auto_off_path(runs, session):
+    if not _valid_session_id(session):
+        raise ValueError(f"invalid session id {session!r}")
+    return os.path.join(runs, f".off-{session}")
+
+
+def _atomic_write_bytes(path, data):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(path, obj):
+    data = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, data)
+
+
+def _append_jsonl_line(path, obj):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o666)
+    try:
+        view = memoryview(line)
+        written = 0
+        while written < len(line):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _validate_auto_state_dict(st, session=None):
+    if not isinstance(st, dict):
+        return "state is not a JSON object"
+    if type(st.get("version")) is not int or st["version"] != AUTO_STATE_VERSION:
+        return f"unknown version {st.get('version')!r}"
+    if not _valid_session_id(st.get("id")):
+        return "missing or invalid id"
+    if not _valid_session_id(st.get("session_id")):
+        return "missing or invalid session_id"
+    if session is not None and st["session_id"] != session:
+        return f"session_id mismatch ({st['session_id']!r} != {session!r})"
+    if st.get("status") not in AUTO_STATUSES:
+        return f"unknown status {st.get('status')!r}"
+    for key in ("started_at", "deadline_at", "max_tasks"):
+        v = st.get(key)
+        if type(v) is not int or v <= 0:
+            return f"invalid {key}"
+    bt = st.get("budget_tokens")
+    if bt is not None and (type(bt) is not int or bt <= 0):
+        return "invalid budget_tokens"
+    for key in ("tasks_started", "attempts_started", "cycle_at", "acceptance_done",
+                "acceptance_total", "blocker_streak", "no_progress", "ended_at"):
+        v = st.get(key)
+        if type(v) is not int or v < 0:
+            return f"invalid {key}"
+    for key in ("started", "deadline", "last_cycle_kind", "blocker_key", "ended", "end_reason"):
+        if not isinstance(st.get(key), str):
+            return f"invalid {key}"
+    if st["last_cycle_kind"] and st["last_cycle_kind"] not in AUTO_CYCLE_KINDS:
+        return f"unknown last_cycle_kind {st['last_cycle_kind']!r}"
+    if "title" in st and not isinstance(st["title"], str):
+        return "invalid title"
+    return None
+
+
+def load_auto_state(runs, session):
+    """Return (state_dict, None) if valid, (None, None) if no auto dir exists, or (None, error) if broken."""
+    if not _valid_session_id(session):
+        return None, f"invalid session id {session!r}"
+    d = auto_dir(runs, session)
+    if not os.path.exists(d):
+        return None, None
+    sp = os.path.join(d, "state.json")
+    gp = os.path.join(d, "goal.md")
+    if not os.path.isfile(sp):
+        return None, f"missing {sp}"
+    try:
+        with open(sp, encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError) as e:
+        return None, f"unparseable {sp}: {e}"
+    why = _validate_auto_state_dict(st, session=session)
+    if why:
+        return None, f"invalid {sp}: {why}"
+    if not os.path.isfile(gp):
+        return None, f"missing {gp}"
+    try:
+        if not read_text(gp).strip():
+            return None, f"empty {gp}"
+    except OSError as e:
+        return None, f"unreadable {gp}: {e}"
+    return st, None
+
+
+def load_auto_history_state(runs, session, goal_id):
+    """Return archived state dict for `goal_id` under `.auto-<session>/history/<goal_id>/state.json`, or None."""
+    if not _valid_session_id(session) or not _valid_session_id(goal_id):
+        return None
+    sp = os.path.join(auto_history_dir(runs, session), goal_id, "state.json")
+    if not os.path.isfile(sp):
+        return None
+    try:
+        with open(sp, encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if _validate_auto_state_dict(st, session=session):
+        return None
+    return st if st.get("id") == goal_id else None
+
+
+def _goal_title(goal_path):
+    try:
+        for line in read_text(goal_path).splitlines():
+            s = line.strip()
+            if s:
+                return s.lstrip("#").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _parse_auto_until(value, now_ts):
+    """Parse an absolute deadline string into (epoch_int, local_str). Raises ValueError on bad or non-future time."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("empty --until value")
+    raw = value.strip()
+    dt = None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.datetime.strptime(raw, fmt)
+            break
+        except ValueError:
+            pass
+    if dt is None:
+        if ":" not in raw or ("T" not in raw and " " not in raw):
+            raise ValueError(f"expected absolute datetime YYYY-MM-DD HH:MM[:SS] or ISO-8601, got {value!r}")
+        try:
+            dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError as e:
+            raise ValueError(f"invalid --until datetime {value!r}: {e}") from e
+    ts = int(dt.timestamp())
+    if ts <= now_ts:
+        raise ValueError(f"deadline {value!r} is not in the future")
+    return ts, datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _new_goal_id(started_ts, runs, session):
+    prefix = datetime.datetime.fromtimestamp(started_ts).strftime("%Y%m%d-%H%M%S")
+    hist = auto_history_dir(runs, session)
+    st, _ = load_auto_state(runs, session)
+    cur = st.get("id") if st else None
+    for _ in range(32):
+        gid = f"{prefix}-{os.urandom(2).hex()}"
+        if gid != cur and not os.path.exists(os.path.join(hist, gid)):
+            return gid
+    raise RuntimeError("could not allocate unique goal_id")
+
+
+def _archive_auto_dir_locked(runs, session, now_ts):
+    d = auto_dir(runs, session)
+    if not os.path.isdir(d):
+        return None
+    present = [name for name in AUTO_GOAL_FILES if os.path.isfile(os.path.join(d, name))]
+    if not present:
+        return None
+    old_id = None
+    sp = os.path.join(d, "state.json")
+    if os.path.isfile(sp):
+        try:
+            with open(sp, encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict) and _valid_session_id(raw.get("id")):
+                old_id = raw["id"]
+        except (OSError, ValueError):
+            pass
+    if not old_id:
+        old_id = "corrupt-" + datetime.datetime.fromtimestamp(now_ts).strftime("%Y%m%d-%H%M%S")
+    hist = auto_history_dir(runs, session)
+    dest = os.path.join(hist, old_id)
+    suffix = 1
+    while os.path.exists(dest):
+        dest = os.path.join(hist, f"{old_id}-{suffix}")
+        suffix += 1
+    os.makedirs(dest, exist_ok=True)
+    for name in present:
+        src = os.path.join(d, name)
+        shutil.copy2(src, os.path.join(dest, name))
+    for name in ("decisions.jsonl", "summary.md"):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            os.unlink(p)
+    return dest
+
+
+def _valid_usage_tokens(path):
+    """Return (input, output) ints when `usage` is valid JSON with non-negative int input/output, else None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            u = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(u, dict):
+        return None
+    inp, out = u.get("input"), u.get("output")
+    if (isinstance(inp, bool) or not isinstance(inp, int) or inp < 0 or
+            isinstance(out, bool) or not isinstance(out, int) or out < 0):
+        return None
+    return inp, out
+
+
+def _goal_task_dirs(runs, goal_id):
+    """All task dirs under `runs` whose meta binds them to `goal_id`, skipping hidden top-level dirs."""
+    found = []
+    if not goal_id or not os.path.isdir(runs):
+        return found
+    for name in sorted(os.listdir(runs)):
+        if name.startswith("."):
+            continue
+        run_dir = os.path.join(runs, name)
+        if not os.path.isdir(run_dir):
+            continue
+        for tid in sorted(os.listdir(run_dir)):
+            task = os.path.join(run_dir, tid)
+            if not os.path.isdir(task):
+                continue
+            m = read_meta(task)
+            if m.get("goal_id") == goal_id:
+                found.append((task, m))
+    return found
+
+
+def auto_goal_usage(runs, goal_id):
+    """Recorded worker usage across all attempts of `goal_id` (pre-launch gate, not an absolute ceiling).
+    `input + output` already includes cached/reasoning tokens; `usd: null` still counts. Any finished attempt
+    that started a worker without a valid `usage` file sets `usage_complete` to False."""
+    tokens_in, tokens_out, in_flight = 0, 0, 0
+    missing = []
+    for task, m in _goal_task_dirs(runs, goal_id):
+        try:
+            status = read_text(os.path.join(task, "status")).strip()
+        except OSError:
+            status = ""
+        if "finished" not in m and (live(m, status) or status.startswith(("queued", "running"))):
+            in_flight += 1
+        tok = _valid_usage_tokens(os.path.join(task, "usage"))
+        if tok is not None:
+            tokens_in += tok[0]
+            tokens_out += tok[1]
+        elif "started" in m and "finished" in m:
+            missing.append(task_ref(task))
+    return {
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "tokens_used": tokens_in + tokens_out,
+        "usage_complete": not missing,
+        "missing_usage": missing,
+        "in_flight": in_flight,
+    }
+
+
+def read_auto_decisions(runs, session):
+    """Read `decisions.jsonl`, preserving valid entries and marking malformed lines as corrupt."""
+    entries = []
+    try:
+        path = auto_decisions_path(runs, session)
+    except ValueError:
+        return entries
+    if not os.path.isfile(path):
+        return entries
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return entries
+    for lineno, raw in enumerate(lines, 1):
+        s = raw.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            entries.append({"kind": "corrupt", "line": lineno, "raw": short(s, 200)})
+            continue
+        if not isinstance(obj, dict):
+            entries.append({"kind": "corrupt", "line": lineno, "raw": short(s, 200)})
+            continue
+        entries.append(obj)
+    return entries
+
+
+def _flip_auto_terminal_locked(runs, session, st, new_status, reason, now_ts=None):
+    """Flip an active goal state to a terminal status atomically under `_runs_lock`. Never overwrites terminal."""
+    if st.get("status") != AUTO_ACTIVE:
+        return False
+    ts = int(time.time() if now_ts is None else now_ts)
+    st["status"] = new_status
+    st["ended"] = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+    st["ended_at"] = ts
+    st["end_reason"] = reason
+    _atomic_write_json(auto_state_path(runs, session), st)
+    return True
+
+
+def _auto_flip_time_limited(runs, session, goal_id, now_ts=None):
+    """Flip `goal_id` to `time_limited` if it is still the active goal for `session`."""
+    if not _valid_session_id(session) or not _valid_session_id(goal_id):
+        return False
+    with _runs_lock(runs):
+        st, _ = load_auto_state(runs, session)
+        if st and st["id"] == goal_id and st["status"] == AUTO_ACTIVE:
+            return _flip_auto_terminal_locked(runs, session, st, "time_limited", "deadline reached", now_ts=now_ts)
+    return False
+
+
+def _finish_auto_deadline(task, runs, session, goal_id, cfg, *, check_note=False):
+    _auto_flip_time_limited(runs, session, goal_id)
+    _cancel_goal_tasks(runs, goal_id, "auto deadline", cfg=cfg, exclude_task=task)
+    extra = {"check": "canceled: auto deadline"} if check_note else {}
+    append_meta(task, canceled="auto deadline", **extra)
+    log_event(task, "canceled", cfg=cfg, reason="auto deadline")
+    finish(task, 128 + signal.SIGTERM, "canceled: auto deadline", cfg=cfg)
+    return 128 + signal.SIGTERM
+
+
+def _cancel_goal_tasks(runs, goal_id, reason, cfg=None, exclude_task=None):
+    """Cancel every queued or running task bound to `goal_id` and confirm it left queued/running."""
+    excl = os.path.realpath(exclude_task) if exclude_task else None
+    canceled = []
+    for task, m in _goal_task_dirs(runs, goal_id):
+        if excl and os.path.realpath(task) == excl:
+            continue
+        m = read_meta(task)
+        if "finished" in m:
+            continue
+        try:
+            status = read_text(os.path.join(task, "status")).strip()
+        except OSError:
+            status = ""
+        if status and not status.startswith(("queued", "running")):
+            continue
+        cancel(task, reason, cfg=cfg)
+        m2 = read_meta(task)
+        try:
+            st2 = read_text(os.path.join(task, "status")).strip()
+        except OSError:
+            st2 = ""
+        if "finished" not in m2 or st2.startswith(("queued", "running")):
+            finish(task, 0, f"canceled: {reason}" if reason else "canceled", cfg=cfg)
+        canceled.append(task)
+    return canceled
+
+
+def _format_auto_refused(auto_status, state=None, *, goal_id=None, missing_id=False):
+    if missing_id and goal_id:
+        return f"MUSTER_AUTO_REFUSED status=active goal_id={goal_id}. Pass --goal-id {goal_id} for the active auto goal."
+    if isinstance(state, dict) and "tasks_started" in state and "max_tasks" in state:
+        tasks_part = f"{state['tasks_started']}/{state['max_tasks']}"
+    else:
+        tasks_part = "0/0"
+    return (f"MUSTER_AUTO_REFUSED status={auto_status} tasks={tasks_part}. "
+            "Do not retry; run auto status, write the summary and report.")
+
+
+def refuse_auto(task, cfg, goal_id, auto_status, state=None, *, missing_id=False,
+                names=None, cwd=None, session="", after=(), priority=0, retried="", tier=None,
+                in_detached=False):
+    """Refuse a launch under auto mode using exit code 3 and `finish()` so status and meta agree."""
+    line = _format_auto_refused(auto_status, state, goal_id=goal_id, missing_id=missing_id)
+    meta_path = os.path.join(task, "meta")
+    if not in_detached and not os.path.exists(meta_path):
+        with open(meta_path, "w") as f:
+            f.write(
+                f"workers={','.join(names or ())}\ncwd={cwd or ''}\nsession={session}\n"
+                f"pid={os.getpid()}\nafter={','.join(after)}\npriority={priority}\n"
+                f"retry_of={retried}\ntier={tier or ''}\n"
+            )
+    extra = {"failure": "auto_limit", "auto_status": auto_status, "last_error": line}
+    if goal_id and read_meta(task).get("goal_id") != goal_id:
+        extra["goal_id"] = goal_id
+    append_meta(task, **extra)
+    finish(task, 3, f"failed: refused, auto {auto_status}", cfg=cfg)
+    print(line, file=sys.stderr)
+    sys.stderr.flush()
+    if not in_detached:
+        try:
+            with open(os.path.join(task, "runner.log"), "w") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+    return 3
+
+
+def _fmt_auto_duration(seconds):
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m{sec:02d}s"
+    return f"{sec}s"
+
+
+def auto_start(cfg, session, goal_file, *, title=None, hours=None, until=None,
+               max_tasks=AUTO_DEFAULT_MAX_TASKS, budget_tokens=None, acceptance_total=0, now_ts=None):
+    if not _valid_session_id(session):
+        print(f"muster: invalid session id {session!r}", file=sys.stderr)
+        return 1
+    if not goal_file or not os.path.isfile(goal_file):
+        print(f"muster: --goal-file {goal_file!r} does not exist", file=sys.stderr)
+        return 1
+    try:
+        with open(goal_file, "rb") as f:
+            goal_bytes = f.read()
+        goal_text = goal_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"muster: cannot read --goal-file {goal_file}: {e}", file=sys.stderr)
+        return 1
+    if not goal_text.strip():
+        print(f"muster: --goal-file {goal_file} is empty", file=sys.stderr)
+        return 1
+    clean_title = None
+    if title is not None:
+        clean_title = re.sub(r"\s+", " ", str(title)).strip()
+        if not clean_title:
+            print("muster: --title must not be empty", file=sys.stderr)
+            return 1
+    if hours is not None and until is not None:
+        print("muster: pass either --hours or --until, not both", file=sys.stderr)
+        return 1
+    if type(max_tasks) is not int or max_tasks <= 0:
+        print(f"muster: --max-tasks must be a positive integer, got {max_tasks!r}", file=sys.stderr)
+        return 1
+    if budget_tokens is not None and (type(budget_tokens) is not int or budget_tokens <= 0):
+        print(f"muster: --budget-tokens must be a positive integer, got {budget_tokens!r}", file=sys.stderr)
+        return 1
+    if type(acceptance_total) is not int or acceptance_total < 0:
+        print(f"muster: --acceptance-total must be a non-negative integer, got {acceptance_total!r}", file=sys.stderr)
+        return 1
+    ts = time.time() if now_ts is None else float(now_ts)
+    started_ts = int(ts)
+    if until is not None:
+        try:
+            deadline_ts, deadline_str = _parse_auto_until(until, ts)
+        except ValueError as e:
+            print(f"muster: {e}", file=sys.stderr)
+            return 1
+    else:
+        h = AUTO_DEFAULT_HOURS if hours is None else hours
+        if isinstance(h, bool) or not isinstance(h, (int, float)) or not math.isfinite(h) or h <= 0:
+            print(f"muster: --hours must be a positive number, got {hours!r}", file=sys.stderr)
+            return 1
+        deadline_ts = int(math.ceil(ts + h * 3600))
+        if deadline_ts <= started_ts:
+            print("muster: deadline must be in the future", file=sys.stderr)
+            return 1
+        deadline_str = datetime.datetime.fromtimestamp(deadline_ts).strftime("%Y-%m-%d %H:%M:%S")
+
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    expired_old_id = None
+    with _runs_lock(runs):
+        st, _ = load_auto_state(runs, session)
+        if st is not None and st["status"] == AUTO_ACTIVE:
+            if ts < st["deadline_at"]:
+                print(f"muster: auto goal {st['id']} is already active for session {session}; "
+                      f"run `muster.py auto end {session} stopped --reason ...` or `/muster-auto off` first",
+                      file=sys.stderr)
+                return 1
+            _flip_auto_terminal_locked(runs, session, st, "time_limited", "deadline reached", now_ts=ts)
+            expired_old_id = st["id"]
+        _archive_auto_dir_locked(runs, session, ts)
+        goal_id = _new_goal_id(started_ts, runs, session)
+        started_str = datetime.datetime.fromtimestamp(started_ts).strftime("%Y-%m-%d %H:%M:%S")
+        state = {
+            "version": AUTO_STATE_VERSION,
+            "id": goal_id,
+            "session_id": session,
+            "status": AUTO_ACTIVE,
+            "started": started_str,
+            "started_at": started_ts,
+            "deadline": deadline_str,
+            "deadline_at": deadline_ts,
+            "max_tasks": max_tasks,
+            "budget_tokens": budget_tokens,
+            "tasks_started": 0,
+            "attempts_started": 0,
+            "last_cycle_kind": "",
+            "cycle_at": 0,
+            "acceptance_done": 0,
+            "acceptance_total": acceptance_total,
+            "blocker_key": "",
+            "blocker_streak": 0,
+            "no_progress": 0,
+            "ended": "",
+            "ended_at": 0,
+            "end_reason": "",
+        }
+        if clean_title is not None:
+            state["title"] = clean_title
+        _atomic_write_bytes(auto_goal_path(runs, session), goal_bytes)
+        _atomic_write_json(auto_state_path(runs, session), state)
+        try:
+            os.unlink(auto_off_path(runs, session))
+        except FileNotFoundError:
+            pass
+    if expired_old_id:
+        _cancel_goal_tasks(runs, expired_old_id, "auto deadline", cfg=cfg)
+    tz = datetime.datetime.fromtimestamp(deadline_ts).astimezone().strftime("%z")
+    tz_fmt = f"{tz[:3]}:{tz[3:]}" if len(tz) == 5 else tz
+    print(f"goal_id={goal_id}")
+    print(f"deadline={deadline_str} ({tz_fmt})")
+    return 0
+
+
+def auto_cycle(cfg, session, kind, *, blocker=None, acceptance=None, now_ts=None):
+    if not _valid_session_id(session):
+        print(f"muster: invalid session id {session!r}", file=sys.stderr)
+        return 1
+    if kind not in AUTO_CYCLE_KINDS:
+        print(f"muster: invalid cycle kind {kind!r} (expected: {', '.join(AUTO_CYCLE_KINDS)})", file=sys.stderr)
+        return 1
+    clean_blocker = None
+    if blocker is not None:
+        clean_blocker = blocker.strip()
+        if not clean_blocker:
+            print("muster: --blocker must not be empty", file=sys.stderr)
+            return 1
+    if acceptance is not None and (type(acceptance) is not int or acceptance < 0):
+        print(f"muster: --acceptance must be a non-negative integer, got {acceptance!r}", file=sys.stderr)
+        return 1
+    ts = time.time() if now_ts is None else float(now_ts)
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    cancel_id, cancel_reason = None, ""
+    with _runs_lock(runs):
+        st, err = load_auto_state(runs, session)
+        if st is None:
+            print(f"muster: {err or f'no auto goal for session {session}'}", file=sys.stderr)
+            return 1
+        if st["status"] == AUTO_ACTIVE and os.path.exists(auto_off_path(runs, session)):
+            _flip_auto_terminal_locked(runs, session, st, "stopped", "muster turned off", now_ts=ts)
+            cancel_id, cancel_reason = st["id"], "auto stopped: muster turned off"
+        elif st["status"] == AUTO_ACTIVE and ts >= st["deadline_at"]:
+            _flip_auto_terminal_locked(runs, session, st, "time_limited", "deadline reached", now_ts=ts)
+            cancel_id, cancel_reason = st["id"], "auto deadline"
+        if st["status"] != AUTO_ACTIVE:
+            end_st = st["status"]
+            gid = st["id"]
+        else:
+            if acceptance is not None and acceptance > st["acceptance_total"]:
+                print(f"muster: --acceptance {acceptance} out of range 0..{st['acceptance_total']}", file=sys.stderr)
+                return 1
+            st["last_cycle_kind"] = kind
+            st["cycle_at"] = int(ts)
+            if acceptance is not None:
+                st["acceptance_done"] = acceptance
+            if kind == "progress":
+                st["no_progress"] = 0
+                if clean_blocker is None or clean_blocker == st["blocker_key"]:
+                    st["blocker_key"] = ""
+                    st["blocker_streak"] = 0
+                else:
+                    st["blocker_key"] = clean_blocker
+                    st["blocker_streak"] = 1
+            elif kind == "verified_wait":
+                pass
+            elif kind == "no_progress":
+                st["no_progress"] += 1
+                if clean_blocker is None:
+                    st["blocker_key"] = ""
+                    st["blocker_streak"] = 0
+                elif clean_blocker == st["blocker_key"]:
+                    st["blocker_streak"] += 1
+                else:
+                    st["blocker_key"] = clean_blocker
+                    st["blocker_streak"] = 1
+            _atomic_write_json(auto_state_path(runs, session), st)
+            end_st = None
+            gid = st["id"]
+    if cancel_id:
+        _cancel_goal_tasks(runs, cancel_id, cancel_reason, cfg=cfg)
+    if end_st is not None:
+        print(f"muster: auto goal {gid} is {end_st}, not active", file=sys.stderr)
+        return 1
+    print(f"cycle={kind} no_progress={st['no_progress']} blocker={st['blocker_key'] or '-'}:{st['blocker_streak']} "
+          f"acceptance={st['acceptance_done']}/{st['acceptance_total']}")
+    return 0
+
+
+def auto_decide(cfg, session, *, why, question="", choice="", alternatives="", risk="", task="", now_ts=None):
+    if not _valid_session_id(session):
+        print(f"muster: invalid session id {session!r}", file=sys.stderr)
+        return 1
+    if not isinstance(why, str) or not why.strip():
+        print("muster: --why is required and must not be empty", file=sys.stderr)
+        return 1
+    ts = time.time() if now_ts is None else float(now_ts)
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    cancel_id, cancel_reason = None, ""
+    with _runs_lock(runs):
+        st, err = load_auto_state(runs, session)
+        if st is None:
+            print(f"muster: {err or f'no auto goal for session {session}'}", file=sys.stderr)
+            return 1
+        if st["status"] == AUTO_ACTIVE and os.path.exists(auto_off_path(runs, session)):
+            _flip_auto_terminal_locked(runs, session, st, "stopped", "muster turned off", now_ts=ts)
+            cancel_id, cancel_reason = st["id"], "auto stopped: muster turned off"
+        elif st["status"] == AUTO_ACTIVE and ts >= st["deadline_at"]:
+            _flip_auto_terminal_locked(runs, session, st, "time_limited", "deadline reached", now_ts=ts)
+            cancel_id, cancel_reason = st["id"], "auto deadline"
+        if st["status"] != AUTO_ACTIVE:
+            end_st = st["status"]
+            gid = st["id"]
+        else:
+            at_str = datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+            entry = {
+                "kind": "decision",
+                "goal_id": st["id"],
+                "at": at_str,
+                "task": task or "",
+                "question": question or "",
+                "choice": choice or "",
+                "why": why.strip(),
+                "alternatives": alternatives or "",
+                "risk": risk or "",
+            }
+            _append_jsonl_line(auto_decisions_path(runs, session), entry)
+            end_st = None
+            gid = st["id"]
+    if cancel_id:
+        _cancel_goal_tasks(runs, cancel_id, cancel_reason, cfg=cfg)
+    if end_st is not None:
+        print(f"muster: auto goal {gid} is {end_st}, not active", file=sys.stderr)
+        return 1
+    print(f"decision recorded for {gid}")
+    return 0
+
+
+def auto_status(cfg, session, *, as_json=False, now_ts=None):
+    """Read-only live view of the session's auto goal; computes live values without modifying state."""
+    if not _valid_session_id(session):
+        print(f"muster: invalid session id {session!r}", file=sys.stderr)
+        return 1
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    st, err = load_auto_state(runs, session)
+    if st is None:
+        print(f"muster: {err or f'no auto goal for session {session}'}", file=sys.stderr)
+        return 1
+    ts = time.time() if now_ts is None else float(now_ts)
+    off_present = os.path.exists(auto_off_path(runs, session))
+    expired = st["status"] == AUTO_ACTIVE and ts >= st["deadline_at"]
+    if expired:
+        effective_status = "time_limited"
+    elif st["status"] == AUTO_ACTIVE and off_present:
+        effective_status = "stopped"
+    else:
+        effective_status = st["status"]
+    remaining_s = max(0, int(st["deadline_at"] - ts)) if effective_status == AUTO_ACTIVE else 0
+    elapsed_end = ts if st["status"] == AUTO_ACTIVE else st["ended_at"]
+    elapsed_s = max(0, int(elapsed_end - st["started_at"]))
+    max_tasks = st["max_tasks"]
+    tasks_started = st["tasks_started"]
+    tasks_remaining = max(0, max_tasks - tasks_started)
+    max_attempts = 3 * max_tasks
+    attempts_started = st["attempts_started"]
+    attempts_remaining = max(0, max_attempts - attempts_started)
+    usage = auto_goal_usage(runs, st["id"])
+    budget_tokens = st["budget_tokens"]
+    budget_remaining = max(0, budget_tokens - usage["tokens_used"]) if budget_tokens is not None else None
+    raw_decisions = read_auto_decisions(runs, session)
+    decisions_valid = [e for e in raw_decisions if e.get("kind") != "corrupt"
+                       and (not e.get("goal_id") or e.get("goal_id") == st["id"])]
+    decisions_corrupt = [e for e in raw_decisions if e.get("kind") == "corrupt"]
+    title = st.get("title") or _goal_title(auto_goal_path(runs, session))
+    payload = {
+        "version": st["version"],
+        "id": st["id"],
+        "session_id": st["session_id"],
+        "title": title,
+        "status": effective_status,
+        "stored_status": st["status"],
+        "expired": expired,
+        "started": st["started"],
+        "started_at": st["started_at"],
+        "deadline": st["deadline"],
+        "deadline_at": st["deadline_at"],
+        "elapsed_seconds": elapsed_s,
+        "remaining_seconds": remaining_s,
+        "max_tasks": max_tasks,
+        "tasks_started": tasks_started,
+        "tasks_remaining": tasks_remaining,
+        "max_attempts": max_attempts,
+        "attempts_started": attempts_started,
+        "attempts_remaining": attempts_remaining,
+        "budget_tokens": budget_tokens,
+        "tokens_in": usage["tokens_in"],
+        "tokens_out": usage["tokens_out"],
+        "tokens_used": usage["tokens_used"],
+        "budget_remaining": budget_remaining,
+        "usage_complete": usage["usage_complete"],
+        "usage_note": "worker tokens recorded (pre-launch gate, not an absolute ceiling)",
+        "in_flight": usage["in_flight"],
+        "acceptance_done": st["acceptance_done"],
+        "acceptance_total": st["acceptance_total"],
+        "last_cycle_kind": st["last_cycle_kind"],
+        "cycle_at": st["cycle_at"],
+        "blocker_key": st["blocker_key"],
+        "blocker_streak": st["blocker_streak"],
+        "no_progress": st["no_progress"],
+        "decisions": len(decisions_valid),
+        "decisions_corrupt": len(decisions_corrupt),
+        "ended": st["ended"],
+        "ended_at": st["ended_at"],
+        "end_reason": st["end_reason"],
+        "goal_file": os.path.abspath(auto_goal_path(runs, session)),
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    lines = [f"goal: {st['id']} ({effective_status})" + (f" — {title}" if title else "")]
+    if effective_status == AUTO_ACTIVE:
+        lines.append(f"deadline: {st['deadline']} ({_fmt_auto_duration(remaining_s)} left, elapsed {_fmt_auto_duration(elapsed_s)})")
+    else:
+        reason_part = f" — {st['end_reason']}" if st["end_reason"] else (" — deadline reached" if expired else "")
+        lines.append(f"ended: {st['ended'] or st['deadline']} (elapsed {_fmt_auto_duration(elapsed_s)}){reason_part}")
+    lines.append(f"tasks: {tasks_started}/{max_tasks} ({tasks_remaining} remaining) · "
+                 f"attempts: {attempts_started}/{max_attempts} ({attempts_remaining} remaining)")
+    tok_prefix = "≥" if (not usage["usage_complete"] or usage["in_flight"] > 0) else ""
+    tok_str = f"worker tokens recorded: {tok_prefix}{usage['tokens_used']}"
+    if budget_tokens is not None:
+        tok_str += f"/{budget_tokens} ({budget_remaining} remaining; pre-launch gate, not an absolute ceiling)"
+    if not usage["usage_complete"]:
+        tok_str += " [usage incomplete]"
+    lines.append(tok_str)
+    if st["acceptance_total"] > 0:
+        lines.append(f"acceptance: {st['acceptance_done']}/{st['acceptance_total']}")
+    cycle_part = st["last_cycle_kind"] or "-"
+    blocker_part = f"{st['blocker_key']} ({st['blocker_streak']}/3)" if st["blocker_key"] else "none"
+    dec_part = f"{len(decisions_valid)}" + (f" ({len(decisions_corrupt)} corrupt)" if decisions_corrupt else "")
+    lines.append(f"cycle: {cycle_part} · no-progress: {st['no_progress']}/3 · blocker: {blocker_part} · decisions: {dec_part}")
+    print("\n".join(lines))
+    return 0
+
+
+def auto_end(cfg, session, target_status, *, reason, summary_file=None, now_ts=None):
+    if not _valid_session_id(session):
+        print(f"muster: invalid session id {session!r}", file=sys.stderr)
+        return 1
+    if target_status in AUTO_LIMIT_STATUSES:
+        print(f"muster: {target_status} is runner-owned and cannot be set by auto end "
+              f"(expected: {', '.join(AUTO_MODEL_END_STATUSES)})", file=sys.stderr)
+        return 1
+    if target_status not in AUTO_MODEL_END_STATUSES:
+        print(f"muster: invalid auto end status {target_status!r} "
+              f"(expected: {', '.join(AUTO_MODEL_END_STATUSES)})", file=sys.stderr)
+        return 1
+    clean_reason = re.sub(r"\s+", " ", reason or "").strip()
+    if not clean_reason:
+        print("muster: --reason is required and must not be empty", file=sys.stderr)
+        return 1
+    summary_bytes = None
+    if summary_file is not None:
+        if not os.path.isfile(summary_file):
+            print(f"muster: --summary-file {summary_file!r} does not exist", file=sys.stderr)
+            return 1
+        try:
+            with open(summary_file, "rb") as f:
+                summary_bytes = f.read()
+        except OSError as e:
+            print(f"muster: cannot read --summary-file {summary_file}: {e}", file=sys.stderr)
+            return 1
+    ts = time.time() if now_ts is None else float(now_ts)
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    expired_id = None
+    ended_id = None
+    with _runs_lock(runs):
+        st, err = load_auto_state(runs, session)
+        if st is None:
+            print(f"muster: {err or f'no auto goal for session {session}'}", file=sys.stderr)
+            return 1
+        if st["status"] in AUTO_LIMIT_STATUSES:
+            print(f"muster: auto goal {st['id']} already ended as {st['status']} "
+                  "(runner-owned limit status cannot be overwritten)", file=sys.stderr)
+            return 1
+        if st["status"] == AUTO_ACTIVE and ts >= st["deadline_at"]:
+            _flip_auto_terminal_locked(runs, session, st, "time_limited", "deadline reached", now_ts=ts)
+            expired_id = st["id"]
+        elif st["status"] != AUTO_ACTIVE:
+            print(f"muster: auto goal {st['id']} already ended as {st['status']}", file=sys.stderr)
+            return 1
+        else:
+            if target_status == "complete" and st["acceptance_total"] > 0 and st["acceptance_done"] < st["acceptance_total"]:
+                print(f"muster: cannot end complete while acceptance is incomplete "
+                      f"({st['acceptance_done']}/{st['acceptance_total']}); verify and update via auto cycle --acceptance, or end blocked",
+                      file=sys.stderr)
+                return 1
+            if summary_bytes is not None:
+                _atomic_write_bytes(auto_summary_path(runs, session), summary_bytes)
+            _flip_auto_terminal_locked(runs, session, st, target_status, clean_reason, now_ts=ts)
+            ended_id = st["id"]
+    if expired_id:
+        _cancel_goal_tasks(runs, expired_id, "auto deadline", cfg=cfg)
+        print(f"muster: auto goal {expired_id} reached its deadline (time_limited cannot be overwritten)", file=sys.stderr)
+        return 1
+    _cancel_goal_tasks(runs, ended_id, short(f"auto {target_status}: {clean_reason}", 120), cfg=cfg)
+    print(f"auto ended: {ended_id} ({target_status})")
+    return 0
+
+
+def _parse_cli_opts(args, value_opts, flag_opts=()):
+    opts = {}
+    it = iter(args)
+    for opt in it:
+        if opt in opts:
+            return None, f"duplicate option {opt}"
+        if opt in flag_opts:
+            opts[opt] = True
+        elif opt in value_opts:
+            val = next(it, None)
+            if val is None:
+                return None, f"missing value for {opt}"
+            opts[opt] = val
+        else:
+            return None, f"unknown option {opt}"
+    return opts, None
+
+
+def _parse_int_opt(opts, key, default=None):
+    if key not in opts:
+        return default, None
+    raw = opts[key]
+    try:
+        return int(raw), None
+    except ValueError:
+        return None, f"{key} must be an integer, got {raw!r}"
+
+
+def _parse_float_opt(opts, key, default=None):
+    if key not in opts:
+        return default, None
+    raw = opts[key]
+    try:
+        return float(raw), None
+    except ValueError:
+        return None, f"{key} must be a number, got {raw!r}"
+
+
+def _auto_cli(cfg, args):
+    if len(args) < 2:
+        sys.exit(__doc__)
+    sub, session, rest = args[0], args[1], args[2:]
+    if sub == "start":
+        opts, err = _parse_cli_opts(rest, ("--goal-file", "--title", "--hours", "--until",
+                                           "--max-tasks", "--budget-tokens", "--acceptance-total"))
+        if err:
+            print(f"muster: auto start: {err}", file=sys.stderr)
+            return 1
+        if "--goal-file" not in opts:
+            print("muster: auto start: --goal-file is required", file=sys.stderr)
+            return 1
+        hours, err = _parse_float_opt(opts, "--hours", None)
+        if err:
+            print(f"muster: auto start: {err}", file=sys.stderr)
+            return 1
+        max_tasks, err = _parse_int_opt(opts, "--max-tasks", AUTO_DEFAULT_MAX_TASKS)
+        if err:
+            print(f"muster: auto start: {err}", file=sys.stderr)
+            return 1
+        budget_tokens, err = _parse_int_opt(opts, "--budget-tokens", None)
+        if err:
+            print(f"muster: auto start: {err}", file=sys.stderr)
+            return 1
+        acceptance_total, err = _parse_int_opt(opts, "--acceptance-total", 0)
+        if err:
+            print(f"muster: auto start: {err}", file=sys.stderr)
+            return 1
+        return auto_start(cfg, session, opts["--goal-file"], title=opts.get("--title"),
+                          hours=hours, until=opts.get("--until"), max_tasks=max_tasks,
+                          budget_tokens=budget_tokens, acceptance_total=acceptance_total)
+    if sub == "cycle":
+        if len(rest) < 1:
+            print("muster: auto cycle: missing cycle kind (progress|verified_wait|no_progress)", file=sys.stderr)
+            return 1
+        kind = rest[0]
+        opts, err = _parse_cli_opts(rest[1:], ("--blocker", "--acceptance"))
+        if err:
+            print(f"muster: auto cycle: {err}", file=sys.stderr)
+            return 1
+        acceptance, err = _parse_int_opt(opts, "--acceptance", None)
+        if err:
+            print(f"muster: auto cycle: {err}", file=sys.stderr)
+            return 1
+        return auto_cycle(cfg, session, kind, blocker=opts.get("--blocker"), acceptance=acceptance)
+    if sub == "decide":
+        opts, err = _parse_cli_opts(rest, ("--task", "--question", "--choice", "--why", "--alternatives", "--risk"))
+        if err:
+            print(f"muster: auto decide: {err}", file=sys.stderr)
+            return 1
+        return auto_decide(cfg, session, why=opts.get("--why", ""), question=opts.get("--question", ""),
+                           choice=opts.get("--choice", ""), alternatives=opts.get("--alternatives", ""),
+                           risk=opts.get("--risk", ""), task=opts.get("--task", ""))
+    if sub == "status":
+        opts, err = _parse_cli_opts(rest, (), ("--json",))
+        if err:
+            print(f"muster: auto status: {err}", file=sys.stderr)
+            return 1
+        return auto_status(cfg, session, as_json="--json" in opts)
+    if sub == "end":
+        if len(rest) < 1:
+            print("muster: auto end: missing status (complete|blocked|stopped)", file=sys.stderr)
+            return 1
+        target_status = rest[0]
+        opts, err = _parse_cli_opts(rest[1:], ("--reason", "--summary-file"))
+        if err:
+            print(f"muster: auto end: {err}", file=sys.stderr)
+            return 1
+        return auto_end(cfg, session, target_status, reason=opts.get("--reason", ""),
+                        summary_file=opts.get("--summary-file"))
+    sys.exit(__doc__)
+
+
+def _auto_has_retry_child(runs, pred_ref, *, exclude_task=None, started_only=False):
+    """True when another task in `runs` already retries `pred_ref` (started, or live when not `started_only`)."""
+    excl = os.path.realpath(exclude_task) if exclude_task else None
+    if not os.path.isdir(runs):
+        return False
+    for name in sorted(os.listdir(runs)):
+        if name.startswith("."):
+            continue
+        run_dir = os.path.join(runs, name)
+        if not os.path.isdir(run_dir):
+            continue
+        for tid in sorted(os.listdir(run_dir)):
+            t = os.path.join(run_dir, tid)
+            if not os.path.isdir(t):
+                continue
+            if excl and os.path.realpath(t) == excl:
+                continue
+            m = read_meta(t)
+            if m.get("retry_of") != pred_ref:
+                continue
+            if m.get("started"):
+                return True
+            if not started_only:
+                try:
+                    st = read_text(os.path.join(t, "status")).strip()
+                except OSError:
+                    st = ""
+                if live(m, st):
+                    return True
+    return False
+
+
+def _auto_eval_locked(runs, session, goal_id, *, is_retry=False, check_limits=True, now_ts=None):
+    """Evaluate auto goal binding and limits while holding `_runs_lock(runs)`.
+    Flips active goals to `time_limited`/`task_limited`/`budget_limited`/`stopped` when a gate trips."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    if not _valid_session_id(session) or not _valid_session_id(goal_id):
+        return {"ok": False, "status": "invalid", "state": None, "cancel_goal": None, "cancel_reason": ""}
+    st, err = load_auto_state(runs, session)
+    if err is not None:
+        return {"ok": False, "status": "invalid", "state": None, "cancel_goal": None, "cancel_reason": ""}
+    if st is None:
+        return {"ok": False, "status": "unknown", "state": None, "cancel_goal": None, "cancel_reason": ""}
+    if st["id"] != goal_id:
+        old = load_auto_history_state(runs, session, goal_id)
+        old_status = old["status"] if old and old["status"] != AUTO_ACTIVE else "replaced"
+        return {"ok": False, "status": old_status, "state": old, "cancel_goal": None, "cancel_reason": ""}
+    if st["status"] == AUTO_ACTIVE and os.path.exists(auto_off_path(runs, session)):
+        _flip_auto_terminal_locked(runs, session, st, "stopped", "muster turned off", now_ts=ts)
+        return {"ok": False, "status": "stopped", "state": st, "cancel_goal": goal_id,
+                "cancel_reason": "auto stopped: muster turned off"}
+    if st["status"] != AUTO_ACTIVE:
+        return {"ok": False, "status": st["status"], "state": st, "cancel_goal": None, "cancel_reason": ""}
+    if ts >= st["deadline_at"]:
+        _flip_auto_terminal_locked(runs, session, st, "time_limited", "deadline reached", now_ts=ts)
+        return {"ok": False, "status": "time_limited", "state": st, "cancel_goal": goal_id,
+                "cancel_reason": "auto deadline"}
+    if check_limits:
+        max_attempts = 3 * st["max_tasks"]
+        if st["attempts_started"] >= max_attempts:
+            _flip_auto_terminal_locked(runs, session, st, "task_limited",
+                                       f"attempt limit reached ({st['attempts_started']}/{max_attempts})", now_ts=ts)
+            return {"ok": False, "status": "task_limited", "state": st, "cancel_goal": None, "cancel_reason": ""}
+        if not is_retry and st["tasks_started"] >= st["max_tasks"]:
+            _flip_auto_terminal_locked(runs, session, st, "task_limited",
+                                       f"new-task limit reached ({st['tasks_started']}/{st['max_tasks']})", now_ts=ts)
+            return {"ok": False, "status": "task_limited", "state": st, "cancel_goal": None, "cancel_reason": ""}
+        if st["budget_tokens"] is not None:
+            usage = auto_goal_usage(runs, goal_id)
+            if not usage["usage_complete"]:
+                _flip_auto_terminal_locked(
+                    runs, session, st, "budget_limited",
+                    f"usage incomplete on finished attempt ({', '.join(usage['missing_usage'][:3])})", now_ts=ts)
+                return {"ok": False, "status": "budget_limited", "state": st, "cancel_goal": None, "cancel_reason": ""}
+            if usage["tokens_used"] >= st["budget_tokens"]:
+                _flip_auto_terminal_locked(
+                    runs, session, st, "budget_limited",
+                    f"token budget reached ({usage['tokens_used']}/{st['budget_tokens']} worker tokens recorded)",
+                    now_ts=ts)
+                return {"ok": False, "status": "budget_limited", "state": st, "cancel_goal": None, "cancel_reason": ""}
+    return {"ok": True, "state": st}
+
+
 # ---------- running ----------
 
 QUEUE_POLL_S = 2.0
@@ -3155,7 +4249,7 @@ def write_changes(task, check=None):
                 changes_sha256=sha.hexdigest(), head=head, commits=" ".join(commits), **extra)
 
 
-def run_check(task, cwd, check, env, runs, cfg=None, *, emit=True):
+def run_check(task, cwd, check, env, runs, cfg=None, *, emit=True, deadline_at=None, deadline_hit=None):
     """The done check, run by the runner itself after the worker: its exit code is recorded, not claimed. One check
     at a time on this machine (a lock in runsDir), so tasks that finish together do not pile their test runs up."""
     os.makedirs(runs, exist_ok=True)
@@ -3163,10 +4257,33 @@ def run_check(task, cwd, check, env, runs, cfg=None, *, emit=True):
         out.write(f"$ {check}\n")
         out.flush()
         append_meta(task, check_waiting=now())
-        fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes, also if the runner dies
+        if deadline_at is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes, also if the runner dies
+        else:
+            while True:
+                if time.time() >= deadline_at:
+                    if deadline_hit is not None:
+                        deadline_hit.set()
+                    append_meta(task, check="canceled: auto deadline")
+                    return -signal.SIGTERM
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    rem = deadline_at - time.time()
+                    if rem <= 0:
+                        if deadline_hit is not None:
+                            deadline_hit.set()
+                        append_meta(task, check="canceled: auto deadline")
+                        return -signal.SIGTERM
+                    time.sleep(min(0.1, rem))
         append_meta(task, check_started=now())
         t0 = time.monotonic()
-        rc = supervise(task, ["/bin/sh", "-c", check], stdout=out, stderr=subprocess.STDOUT, cwd=cwd, env=env)
+        rc = supervise(task, ["/bin/sh", "-c", check], stdout=out, stderr=subprocess.STDOUT, cwd=cwd, env=env,
+                       deadline_at=deadline_at, deadline_hit=deadline_hit)
+    if deadline_hit is not None and deadline_hit.is_set():
+        append_meta(task, check="canceled: auto deadline")
+        return rc
     append_meta(task, check="pass" if rc == 0 else f"fail (signal {-rc})" if rc < 0 else f"fail (exit {rc})")
     if emit:
         log_event(task, "check", cfg=cfg, result="pass" if rc == 0 else "fail", exit=rc,
@@ -3273,37 +4390,76 @@ def on_stop(task, cfg=None):
         signal.signal(sig, stop)
 
 
-def supervise(task, cmd, *, ctx_watch=None, **popen):
+def supervise(task, cmd, *, ctx_watch=None, deadline_at=None, deadline_hit=None, **popen):
     global _child
     _child = subprocess.Popen(cmd, **popen)
-    if ctx_watch is None:
-        return _child.wait()
-    kind, worker = ctx_watch
+    if ctx_watch is None and deadline_at is None:
+        try:
+            return _child.wait()
+        finally:
+            _child = None
     stop = threading.Event()
-    lock = threading.Lock()
-    state = {}
+    threads = []
+    refresh = None
+    if ctx_watch is not None:
+        kind, worker = ctx_watch
+        lock = threading.Lock()
+        state = {}
 
-    def refresh(final=False):
-        with lock:
-            try:
-                now_tok, peak_tok, win = task_ctx(task, kind, worker, state=state, final=final)
-                if peak_tok > 0:
-                    write_ctx(task, now_tok, peak_tok, win)
-            except Exception:
-                pass
+        def refresh(final=False):
+            with lock:
+                try:
+                    now_tok, peak_tok, win = task_ctx(task, kind, worker, state=state, final=final)
+                    if peak_tok > 0:
+                        write_ctx(task, now_tok, peak_tok, win)
+                except Exception:
+                    pass
 
-    def poll():
-        while not stop.wait(CTX_POLL_S):
-            refresh(final=False)
+        def poll():
+            while not stop.wait(CTX_POLL_S):
+                refresh(final=False)
 
-    thread = threading.Thread(target=poll, daemon=True)
-    thread.start()
+        t_ctx = threading.Thread(target=poll, daemon=True)
+        t_ctx.start()
+        threads.append(t_ctx)
+    if deadline_at is not None:
+        def watch_deadline():
+            while not stop.is_set():
+                rem = deadline_at - time.time()
+                if rem <= 0:
+                    child = _child
+                    if stop.is_set() or child is None or child.returncode is not None:
+                        return
+                    if deadline_hit is not None:
+                        deadline_hit.set()
+                    tree = [child.pid] + descendants(child.pid)
+                    for pid in tree:
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except OSError:
+                            pass
+                    if not stop.wait(10):
+                        tree = [child.pid] + descendants(child.pid)
+                        for pid in tree:
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                    return
+                stop.wait(min(rem, 0.25))
+
+        t_dl = threading.Thread(target=watch_deadline, daemon=True)
+        t_dl.start()
+        threads.append(t_dl)
     try:
         return _child.wait()
     finally:
         stop.set()
-        thread.join(timeout=2)
-        refresh(final=True)
+        for th in threads:
+            th.join(timeout=2)
+        _child = None
+        if refresh is not None:
+            refresh(final=True)
 
 
 def cancel(task, reason="", cfg=None):
@@ -3330,6 +4486,20 @@ def cancel(task, reason="", cfg=None):
 
 def recheck(cfg, task, check=None):
     """Rerun the done check of a check-failed task; flip status to done only when the rerun passes."""
+    m = read_meta(task)
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    goal_id = m.get("goal_id") or None
+    session = m.get("session") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    goal_deadline_at = None
+    if goal_id:
+        with _runs_lock(runs):
+            ev = _auto_eval_locked(runs, session, goal_id, check_limits=False)
+        if not ev["ok"]:
+            if ev["cancel_goal"]:
+                _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"], cfg=cfg, exclude_task=task)
+            print(_format_auto_refused(ev["status"], ev["state"]), file=sys.stderr)
+            return 3
+        goal_deadline_at = ev["state"]["deadline_at"]
     try:
         status = read_text(os.path.join(task, "status")).strip()
     except OSError:
@@ -3338,7 +4508,6 @@ def recheck(cfg, task, check=None):
         print(f"muster: {task} status is {status or 'missing'!r}; recheck requires 'failed: done check failed'",
               file=sys.stderr)
         return 2
-    m = read_meta(task)
     cwd = m.get("cwd", "")
     if not cwd or not os.path.isdir(cwd):
         print(f"muster: {task} cwd {cwd or '<missing>'!r} does not exist", file=sys.stderr)
@@ -3353,7 +4522,16 @@ def recheck(cfg, task, check=None):
     if m.get("type") == "codex" or (isinstance(worker, dict) and worker.get("type") == "codex"):
         env["CODEX_HOME"] = expand(worker.get("codexHome", "~/.codex") if isinstance(worker, dict) else "~/.codex")
     old_check = m.get("check") or "fail"
-    crc = run_check(task, cwd, cmd, env, expand(cfg.get("runsDir", "~/.muster/runs")), cfg=cfg, emit=False)
+    dl_hit = threading.Event() if goal_deadline_at is not None else None
+    crc = run_check(task, cwd, cmd, env, runs, cfg=cfg, emit=False,
+                    deadline_at=goal_deadline_at, deadline_hit=dl_hit)
+    if dl_hit is not None and dl_hit.is_set():
+        _auto_flip_time_limited(runs, session, goal_id)
+        _cancel_goal_tasks(runs, goal_id, "auto deadline", cfg=cfg, exclude_task=task)
+        append_meta(task, canceled="auto deadline", exit=128 + signal.SIGTERM)
+        write_status(task, "canceled: auto deadline")
+        log_event(task, "canceled", cfg=cfg, reason="auto deadline")
+        return 128 + signal.SIGTERM
     log_event(task, "recheck", cfg=cfg, result="pass" if crc == 0 else "fail", exit=crc)
     if crc == 0:
         extra = {"check_cmd": cmd} if not stored_cmd else {}
@@ -3566,24 +4744,54 @@ def watch(run_dir, stall_min=10):
         time.sleep(QUEUE_POLL_S)
 
 
-def retry_ref(task, target):
+def retry_ref(task, target, *, runs=None, session=None, goal_id=None):
     """`<run>/<task>` of the attempt this task reruns, for the pane to count both as one piece of work."""
     old, new = os.path.realpath(target), os.path.realpath(task)
     if old == new or not os.path.isfile(os.path.join(old, "prompt.md")):
         sys.exit(f"muster: --retry-of {target}: not another task")
     if os.path.dirname(os.path.dirname(old)) != os.path.dirname(os.path.dirname(new)):
         sys.exit(f"muster: --retry-of {target}: not in the same runs folder as {task}")
-    return f"{os.path.basename(os.path.dirname(old))}/{os.path.basename(old)}"
+    pred_ref = f"{os.path.basename(os.path.dirname(old))}/{os.path.basename(old)}"
+    old_meta = read_meta(old)
+    try:
+        old_status = read_text(os.path.join(old, "status")).strip()
+    except OSError:
+        old_status = ""
+    if goal_id is not None:
+        if not old_meta:
+            sys.exit(f"muster: --retry-of {target}: predecessor has no meta")
+        if old_meta.get("session") != session:
+            sys.exit(f"muster: --retry-of {target}: predecessor belongs to another session")
+        if old_meta.get("goal_id") != goal_id:
+            sys.exit(f"muster: --retry-of {target}: predecessor does not belong to auto goal {goal_id}")
+        if not old_meta.get("started"):
+            sys.exit(f"muster: --retry-of {target}: predecessor never started")
+        if not old_meta.get("finished") or live(old_meta, old_status) or old_status.startswith(("queued", "running")):
+            sys.exit(f"muster: --retry-of {target}: predecessor has not ended")
+        runs_dir = runs or os.path.dirname(os.path.dirname(new))
+        if _auto_has_retry_child(runs_dir, pred_ref, exclude_task=task, started_only=False):
+            sys.exit(f"muster: --retry-of {target}: predecessor already has a retry (parallel branching refused)")
+    elif old_meta:
+        if session and old_meta.get("session") and old_meta["session"] != session:
+            sys.exit(f"muster: --retry-of {target}: predecessor belongs to another session")
+        if live(old_meta, old_status) or old_status.startswith(("queued", "running")):
+            sys.exit(f"muster: --retry-of {target}: predecessor has not ended")
+    elif old_status.startswith(("queued", "running")):
+        sys.exit(f"muster: --retry-of {target}: predecessor has not ended")
+    return pred_ref
 
 
-def _print_runner_log(task):
+def _print_runner_log(task, stream=None):
     try:
         text = read_text(os.path.join(task, "runner.log"))
     except OSError:
-        return
+        return False
     if text:
-        sys.stdout.write(text)
-        sys.stdout.flush()
+        out = sys.stdout if stream is None else stream
+        out.write(text)
+        out.flush()
+        return True
+    return False
 
 
 def _meta_exit(m, default=0):
@@ -3593,24 +4801,48 @@ def _meta_exit(m, default=0):
         return 1
 
 
-def wait_task(task, grace=0):
+def _print_task_finish(task, m):
+    if m.get("failure") == "auto_limit":
+        if not _print_runner_log(task, stream=sys.stderr):
+            err = m.get("last_error")
+            if err:
+                print(err, file=sys.stderr)
+                sys.stderr.flush()
+    else:
+        _print_runner_log(task)
+
+
+def wait_task(task, grace=0, *, _from_run=False):
     """Wait for a detached task to finish (or mark it lost), print its runner.log, and return its exit code."""
     meta_path = os.path.join(task, "meta")
     status_path = os.path.join(task, "status")
     if grace <= 0 and not os.path.isfile(meta_path) and not os.path.isfile(status_path):
         print(f"muster: {task}: no meta or status", file=sys.stderr)
         return 2
+    if not _from_run:
+        m0 = read_meta(task)
+        gid = m0.get("goal_id") or None
+        if gid:
+            runs = os.path.dirname(os.path.dirname(os.path.realpath(task)))
+            session = m0.get("session") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+            with _runs_lock(runs):
+                ev = _auto_eval_locked(runs, session, gid, check_limits=False)
+            if not ev["ok"]:
+                if ev["cancel_goal"]:
+                    _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"])
+                print(_format_auto_refused(ev["status"], ev["state"]), file=sys.stderr)
+                return 3
     deadline = time.time() + grace
     poll = min(QUEUE_POLL_S, 1.0)
     delay = min(0.05, poll)
     while True:
         m = read_meta(task)
         if "finished" in m:
-            _print_runner_log(task)
+            _print_task_finish(task, m)
             return _meta_exit(m)
         if reap_lost(task):
             m = read_meta(task)
-            _print_runner_log(task)
+            _print_task_finish(task, m)
             return _meta_exit(m, 1)
         try:
             status = read_text(status_path).strip()
@@ -3622,7 +4854,7 @@ def wait_task(task, grace=0):
             pass  # still starting after fork
         elif status and not status.startswith(("queued", "running")):
             m = read_meta(task)
-            _print_runner_log(task)
+            _print_task_finish(task, m)
             return _meta_exit(m) if "finished" in m else (0 if status == "done" else 1)
         elif status.startswith(("queued", "running")):
             pass  # runner may have exited between reap_lost and live; recheck on next poll
@@ -3633,7 +4865,7 @@ def wait_task(task, grace=0):
         delay = min(delay * 2, poll)
 
 
-def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, tier=None):
+def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, tier=None, goal_id=None):
     # `names`: one worker or several ("a,b"); the task waits for whichever frees a slot first.
     names = [n for n in (names.split(",") if isinstance(names, str) else names) if n]
     for name in names:
@@ -3660,7 +4892,36 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
     for dep in after:
         if not os.path.isdir(os.path.join(os.path.dirname(task), dep)):
             sys.exit(f"muster: --after {dep}: no task {dep} next to {task}")
-    retried = retry_ref(task, retry_of) if retry_of else ""
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    # Auto binding check: an active goal requires --goal-id; any launch naming a terminal/invalid goal is refused forever.
+    if goal_id is not None:
+        with _runs_lock(runs):
+            ev = _auto_eval_locked(runs, session, goal_id, check_limits=False)
+        if not ev["ok"]:
+            if ev["cancel_goal"]:
+                _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"], cfg=cfg, exclude_task=task)
+            return refuse_auto(task, cfg, goal_id, ev["status"], ev["state"], names=names, cwd=cwd,
+                               session=session, after=after, priority=priority, retried="", tier=tier)
+    elif _valid_session_id(session):
+        cancel_gid, cancel_why, active_st = None, "", None
+        with _runs_lock(runs):
+            st, _ = load_auto_state(runs, session)
+            if st is not None and st["status"] == AUTO_ACTIVE:
+                if os.path.exists(auto_off_path(runs, session)):
+                    _flip_auto_terminal_locked(runs, session, st, "stopped", "muster turned off")
+                    cancel_gid, cancel_why = st["id"], "auto stopped: muster turned off"
+                elif time.time() >= st["deadline_at"]:
+                    _flip_auto_terminal_locked(runs, session, st, "time_limited", "deadline reached")
+                    cancel_gid, cancel_why = st["id"], "auto deadline"
+                else:
+                    active_st = st
+        if cancel_gid:
+            _cancel_goal_tasks(runs, cancel_gid, cancel_why, cfg=cfg, exclude_task=task)
+        if active_st is not None:
+            return refuse_auto(task, cfg, active_st["id"], "active", active_st, missing_id=True,
+                               names=names, cwd=cwd, session=session, after=after, priority=priority,
+                               retried="", tier=tier)
+    retried = retry_ref(task, retry_of, runs=runs, session=session, goal_id=goal_id) if retry_of else ""
     # Refuse, not filter: a silently dropped worker hides the caller's routing mistake.
     fenced = [n for n in names if not allowed_here(cfg, n, cwd)]
     if fenced:
@@ -3670,6 +4931,14 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
     off = [n for n in names if route is not None and n not in route]
     if off:
         return refuse(task, f"{', '.join(off)} not in `routing` for {cwd}; pick from {', '.join(route)}", 3, cfg=cfg)
+    if goal_id is not None:
+        with _runs_lock(runs):
+            ev = _auto_eval_locked(runs, session, goal_id, is_retry=bool(retried), check_limits=True)
+        if not ev["ok"]:
+            if ev["cancel_goal"]:
+                _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"], cfg=cfg, exclude_task=task)
+            return refuse_auto(task, cfg, goal_id, ev["status"], ev["state"], names=names, cwd=cwd,
+                               session=session, after=after, priority=priority, retried=retried, tier=tier)
     if t:
         # `prefer` moves listed workers to the front, after the fence; a stable sort adds nothing and keeps order.
         prefer = t.get("prefer") or []
@@ -3693,7 +4962,7 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
                 pass  # wait until the detached runner writes the new meta/status
         finally:
             os.close(ready_r)
-        return wait_task(task, grace=WATCH_GRACE_S)
+        return wait_task(task, grace=WATCH_GRACE_S, _from_run=True)
     os.close(ready_r)
     try:
         os.setsid()
@@ -3724,7 +4993,8 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         sys.stdin = open(0, "r", closefd=False)
         sys.stdout = open(1, "w", closefd=False)
         sys.stderr = open(2, "w", closefd=False)
-        rc = _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready)
+        rc = _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t,
+                           close_ready, goal_id=goal_id)
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
         if isinstance(e.code, str):
@@ -3743,20 +5013,24 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         os._exit(rc)
 
 
-def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready):
+def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready,
+                  goal_id=None):
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     # `worker` and `type` are written when the task starts; until then `workers` lists where it may go.
     with open(os.path.join(task, "meta"), "w") as f:
-        f.write(f"workers={','.join(names)}\ncwd={cwd}\nsession={os.environ.get('CLAUDE_CODE_SESSION_ID', '')}\n"
+        f.write(f"workers={','.join(names)}\ncwd={cwd}\nsession={session}\n"
                 f"pid={os.getpid()}\nqueued={now()}\nafter={','.join(after)}\npriority={priority}\nretry_of={retried}\n"
-                f"tier={tier or ''}\n")
+                f"tier={tier or ''}\n" + (f"goal_id={goal_id}\n" if goal_id else ""))
     if check and "\n" not in check:  # meta is one line per key; a multi-line check needs recheck --check
         append_meta(task, check_cmd=check)
     write_status(task, "queued")
     log_event(task, "queued", cfg=cfg, workers=list(names), after=list(after), priority=priority,
-              tier=tier or None, retry_of=retried or None, cwd=cwd)
+              tier=tier or None, retry_of=retried or None, cwd=cwd,
+              **({"goal_id": goal_id} if goal_id else {}))
     on_stop(task, cfg=cfg)
     close_ready()
     shown, name, last_wait, skipped_seen = "queued", None, None, set()
+    goal_deadline_at = None
     cache = refresh_quota_cache(cfg, runs, names)
     cache_refreshed = time.monotonic()
     min_free = cfg.get("minFreeGB", DEFAULT_MIN_FREE_GB)
@@ -3770,6 +5044,15 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
         except OSError:
             free = min_free
         if free < min_free:
+            sleep_s = QUEUE_POLL_S
+            if goal_id:
+                with _runs_lock(runs):
+                    ev = _auto_eval_locked(runs, session, goal_id, is_retry=bool(retried), check_limits=True)
+                if not ev["ok"]:
+                    if ev["cancel_goal"]:
+                        _cancel_goal_tasks(runs, ev["cancel_goal"], ev["cancel_reason"], cfg=cfg, exclude_task=task)
+                    return refuse_auto(task, cfg, goal_id, ev["status"], ev["state"], in_detached=True)
+                sleep_s = min(QUEUE_POLL_S, max(0.05, ev["state"]["deadline_at"] - time.time()))
             status = f"queued, waiting for disk: {free:.1f}G free on {mount_of(cwd)}, needs {min_free:g}G (minFreeGB)"
             if last_wait != "disk":
                 log_event(task, "waiting", cfg=cfg, reason="disk", workers=list(names))
@@ -3777,64 +5060,90 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
             if status != shown:
                 write_status(task, status)
                 shown = status
-            time.sleep(QUEUE_POLL_S)
+            time.sleep(sleep_s)
             continue
         # The lock makes count-then-claim atomic, so queued tasks cannot all slip under a cap at once.
-        with open(os.path.join(runs, ".lock"), "w") as lock:
+        auto_refusal = None
+        poll_deadline = None
+        with open(os.path.join(runs, ".lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            deps = dep_state(task, after, cfg=cfg)
-            if deps.startswith("broken"):
-                log_event(task, "canceled", cfg=cfg, reason=deps[8:])
-                finish(task, 5, f"canceled: {deps[8:]}", cfg=cfg)
-                return 5
-            waiting, resets = [], []
-            records = quota_records(runs)
-            healed = []
-            for n in names:
-                rec = records.get(n, {})
-                snap, until = worker_quota(cfg["workers"][n], rec, cache=cache)
-                if rec and not until and _record_healed(rec, snap):
-                    healed.append(n)
-                if until:
-                    resets.append(until)
-                    waiting.append(f"{n} out of quota until {datetime.datetime.fromtimestamp(until):%H:%M}")
-                    if deps == "ready" and (n, "quota") not in skipped_seen:
-                        skipped_seen.add((n, "quota"))
-                        log_event(task, "skipped", cfg=cfg, worker=n, reason="quota")
-                    continue
-                if deps != "ready":
+            auto_state = None
+            if goal_id:
+                ev = _auto_eval_locked(runs, session, goal_id, is_retry=bool(retried), check_limits=True)
+                if not ev["ok"]:
+                    auto_refusal = ev
+                elif retried and _auto_has_retry_child(runs, retried, exclude_task=task, started_only=True):
+                    auto_refusal = {"status": "retry_branch", "state": ev["state"],
+                                    "cancel_goal": None, "cancel_reason": ""}
+                else:
+                    auto_state = ev["state"]
+                    poll_deadline = auto_state["deadline_at"]
+            if auto_refusal is None:
+                deps = dep_state(task, after, cfg=cfg)
+                if deps.startswith("broken"):
+                    log_event(task, "canceled", cfg=cfg, reason=deps[8:])
+                    finish(task, 5, f"canceled: {deps[8:]}", cfg=cfg)
+                    return 5
+                waiting, resets = [], []
+                records = quota_records(runs)
+                healed = []
+                for n in names:
+                    rec = records.get(n, {})
+                    snap, until = worker_quota(cfg["workers"][n], rec, cache=cache)
+                    if rec and not until and _record_healed(rec, snap):
+                        healed.append(n)
+                    if until:
+                        resets.append(until)
+                        waiting.append(f"{n} out of quota until {datetime.datetime.fromtimestamp(until):%H:%M}")
+                        if deps == "ready" and (n, "quota") not in skipped_seen:
+                            skipped_seen.add((n, "quota"))
+                            log_event(task, "skipped", cfg=cfg, worker=n, reason="quota")
+                        continue
+                    if deps != "ready":
+                        break
+                    busy, cap = running_on(cfg, n), cap_of(cfg, n)
+                    if busy < cap and os.path.realpath(task) in queue_head(cfg, n)[:cap - busy]:
+                        name = n
+                        break
+                    waiting.append(f"{n} runs {busy} of {cap}")
+                    if (n, "cap") not in skipped_seen:
+                        skipped_seen.add((n, "cap"))
+                        log_event(task, "skipped", cfg=cfg, worker=n, reason="cap")
+                if healed:
+                    for n in healed:
+                        records.pop(n, None)
+                    _write_quota_records(runs, records)
+                if name is not None:
+                    if auto_state is not None:
+                        auto_state["attempts_started"] += 1
+                        if not retried:
+                            auto_state["tasks_started"] += 1
+                        _atomic_write_json(auto_state_path(runs, session), auto_state)
+                        goal_deadline_at = auto_state["deadline_at"]
+                    append_meta(task, worker=name, type=cfg["workers"][name]["type"], started=now())
+                    write_status(task, "running")
                     break
-                busy, cap = running_on(cfg, n), cap_of(cfg, n)
-                if busy < cap and os.path.realpath(task) in queue_head(cfg, n)[:cap - busy]:
-                    name = n
-                    break
-                waiting.append(f"{n} runs {busy} of {cap}")
-                if (n, "cap") not in skipped_seen:
-                    skipped_seen.add((n, "cap"))
-                    log_event(task, "skipped", cfg=cfg, worker=n, reason="cap")
-            if healed:
-                for n in healed:
-                    records.pop(n, None)
-                _write_quota_records(runs, records)
-            if name is not None:
-                append_meta(task, worker=name, type=cfg["workers"][name]["type"], started=now())
-                write_status(task, "running")
-                break
-            if deps == "ready" and len(resets) == len(names):
-                earliest = datetime.datetime.fromtimestamp(min(resets))
-                status = f"failed: every worker is out of quota (earliest back {earliest:%Y-%m-%d %H:%M})"
-                append_meta(task, failure="provider", last_error=status)
-                finish(task, 1, status, cfg=cfg)
-                return 1
-            wait_reason = "slot" if deps == "ready" else "after"
-            if wait_reason != last_wait:
-                log_event(task, "waiting", cfg=cfg, reason=wait_reason, workers=list(names))
-                last_wait = wait_reason
-            status = f"queued, {', '.join(waiting)}" if deps == "ready" else f"queued, waiting for {deps[6:]}"
-            if status != shown:
-                write_status(task, status)
-                shown = status
-        time.sleep(QUEUE_POLL_S)
+                if deps == "ready" and len(resets) == len(names):
+                    earliest = datetime.datetime.fromtimestamp(min(resets))
+                    status = f"failed: every worker is out of quota (earliest back {earliest:%Y-%m-%d %H:%M})"
+                    append_meta(task, failure="provider", last_error=status)
+                    finish(task, 1, status, cfg=cfg)
+                    return 1
+                wait_reason = "slot" if deps == "ready" else "after"
+                if wait_reason != last_wait:
+                    log_event(task, "waiting", cfg=cfg, reason=wait_reason, workers=list(names))
+                    last_wait = wait_reason
+                status = f"queued, {', '.join(waiting)}" if deps == "ready" else f"queued, waiting for {deps[6:]}"
+                if status != shown:
+                    write_status(task, status)
+                    shown = status
+        if auto_refusal is not None:
+            if auto_refusal["cancel_goal"]:
+                _cancel_goal_tasks(runs, auto_refusal["cancel_goal"], auto_refusal["cancel_reason"],
+                                   cfg=cfg, exclude_task=task)
+            return refuse_auto(task, cfg, goal_id, auto_refusal["status"], auto_refusal["state"], in_detached=True)
+        sleep_s = min(QUEUE_POLL_S, max(0.05, poll_deadline - time.time())) if poll_deadline is not None else QUEUE_POLL_S
+        time.sleep(sleep_s)
 
     worker = cfg["workers"][name]
     kind = worker["type"]
@@ -3848,17 +5157,20 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
         append_meta(task, changes=f"unavailable: {short(str(e), 80)}")
     env = dict(os.environ)
     worker_t0 = time.monotonic()
+    worker_dl_hit = threading.Event() if goal_deadline_at is not None else None
     with open(prompt) as stdin, open(os.path.join(task, "log.txt"), "w") as log:
         if kind == "codex":
             env["CODEX_HOME"] = expand(worker.get("codexHome", "~/.codex"))
             cmd = [expand(worker.get("command", "codex")), "exec", "--dangerously-bypass-approvals-and-sandbox",
                    "--skip-git-repo-check", "-C", cwd, "-o", os.path.join(task, "result.md"), *extra, "-"]
-            rc = supervise(task, cmd, ctx_watch=(kind, worker), stdin=stdin, stdout=log, stderr=subprocess.STDOUT, cwd=cwd, env=env)
+            rc = supervise(task, cmd, ctx_watch=(kind, worker), deadline_at=goal_deadline_at,
+                           deadline_hit=worker_dl_hit, stdin=stdin, stdout=log, stderr=subprocess.STDOUT, cwd=cwd, env=env)
         elif kind == "claude":
             cmd = [expand(worker.get("command", "claude")), "-p", "--output-format", "stream-json", "--verbose", *extra]
             stream_path = os.path.join(task, "stream.jsonl")
             with open(stream_path, "w") as out:
-                rc = supervise(task, cmd, ctx_watch=(kind, worker), stdin=stdin, stdout=out, stderr=log, cwd=cwd, env=env)
+                rc = supervise(task, cmd, ctx_watch=(kind, worker), deadline_at=goal_deadline_at,
+                               deadline_hit=worker_dl_hit, stdin=stdin, stdout=out, stderr=log, cwd=cwd, env=env)
             compact_stream(stream_path)
         elif kind == "agy":
             # agy reads no prompt from stdin: `-p -` is taken as the prompt itself. It names no model in its stream.
@@ -3868,11 +5180,19 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
             cmd = [expand(worker.get("command", "agy")), "--output-format", "stream-json",
                    "--dangerously-skip-permissions", *extra, "--print=" + read_text(prompt)]
             with open(os.path.join(task, "stream.jsonl"), "w") as out:
-                rc = supervise(task, cmd, ctx_watch=(kind, worker), stdin=subprocess.DEVNULL, stdout=out, stderr=log, cwd=cwd, env=env)
+                rc = supervise(task, cmd, ctx_watch=(kind, worker), deadline_at=goal_deadline_at,
+                               deadline_hit=worker_dl_hit, stdin=subprocess.DEVNULL, stdout=out, stderr=log, cwd=cwd, env=env)
         else:
             sys.exit(f"muster: worker {name!r} has unknown type {kind!r} ({', '.join(TYPES)})")
     append_meta(task, worker_exited=now())
     log_event(task, "worker_exited", cfg=cfg, exit=rc, minutes=round((time.monotonic() - worker_t0) / 60, 1))
+    if worker_dl_hit is not None and worker_dl_hit.is_set():
+        record_model(task, kind)
+        try:
+            write_usage(task, cfg)
+        except Exception:
+            pass
+        return _finish_auto_deadline(task, runs, session, goal_id, cfg)
     try:
         write_changes(task, check)
     except Exception as e:  # best effort, like usage; meta says why there is no diff
@@ -3897,7 +5217,13 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
         finish(task, 1, f"failed: {reason}", cfg=cfg)
         return 1
     if rc == 0 and check:
-        crc = run_check(task, cwd, check, env, expand(cfg.get("runsDir", "~/.muster/runs")), cfg=cfg)
+        if goal_deadline_at is not None and time.time() >= goal_deadline_at:
+            return _finish_auto_deadline(task, runs, session, goal_id, cfg, check_note=True)
+        check_dl_hit = threading.Event() if goal_deadline_at is not None else None
+        crc = run_check(task, cwd, check, env, runs, cfg=cfg,
+                        deadline_at=goal_deadline_at, deadline_hit=check_dl_hit)
+        if check_dl_hit is not None and check_dl_hit.is_set():
+            return _finish_auto_deadline(task, runs, session, goal_id, cfg)
         if crc != 0:
             reason = record_check_failure(task, crc)
             finish(task, crc, f"failed: {reason}", cfg=cfg)
@@ -4126,12 +5452,15 @@ def main():
         sys.exit(1 if probs else 0)
     if cmd == "run" and len(args) >= 3:
         opts = dict(zip(args[3::2], args[4::2]))
-        if len(args) % 2 == 0 or set(opts) - {"--after", "--priority", "--check", "--retry-of", "--tier"}:
+        if len(args) % 2 == 0 or set(opts) - {"--after", "--priority", "--check", "--retry-of", "--tier", "--goal-id"}:
             sys.exit(__doc__)
         after = [a for a in opts.get("--after", "").split(",") if a]
         sys.exit(run(cfg, *args[:3], after=after, priority=int(opts.get("--priority", "0")),
                      check=opts.get("--check") or None, retry_of=opts.get("--retry-of") or None,
-                     tier=opts.get("--tier") or None))
+                     tier=opts.get("--tier") or None,
+                     goal_id=opts["--goal-id"] if "--goal-id" in opts else None))
+    if cmd == "auto":
+        sys.exit(_auto_cli(cfg, args))
     if cmd == "cancel" and len(args) in (1, 2):
         sys.exit(cancel(args[0], args[1] if len(args) == 2 else "", cfg=cfg))
     if cmd == "recheck" and (len(args) == 1 or (len(args) == 3 and args[1] == "--check")):

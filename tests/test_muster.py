@@ -4775,3 +4775,795 @@ class Worktree(unittest.TestCase):
             self.assertEqual(pathlib.Path(out4), slot1)
             self.assertEqual(g("symbolic-ref", "--short", "HEAD", cwd=slot1).stdout.strip(), "muster/fourth")
 
+
+class AutoMode(unittest.TestCase):
+    def _env_cli(self, cfg, *args, session="sess-auto-1", extra_env=None):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td, "config.json")
+            p.write_text(json.dumps(cfg))
+            env = dict(os.environ, MUSTER_CONFIG=str(p))
+            if session is None:
+                env.pop("CLAUDE_CODE_SESSION_ID", None)
+            else:
+                env["CLAUDE_CODE_SESSION_ID"] = session
+            if extra_env:
+                env.update(extra_env)
+            return subprocess.run(
+                [sys.executable, str(ROOT / "skills/muster/muster.py"), *args],
+                env=env, capture_output=True, text=True,
+            )
+
+    def _popen_cli(self, cfg_path, *args, session="sess-auto-1"):
+        import subprocess
+        env = dict(os.environ, MUSTER_CONFIG=str(cfg_path))
+        if session is None:
+            env.pop("CLAUDE_CODE_SESSION_ID", None)
+        else:
+            env["CLAUDE_CODE_SESSION_ID"] = session
+        return subprocess.Popen(
+            [sys.executable, str(ROOT / "skills/muster/muster.py"), *args],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+    def _base_cfg(self, d, worker_body="cat >/dev/null\necho '{\"type\":\"result\",\"result\":\"Status: DONE\"}'\n",
+                  caps=None, extra_cfg=None):
+        runs = pathlib.Path(d, "runs")
+        runs.mkdir(exist_ok=True)
+        fake = fake_cli(d, "fake-claude", worker_body)
+        cfg = {
+            "runsDir": str(runs),
+            "events": str(pathlib.Path(d, "events.jsonl")),
+            "ledger": str(pathlib.Path(d, "ledger.db")),
+            "workers": {"w": {"type": "claude", "command": fake}},
+        }
+        if caps is not None:
+            cfg["caps"] = caps
+        if extra_cfg:
+            cfg.update(extra_cfg)
+        return runs, cfg
+
+    def _make_goal(self, d, text="# Ship auto mode\n\n1. All tests pass.\n", name="goal-src.md"):
+        p = pathlib.Path(d, name)
+        p.write_text(text)
+        return p
+
+    def _make_task(self, runs, tid, run_name="20261215-2200-auto"):
+        t = pathlib.Path(runs, run_name, tid)
+        t.mkdir(parents=True, exist_ok=True)
+        (t / "prompt.md").write_text(f"# {tid}\n")
+        return t
+
+    def _parse_goal_id(self, stdout):
+        m = re.search(r"^goal_id=(\S+)$", stdout, re.M)
+        self.assertIsNotNone(m, stdout)
+        return m.group(1)
+
+    def test_auto_start_validation_state_fields_and_active_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d)
+            goal_src = self._make_goal(d)
+            off_file = runs / ".off-sess-1"
+            off_file.write_text("off\n")
+
+            # Reject empty and path-unsafe session ids.
+            for bad_sess in ("", " ", ".", "..", "a/b", "a\\b", "foo..bar"):
+                r = self._env_cli(cfg, "auto", "start", bad_sess, "--goal-file", str(goal_src))
+                self.assertNotEqual(r.returncode, 0, bad_sess)
+            self.assertTrue(off_file.exists())
+
+            # Reject invalid limits, bad goal file, non-future deadline, and conflicting time flags.
+            empty_goal = pathlib.Path(d, "empty.md")
+            empty_goal.write_text("   \n")
+            past = (datetime.datetime.now() - datetime.timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+            future = (datetime.datetime.now() + datetime.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+            for bad_args in (
+                ("--goal-file", str(empty_goal)),
+                ("--goal-file", str(pathlib.Path(d, "nope.md"))),
+                ("--goal-file", str(goal_src), "--max-tasks", "0"),
+                ("--goal-file", str(goal_src), "--max-tasks", "-3"),
+                ("--goal-file", str(goal_src), "--hours", "0"),
+                ("--goal-file", str(goal_src), "--hours", "-1"),
+                ("--goal-file", str(goal_src), "--budget-tokens", "0"),
+                ("--goal-file", str(goal_src), "--acceptance-total", "-1"),
+                ("--goal-file", str(goal_src), "--until", past),
+                ("--goal-file", str(goal_src), "--until", "7am"),
+                ("--goal-file", str(goal_src), "--hours", "1", "--until", future),
+            ):
+                r = self._env_cli(cfg, "auto", "start", "sess-1", *bad_args)
+                self.assertNotEqual(r.returncode, 0, f"{bad_args}: {r.stdout} {r.stderr}")
+
+            # Valid start installs goal.md and state.json, removes .off-<session>, prints deadline and goal id.
+            r = self._env_cli(cfg, "auto", "start", "sess-1", "--goal-file", str(goal_src),
+                              "--until", future, "--max-tasks", "12", "--budget-tokens", "50000",
+                              "--acceptance-total", "3")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+            self.assertRegex(gid, r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
+            self.assertIn(f"deadline={future}", r.stdout)
+            self.assertFalse(off_file.exists())
+
+            state_dir = runs / ".auto-sess-1"
+            self.assertEqual((state_dir / "goal.md").read_text(), goal_src.read_text())
+            state = json.loads((state_dir / "state.json").read_text())
+            expected_keys = {
+                "version", "id", "session_id", "status", "started", "started_at", "deadline", "deadline_at",
+                "max_tasks", "budget_tokens", "tasks_started", "attempts_started", "last_cycle_kind", "cycle_at",
+                "acceptance_done", "acceptance_total", "blocker_key", "blocker_streak", "no_progress",
+                "ended", "ended_at", "end_reason",
+            }
+            self.assertEqual(set(state.keys()), expected_keys)
+            self.assertEqual(state["version"], 1)
+            self.assertEqual(state["id"], gid)
+            self.assertEqual(state["session_id"], "sess-1")
+            self.assertEqual(state["status"], "active")
+            self.assertEqual(state["max_tasks"], 12)
+            self.assertEqual(state["budget_tokens"], 50000)
+            self.assertEqual((state["acceptance_done"], state["acceptance_total"]), (0, 3))
+            self.assertEqual((state["tasks_started"], state["attempts_started"], state["cycle_at"]), (0, 0, 0))
+
+            # Second start while active is refused.
+            r2 = self._env_cli(cfg, "auto", "start", "sess-1", "--goal-file", str(goal_src))
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn(gid, r2.stderr)
+
+    def test_auto_archive_and_corrupt_state_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d)
+            g1 = self._make_goal(d, "# First goal\n", "g1.md")
+            g2 = self._make_goal(d, "# Second goal\n", "g2.md")
+            s1 = pathlib.Path(d, "s1.md")
+            s1.write_text("# Summary 1\nDone.\n")
+
+            r = self._env_cli(cfg, "auto", "start", "sess-a", "--goal-file", str(g1))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid1 = self._parse_goal_id(r.stdout)
+            self.assertEqual(
+                self._env_cli(cfg, "auto", "decide", "sess-a", "--question", "q", "--choice", "c", "--why", "w").returncode,
+                0,
+            )
+            self.assertEqual(
+                self._env_cli(cfg, "auto", "end", "sess-a", "stopped", "--reason", "user stop",
+                              "--summary-file", str(s1)).returncode,
+                0,
+            )
+
+            # Starting a new goal archives the previous one under history/<old id>/.
+            r2 = self._env_cli(cfg, "auto", "start", "sess-a", "--goal-file", str(g2))
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            gid2 = self._parse_goal_id(r2.stdout)
+            self.assertNotEqual(gid1, gid2)
+            arch = runs / ".auto-sess-a" / "history" / gid1
+            for fn in ("goal.md", "state.json", "decisions.jsonl", "summary.md"):
+                self.assertTrue((arch / fn).is_file(), fn)
+            self.assertEqual((arch / "goal.md").read_text(), "# First goal\n")
+            self.assertEqual((runs / ".auto-sess-a" / "goal.md").read_text(), "# Second goal\n")
+            self.assertFalse((runs / ".auto-sess-a" / "decisions.jsonl").exists())
+            self.assertFalse((runs / ".auto-sess-a" / "summary.md").exists())
+
+            # Launching with the replaced goal id is refused forever.
+            t_old = self._make_task(runs, "old-goal-task")
+            r_old = self._env_cli(cfg, "run", "w", str(t_old), d, "--goal-id", gid1, session="sess-a")
+            self.assertEqual(r_old.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=stopped", r_old.stderr)
+
+            # Corrupt state.json, unknown version, missing state.json, or missing goal.md never count as active.
+            state_dir = runs / ".auto-sess-a"
+            orig_state = (state_dir / "state.json").read_text()
+            orig_goal = (state_dir / "goal.md").read_text()
+            for label, corrupt in (
+                ("bad-json", lambda: (state_dir / "state.json").write_text("{broken")),
+                ("bad-version", lambda: (state_dir / "state.json").write_text(
+                    json.dumps({**json.loads(orig_state), "version": 99}))),
+                ("missing-state", lambda: (state_dir / "state.json").unlink()),
+                ("missing-goal", lambda: (state_dir / "goal.md").unlink()),
+            ):
+                with self.subTest(case=label):
+                    (state_dir / "state.json").write_text(orig_state)
+                    (state_dir / "goal.md").write_text(orig_goal)
+                    corrupt()
+                    t_bad = self._make_task(runs, f"corrupt-{label}")
+                    r_run = self._env_cli(cfg, "run", "w", str(t_bad), d, "--goal-id", gid2, session="sess-a")
+                    self.assertEqual(r_run.returncode, 3)
+                    self.assertIn("MUSTER_AUTO_REFUSED status=invalid", r_run.stderr)
+                    r_st = self._env_cli(cfg, "auto", "status", "sess-a")
+                    self.assertNotEqual(r_st.returncode, 0)
+
+    def test_auto_cycle_streaks_and_acceptance_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d)
+            g = self._make_goal(d)
+            r = self._env_cli(cfg, "auto", "start", "sess-c", "--goal-file", str(g), "--acceptance-total", "3")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sp = runs / ".auto-sess-c" / "state.json"
+
+            # Two consecutive no_progress with the same blocker.
+            for expected in (1, 2):
+                rc = self._env_cli(cfg, "auto", "cycle", "sess-c", "no_progress", "--blocker", "ci-red")
+                self.assertEqual(rc.returncode, 0, rc.stderr)
+                st = json.loads(sp.read_text())
+                self.assertEqual((st["last_cycle_kind"], st["no_progress"], st["blocker_key"], st["blocker_streak"]),
+                                 ("no_progress", expected, "ci-red", expected))
+                self.assertGreater(st["cycle_at"], 0)
+
+            # verified_wait touches neither no_progress nor blocker streak.
+            rc = self._env_cli(cfg, "auto", "cycle", "sess-c", "verified_wait")
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            st = json.loads(sp.read_text())
+            self.assertEqual((st["last_cycle_kind"], st["no_progress"], st["blocker_key"], st["blocker_streak"]),
+                             ("verified_wait", 2, "ci-red", 2))
+
+            # Switching blocker resets blocker_streak to 1 but never resets no_progress.
+            rc = self._env_cli(cfg, "auto", "cycle", "sess-c", "no_progress", "--blocker", "quota-out")
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            st = json.loads(sp.read_text())
+            self.assertEqual((st["no_progress"], st["blocker_key"], st["blocker_streak"]), (3, "quota-out", 1))
+
+            # Out-of-range --acceptance is refused without mutating state.
+            for bad in ("-1", "4", "abc"):
+                rc = self._env_cli(cfg, "auto", "cycle", "sess-c", "progress", "--acceptance", bad)
+                self.assertNotEqual(rc.returncode, 0, bad)
+            st = json.loads(sp.read_text())
+            self.assertEqual((st["no_progress"], st["acceptance_done"]), (3, 0))
+
+            # progress resets no_progress, clears blocker streak, and updates acceptance_done.
+            rc = self._env_cli(cfg, "auto", "cycle", "sess-c", "progress", "--acceptance", "2")
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            st = json.loads(sp.read_text())
+            self.assertEqual((st["last_cycle_kind"], st["no_progress"], st["blocker_key"], st["blocker_streak"],
+                              st["acceptance_done"]),
+                             ("progress", 0, "", 0, 2))
+
+    def test_auto_decide_append_and_malformed_line_tolerance(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d)
+            g = self._make_goal(d)
+            r = self._env_cli(cfg, "auto", "start", "sess-d", "--goal-file", str(g))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            # Missing or empty --why is refused.
+            self.assertNotEqual(
+                self._env_cli(cfg, "auto", "decide", "sess-d", "--question", "q", "--choice", "c").returncode, 0)
+            self.assertNotEqual(
+                self._env_cli(cfg, "auto", "decide", "sess-d", "--why", "   ").returncode, 0)
+
+            # Full decision and minimal decision (optional fields omitted).
+            r1 = self._env_cli(cfg, "auto", "decide", "sess-d", "--task", "run1/fix-a",
+                               "--question", "which parser", "--choice", "stdlib",
+                               "--why", "no deps allowed", "--alternatives", "regex", "--risk", "low")
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            dec_path = runs / ".auto-sess-d" / "decisions.jsonl"
+            # Inject a malformed line between two valid appends.
+            with open(dec_path, "a", encoding="utf-8") as f:
+                f.write("{corrupt-json-line\n")
+            r2 = self._env_cli(cfg, "auto", "decide", "sess-d", "--choice", "skip cache", "--why", "simpler")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+
+            entries = M.read_auto_decisions(str(runs), "sess-d")
+            self.assertEqual(len(entries), 3)
+            self.assertEqual(entries[0]["kind"], "decision")
+            self.assertEqual(entries[0]["goal_id"], gid)
+            self.assertEqual(entries[0]["task"], "run1/fix-a")
+            self.assertRegex(entries[0]["at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
+            self.assertEqual(entries[1]["kind"], "corrupt")
+            self.assertEqual(entries[2]["kind"], "decision")
+            self.assertEqual((entries[2]["task"], entries[2]["why"]), ("", "simpler"))
+
+            st_res = self._env_cli(cfg, "auto", "status", "sess-d", "--json")
+            self.assertEqual(st_res.returncode, 0, st_res.stderr)
+            st_json = json.loads(st_res.stdout)
+            self.assertEqual((st_json["decisions"], st_json["decisions_corrupt"]), (2, 1))
+
+    def test_auto_end_guards_summary_and_goal_scoped_cancel(self):
+        with tempfile.TemporaryDirectory() as d:
+            started_a = pathlib.Path(d, "started-a")
+            started_other = pathlib.Path(d, "started-other")
+            release = pathlib.Path(d, "release")
+            body = (
+                f'cat >/dev/null\n'
+                f'touch "$MARKER"\n'
+                f'i=0; while [ ! -f "{release}" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n'
+                f'echo \'{{"type":"result","result":"Status: DONE"}}\'\n'
+            )
+            runs, cfg = self._base_cfg(d, worker_body=body, caps={"w": 5})
+            g = self._make_goal(d)
+            r = self._env_cli(cfg, "auto", "start", "sess-e", "--goal-file", str(g), "--acceptance-total", "2")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            # Limit statuses are runner-owned and rejected by auto end.
+            for bad in ("time_limited", "task_limited", "budget_limited", "active", "bogus"):
+                res = self._env_cli(cfg, "auto", "end", "sess-e", bad, "--reason", "nope")
+                self.assertNotEqual(res.returncode, 0, bad)
+
+            # auto end complete refuses while acceptance is incomplete.
+            res = self._env_cli(cfg, "auto", "end", "sess-e", "complete", "--reason", "all done")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("0/2", res.stderr)
+
+            # Update acceptance to 2/2, launch one task in this goal and one ordinary non-auto task.
+            self.assertEqual(
+                self._env_cli(cfg, "auto", "cycle", "sess-e", "progress", "--acceptance", "2").returncode, 0)
+            cfg_path = pathlib.Path(d, "cfg.json")
+            cfg_path.write_text(json.dumps(cfg))
+            t_goal = self._make_task(runs, "in-goal")
+            t_other = self._make_task(runs, "other-task")
+
+            import subprocess
+            env_goal = dict(os.environ, MUSTER_CONFIG=str(cfg_path), CLAUDE_CODE_SESSION_ID="sess-e",
+                            MARKER=str(started_a))
+            env_other = dict(os.environ, MUSTER_CONFIG=str(cfg_path), MARKER=str(started_other))
+            env_other.pop("CLAUDE_CODE_SESSION_ID", None)
+            p_goal = subprocess.Popen(
+                [sys.executable, str(ROOT / "skills/muster/muster.py"), "run", "w", str(t_goal), d, "--goal-id", gid],
+                env=env_goal, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            p_other = subprocess.Popen(
+                [sys.executable, str(ROOT / "skills/muster/muster.py"), "run", "w", str(t_other), d],
+                env=env_other, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                self.assertTrue(DetachAndWait.wait_until(lambda: started_a.exists() and started_other.exists(), timeout=15))
+                summary_src = pathlib.Path(d, "sum.md")
+                summary_src.write_text("# Done\nAll 2 items verified.\n")
+                r_end = self._env_cli(cfg, "auto", "end", "sess-e", "complete", "--reason", "verified",
+                                      "--summary-file", str(summary_src))
+                self.assertEqual(r_end.returncode, 0, r_end.stderr)
+                p_goal.wait(timeout=15)
+                # Goal task was canceled and left running; non-auto task is still running untouched.
+                self.assertTrue((t_goal / "status").read_text().startswith("canceled:"))
+                self.assertIn("finished", M.read_meta(str(t_goal)))
+                self.assertEqual((t_other / "status").read_text().strip(), "running")
+                self.assertEqual((runs / ".auto-sess-e" / "summary.md").read_text(), summary_src.read_text())
+                st = json.loads((runs / ".auto-sess-e" / "state.json").read_text())
+                self.assertEqual(st["status"], "complete")
+                self.assertEqual(st["end_reason"], "verified")
+                self.assertGreater(st["ended_at"], 0)
+            finally:
+                release.write_text("go\n")
+                for p in (p_goal, p_other):
+                    try:
+                        p.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait()
+                    p.stdout.close()
+                    p.stderr.close()
+            self.assertEqual((t_other / "status").read_text().strip(), "done")
+
+            # Runner-owned *_limited states can never be overwritten by auto end.
+            g2 = self._make_goal(d, "# Goal 2\n", "g2.md")
+            r2 = self._env_cli(cfg, "auto", "start", "sess-e", "--goal-file", str(g2), "--max-tasks", "1")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            gid2 = self._parse_goal_id(r2.stdout)
+            t1 = self._make_task(runs, "g2-one")
+            t2 = self._make_task(runs, "g2-two")
+            self.assertEqual(self._env_cli(cfg, "run", "w", str(t1), d, "--goal-id", gid2, session="sess-e").returncode, 0)
+            r_lim = self._env_cli(cfg, "run", "w", str(t2), d, "--goal-id", gid2, session="sess-e")
+            self.assertEqual(r_lim.returncode, 3)
+            self.assertEqual(json.loads((runs / ".auto-sess-e" / "state.json").read_text())["status"], "task_limited")
+            for end_st in ("complete", "blocked", "stopped"):
+                r_ow = self._env_cli(cfg, "auto", "end", "sess-e", end_st, "--reason", "overwrite")
+                self.assertNotEqual(r_ow.returncode, 0)
+            self.assertEqual(json.loads((runs / ".auto-sess-e" / "state.json").read_text())["status"], "task_limited")
+
+    def test_auto_binding_persistent_refusal_and_ordinary_muster_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d)
+            g = self._make_goal(d)
+            # Ordinary muster with no auto goal behaves as today.
+            t_ord = self._make_task(runs, "ordinary-one")
+            r_ord = self._env_cli(cfg, "run", "w", str(t_ord), d, session="sess-b")
+            self.assertEqual(r_ord.returncode, 0, r_ord.stderr)
+            self.assertNotIn("goal_id", M.read_meta(str(t_ord)))
+
+            # Start auto goal: launch without --goal-id is refused with status=active goal_id=<id>.
+            r = self._env_cli(cfg, "auto", "start", "sess-b", "--goal-file", str(g))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            t_missing = self._make_task(runs, "missing-id")
+            r_miss = self._env_cli(cfg, "run", "w", str(t_missing), d, session="sess-b")
+            self.assertEqual(r_miss.returncode, 3)
+            self.assertIn(f"MUSTER_AUTO_REFUSED status=active goal_id={gid}", r_miss.stderr)
+            self.assertEqual((t_missing / "status").read_text().strip(), "failed: refused, auto active")
+            m_miss = M.read_meta(str(t_missing))
+            self.assertEqual((m_miss["failure"], m_miss["auto_status"], m_miss["exit"]), ("auto_limit", "active", "3"))
+            self.assertIn("finished", m_miss)
+            # Goal itself stays active.
+            self.assertEqual(json.loads((runs / ".auto-sess-b" / "state.json").read_text())["status"], "active")
+
+            # Launch with --goal-id succeeds and fails check so we can test recheck before & after end.
+            t_chk = self._make_task(runs, "check-task")
+            r_chk = self._env_cli(cfg, "run", "w", str(t_chk), d, "--goal-id", gid, "--check", "exit 2",
+                                  session="sess-b")
+            self.assertEqual(r_chk.returncode, 2)
+            self.assertEqual(M.read_meta(str(t_chk))["goal_id"], gid)
+            # Recheck while active is allowed and does not increment tasks_started or attempts_started.
+            r_rc_ok = self._env_cli(cfg, "recheck", str(t_chk), "--check", "echo ok", session="sess-b")
+            self.assertEqual(r_rc_ok.returncode, 0, r_rc_ok.stderr)
+            st_now = json.loads((runs / ".auto-sess-b" / "state.json").read_text())
+            self.assertEqual((st_now["tasks_started"], st_now["attempts_started"]), (1, 1))
+
+            # End the goal; every later run, wait, and recheck bound to it is refused forever (exit 3).
+            self.assertEqual(
+                self._env_cli(cfg, "auto", "end", "sess-b", "stopped", "--reason", "done for now").returncode, 0)
+            t_after = self._make_task(runs, "after-stop")
+            r_after = self._env_cli(cfg, "run", "w", str(t_after), d, "--goal-id", gid, session="sess-b")
+            self.assertEqual(r_after.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=stopped tasks=1/60", r_after.stderr)
+            self.assertEqual((t_after / "status").read_text().strip(), "failed: refused, auto stopped")
+            m_after = M.read_meta(str(t_after))
+            self.assertEqual((m_after["failure"], m_after["goal_id"], m_after["auto_status"], m_after["exit"]),
+                             ("auto_limit", gid, "stopped", "3"))
+            self.assertIn("finished", m_after)
+
+            r_wait = self._env_cli(cfg, "wait", str(t_chk), session="sess-b")
+            self.assertEqual(r_wait.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=stopped", r_wait.stderr)
+
+            r_recheck = self._env_cli(cfg, "recheck", str(t_chk), "--check", "echo ok", session="sess-b")
+            self.assertEqual(r_recheck.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=stopped", r_recheck.stderr)
+
+            # Ordinary muster without --goal-id works again after the goal stopped.
+            t_ord2 = self._make_task(runs, "ordinary-two")
+            self.assertEqual(self._env_cli(cfg, "run", "w", str(t_ord2), d, session="sess-b").returncode, 0)
+
+    def test_five_concurrent_runners_race_last_slot_exactly_one_wins(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(
+                d,
+                worker_body='cat >/dev/null\nsleep 0.2\necho \'{"type":"result","result":"Status: DONE"}\'\n',
+                caps={"w": 5},
+            )
+            g = self._make_goal(d)
+            r = self._env_cli(cfg, "auto", "start", "sess-race", "--goal-file", str(g), "--max-tasks", "1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            cfg_path = pathlib.Path(d, "cfg.json")
+            cfg_path.write_text(json.dumps(cfg))
+            tasks = [self._make_task(runs, f"racer-{i}") for i in range(5)]
+            procs = [self._popen_cli(cfg_path, "run", "w", str(t), d, "--goal-id", gid, session="sess-race")
+                     for t in tasks]
+            results = []
+            for p in procs:
+                out, err = p.communicate(timeout=30)
+                results.append((p.returncode, out, err))
+
+            winners = [i for i, (rc, _, _) in enumerate(results) if rc == 0]
+            refused = [i for i, (rc, _, _) in enumerate(results) if rc == 3]
+            self.assertEqual(len(winners), 1, results)
+            self.assertEqual(len(refused), 4, results)
+            for i in refused:
+                self.assertIn("MUSTER_AUTO_REFUSED status=task_limited tasks=1/1", results[i][2])
+                self.assertEqual((tasks[i] / "status").read_text().strip(), "failed: refused, auto task_limited")
+                m = M.read_meta(str(tasks[i]))
+                self.assertEqual((m["failure"], m["goal_id"], m["auto_status"], m["exit"]),
+                                 ("auto_limit", gid, "task_limited", "3"))
+                self.assertIn("finished", m)
+                self.assertNotIn("started", m)
+            st = json.loads((runs / ".auto-sess-race" / "state.json").read_text())
+            self.assertEqual((st["tasks_started"], st["attempts_started"], st["status"]), (1, 1, "task_limited"))
+
+    def test_retry_of_validation_and_attempt_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d, caps={"w": 5})
+            g = self._make_goal(d)
+            r = self._env_cli(cfg, "auto", "start", "sess-r", "--goal-file", str(g), "--max-tasks", "1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            # First task runs and completes -> tasks_started=1, attempts_started=1, state stays active.
+            t1 = self._make_task(runs, "piece-1")
+            self.assertEqual(self._env_cli(cfg, "run", "w", str(t1), d, "--goal-id", gid, session="sess-r").returncode, 0)
+            st = json.loads((runs / ".auto-sess-r" / "state.json").read_text())
+            self.assertEqual((st["tasks_started"], st["attempts_started"], st["status"]), (1, 1, "active"))
+
+            # Invalid --retry-of predecessors are rejected: different session, no goal_id, never started, still running.
+            t_other_sess = self._make_task(runs, "other-sess")
+            (t_other_sess / "meta").write_text(f"session=other\ngoal_id={gid}\nstarted=2026-12-15 10:00:00\nfinished=2026-12-15 10:01:00\n")
+            (t_other_sess / "status").write_text("failed: exit 1\n")
+
+            t_no_goal = self._make_task(runs, "no-goal")
+            (t_no_goal / "meta").write_text("session=sess-r\nstarted=2026-12-15 10:00:00\nfinished=2026-12-15 10:01:00\n")
+            (t_no_goal / "status").write_text("failed: exit 1\n")
+
+            t_unstarted = self._make_task(runs, "unstarted")
+            (t_unstarted / "meta").write_text(f"session=sess-r\ngoal_id={gid}\nfinished=2026-12-15 10:01:00\n")
+            (t_unstarted / "status").write_text("canceled: dropped\n")
+
+            t_running = self._make_task(runs, "still-running")
+            (t_running / "meta").write_text(f"session=sess-r\ngoal_id={gid}\npid={os.getpid()}\nstarted=2026-12-15 10:00:00\n")
+            (t_running / "status").write_text("running\n")
+
+            for bad_pred in (t_other_sess, t_no_goal, t_unstarted, t_running):
+                t_try = self._make_task(runs, f"try-{bad_pred.name}")
+                res = self._env_cli(cfg, "run", "w", str(t_try), d, "--goal-id", gid,
+                                    "--retry-of", str(bad_pred), session="sess-r")
+                self.assertNotEqual(res.returncode, 0, bad_pred.name)
+                self.assertFalse((t_try / "meta").exists())
+
+            # Valid retry #1 (attempts_started=2, tasks_started still 1).
+            t2 = self._make_task(runs, "piece-1-r2")
+            r2 = self._env_cli(cfg, "run", "w", str(t2), d, "--goal-id", gid, "--retry-of", str(t1), session="sess-r")
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            st = json.loads((runs / ".auto-sess-r" / "state.json").read_text())
+            self.assertEqual((st["tasks_started"], st["attempts_started"]), (1, 2))
+
+            # Parallel branching off t1 (which already has retry t2) is refused.
+            t_branch = self._make_task(runs, "piece-1-branch")
+            r_br = self._env_cli(cfg, "run", "w", str(t_branch), d, "--goal-id", gid,
+                                 "--retry-of", str(t1), session="sess-r")
+            self.assertNotEqual(r_br.returncode, 0)
+            self.assertIn("parallel branching", r_br.stderr)
+
+            # Valid chained retry #2 (attempts_started=3 == max_attempts=3*1).
+            t3 = self._make_task(runs, "piece-1-r3")
+            r3 = self._env_cli(cfg, "run", "w", str(t3), d, "--goal-id", gid, "--retry-of", str(t2), session="sess-r")
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            st = json.loads((runs / ".auto-sess-r" / "state.json").read_text())
+            self.assertEqual((st["tasks_started"], st["attempts_started"]), (1, 3))
+
+            # Retry #3 exceeds max_attempts (3) and flips state to task_limited.
+            t4 = self._make_task(runs, "piece-1-r4")
+            r4 = self._env_cli(cfg, "run", "w", str(t4), d, "--goal-id", gid, "--retry-of", str(t3), session="sess-r")
+            self.assertEqual(r4.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=task_limited tasks=1/1", r4.stderr)
+            st = json.loads((runs / ".auto-sess-r" / "state.json").read_text())
+            self.assertEqual(st["status"], "task_limited")
+
+    def test_budget_tokens_prelaunch_gate_and_incomplete_usage(self):
+        with tempfile.TemporaryDirectory() as d:
+            body = (
+                'cat >/dev/null\n'
+                'echo \'{"type":"result","result":"Status: DONE","modelUsage":{"unpriced-model":'
+                '{"inputTokens":300,"outputTokens":100,"cacheReadInputTokens":50}}}\'\n'
+            )
+            runs, cfg = self._base_cfg(d, worker_body=body)
+            g = self._make_goal(d)
+            r = self._env_cli(cfg, "auto", "start", "sess-tok", "--goal-file", str(g), "--budget-tokens", "500")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            # Attempt 1 uses 350 input (incl. 50 cached) + 100 output = 450 tokens (usd: null still counts; cached not double-counted).
+            t1 = self._make_task(runs, "tok-1")
+            self.assertEqual(self._env_cli(cfg, "run", "w", str(t1), d, "--goal-id", gid, session="sess-tok").returncode, 0)
+            u1 = json.loads((t1 / "usage").read_text())
+            self.assertIsNone(u1["usd"])
+            self.assertEqual((u1["input"], u1["cached"], u1["output"]), (350, 50, 100))
+            st_json = json.loads(self._env_cli(cfg, "auto", "status", "sess-tok", "--json").stdout)
+            self.assertEqual((st_json["tokens_used"], st_json["budget_remaining"], st_json["usage_complete"]),
+                             (450, 50, True))
+            st_txt = self._env_cli(cfg, "auto", "status", "sess-tok").stdout
+            self.assertIn("worker tokens recorded:", st_txt)
+            self.assertIn("not an absolute ceiling", st_txt)
+
+            # Attempt 2 is allowed (400 < 500 pre-launch) and brings total to 800 >= 500.
+            t2 = self._make_task(runs, "tok-2")
+            self.assertEqual(self._env_cli(cfg, "run", "w", str(t2), d, "--goal-id", gid, session="sess-tok").returncode, 0)
+
+            # Attempt 3 is refused as budget_limited.
+            t3 = self._make_task(runs, "tok-3")
+            r3 = self._env_cli(cfg, "run", "w", str(t3), d, "--goal-id", gid, session="sess-tok")
+            self.assertEqual(r3.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=budget_limited tasks=2/60", r3.stderr)
+            self.assertEqual(json.loads((runs / ".auto-sess-tok" / "state.json").read_text())["status"], "budget_limited")
+
+            # Missing/corrupt usage on a finished attempt sets usage_complete=False and blocks launches when budget set.
+            r_new = self._env_cli(cfg, "auto", "start", "sess-tok", "--goal-file", str(g), "--budget-tokens", "10000")
+            self.assertEqual(r_new.returncode, 0, r_new.stderr)
+            gid2 = self._parse_goal_id(r_new.stdout)
+            t4 = self._make_task(runs, "tok-corrupt")
+            self.assertEqual(self._env_cli(cfg, "run", "w", str(t4), d, "--goal-id", gid2, session="sess-tok").returncode, 0)
+            (t4 / "usage").write_text("{corrupt")
+            st_inc = json.loads(self._env_cli(cfg, "auto", "status", "sess-tok", "--json").stdout)
+            self.assertFalse(st_inc["usage_complete"])
+            t5 = self._make_task(runs, "tok-after-corrupt")
+            r5 = self._env_cli(cfg, "run", "w", str(t5), d, "--goal-id", gid2, session="sess-tok")
+            self.assertEqual(r5.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=budget_limited", r5.stderr)
+
+    def test_deadline_cancels_inflight_worker_and_waiting_or_running_check(self):
+        # Case A: in-flight worker killed on deadline expiry.
+        with tempfile.TemporaryDirectory() as d:
+            started = pathlib.Path(d, "started")
+            body = f'cat >/dev/null\ntouch "{started}"\nsleep 30\n'
+            runs, cfg = self._base_cfg(d, worker_body=body)
+            g = self._make_goal(d)
+            until = (datetime.datetime.now() + datetime.timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S")
+            r = self._env_cli(cfg, "auto", "start", "sess-dl1", "--goal-file", str(g), "--until", until)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            t1 = self._make_task(runs, "slow-worker")
+            t0 = time.monotonic()
+            r1 = self._env_cli(cfg, "run", "w", str(t1), d, "--goal-id", gid, session="sess-dl1")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 12.0, "worker was not stopped on deadline")
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertEqual((t1 / "status").read_text().strip(), "canceled: auto deadline")
+            self.assertEqual(json.loads((runs / ".auto-sess-dl1" / "state.json").read_text())["status"], "time_limited")
+
+            # Subsequent launch is refused as time_limited.
+            t2 = self._make_task(runs, "after-dl")
+            r2 = self._env_cli(cfg, "run", "w", str(t2), d, "--goal-id", gid, session="sess-dl1")
+            self.assertEqual(r2.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=time_limited", r2.stderr)
+
+        # Case B: check waiting on .check.lock is canceled on deadline expiry.
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d)
+            g = self._make_goal(d)
+            until = (datetime.datetime.now() + datetime.timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S")
+            r = self._env_cli(cfg, "auto", "start", "sess-dl2", "--goal-file", str(g), "--until", until)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            t_wait_chk = self._make_task(runs, "waiting-check")
+            with open(runs / ".check.lock", "a") as lock:
+                M.fcntl.flock(lock, M.fcntl.LOCK_EX)
+                t0 = time.monotonic()
+                r_chk = self._env_cli(cfg, "run", "w", str(t_wait_chk), d, "--goal-id", gid,
+                                      "--check", "echo ok", session="sess-dl2")
+                elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 12.0, "waiting check did not exit on deadline")
+            self.assertNotEqual(r_chk.returncode, 0)
+            self.assertEqual((t_wait_chk / "status").read_text().strip(), "canceled: auto deadline")
+            self.assertEqual(json.loads((runs / ".auto-sess-dl2" / "state.json").read_text())["status"], "time_limited")
+
+        # Case C: running check process tree is killed on deadline expiry.
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d)
+            g = self._make_goal(d)
+            until = (datetime.datetime.now() + datetime.timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S")
+            r = self._env_cli(cfg, "auto", "start", "sess-dl3", "--goal-file", str(g), "--until", until)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            t_run_chk = self._make_task(runs, "running-check")
+            t0 = time.monotonic()
+            r_chk = self._env_cli(cfg, "run", "w", str(t_run_chk), d, "--goal-id", gid,
+                                  "--check", "sleep 30", session="sess-dl3")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 12.0, "running check was not stopped on deadline")
+            self.assertNotEqual(r_chk.returncode, 0)
+            self.assertEqual((t_run_chk / "status").read_text().strip(), "canceled: auto deadline")
+            self.assertEqual(json.loads((runs / ".auto-sess-dl3" / "state.json").read_text())["status"], "time_limited")
+
+    def test_queued_and_disk_wait_obey_deadline_and_off(self):
+        # Subtest A: queued task waiting on worker cap obeys deadline expiry without consuming a slot.
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d, caps={"w": 1})
+            busy = self._make_task(runs, "busy-blocker")
+            (busy / "meta").write_text(f"worker=w\npid={os.getpid()}\nstarted=2026-12-15 10:00:00\n")
+            (busy / "status").write_text("running\n")
+            g = self._make_goal(d)
+            until = (datetime.datetime.now() + datetime.timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S")
+            r = self._env_cli(cfg, "auto", "start", "sess-q1", "--goal-file", str(g), "--until", until)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            t_q = self._make_task(runs, "queued-dl")
+            r_q = self._env_cli(cfg, "run", "w", str(t_q), d, "--goal-id", gid, session="sess-q1")
+            self.assertEqual(r_q.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=time_limited tasks=0/60", r_q.stderr)
+            st = json.loads((runs / ".auto-sess-q1" / "state.json").read_text())
+            self.assertEqual((st["status"], st["tasks_started"], st["attempts_started"]), ("time_limited", 0, 0))
+
+        # Subtest B: disk-waiting task obeys .off-<session>.
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d, extra_cfg={"minFreeGB": 999_999_999})
+            g = self._make_goal(d)
+            r = self._env_cli(cfg, "auto", "start", "sess-q2", "--goal-file", str(g), "--hours", "1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+            cfg_path = pathlib.Path(d, "cfg.json")
+            cfg_path.write_text(json.dumps(cfg))
+            t_disk = self._make_task(runs, "disk-off")
+            p = self._popen_cli(cfg_path, "run", "w", str(t_disk), d, "--goal-id", gid, session="sess-q2")
+            try:
+                self.assertTrue(DetachAndWait.wait_until(
+                    lambda: (t_disk / "status").exists() and "waiting for disk" in (t_disk / "status").read_text(),
+                    timeout=10,
+                ))
+                (runs / ".off-sess-q2").write_text("off\n")
+                out, err = p.communicate(timeout=15)
+                self.assertEqual(p.returncode, 3, out + err)
+                self.assertIn("MUSTER_AUTO_REFUSED status=stopped tasks=0/60", err)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            st = json.loads((runs / ".auto-sess-q2" / "state.json").read_text())
+            self.assertEqual((st["status"], st["tasks_started"]), ("stopped", 0))
+
+        # Subtest C: disk-waiting task obeys deadline expiry.
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d, extra_cfg={"minFreeGB": 999_999_999})
+            g = self._make_goal(d)
+            until = (datetime.datetime.now() + datetime.timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S")
+            r = self._env_cli(cfg, "auto", "start", "sess-q3", "--goal-file", str(g), "--until", until)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+            t_disk_dl = self._make_task(runs, "disk-dl")
+            r_dl = self._env_cli(cfg, "run", "w", str(t_disk_dl), d, "--goal-id", gid, session="sess-q3")
+            self.assertEqual(r_dl.returncode, 3)
+            self.assertIn("MUSTER_AUTO_REFUSED status=time_limited tasks=0/60", r_dl.stderr)
+            st = json.loads((runs / ".auto-sess-q3" / "state.json").read_text())
+            self.assertEqual((st["status"], st["tasks_started"]), ("time_limited", 0))
+
+    def test_auto_status_is_read_only_even_after_deadline(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d)
+            g = self._make_goal(d)
+            r = self._env_cli(cfg, "auto", "start", "sess-ro", "--goal-file", str(g), "--hours", "1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sp = runs / ".auto-sess-ro" / "state.json"
+            # Set deadline_at in the past to verify auto status computes live expiry without mutating state.json.
+            st = json.loads(sp.read_text())
+            st["deadline_at"] = int(time.time()) - 10
+            raw = json.dumps(st, indent=2) + "\n"
+            sp.write_text(raw)
+
+            r_st = self._env_cli(cfg, "auto", "status", "sess-ro", "--json")
+            self.assertEqual(r_st.returncode, 0, r_st.stderr)
+            data = json.loads(r_st.stdout)
+            self.assertEqual((data["status"], data["stored_status"], data["expired"], data["remaining_seconds"]),
+                             ("time_limited", "active", True, 0))
+            self.assertEqual(sp.read_text(), raw)
+
+    def test_canceled_before_start_does_not_count_and_started_cancel_does_not_refund(self):
+        with tempfile.TemporaryDirectory() as d:
+            started = pathlib.Path(d, "started")
+            release = pathlib.Path(d, "release")
+            body = (
+                f'cat >/dev/null\n'
+                f'touch "{started}"\n'
+                f'i=0; while [ ! -f "{release}" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n'
+                f'echo \'{{"type":"result","result":"Status: DONE"}}\'\n'
+            )
+            runs, cfg = self._base_cfg(d, worker_body=body, caps={"w": 1})
+            cfg_path = pathlib.Path(d, "cfg.json")
+            cfg_path.write_text(json.dumps(cfg))
+            g = self._make_goal(d)
+            r = self._env_cli(cfg, "auto", "start", "sess-cnt", "--goal-file", str(g), "--max-tasks", "2")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            gid = self._parse_goal_id(r.stdout)
+
+            t_run = self._make_task(runs, "starts-then-canceled")
+            t_q = self._make_task(runs, "queued-then-canceled")
+            p_run = self._popen_cli(cfg_path, "run", "w", str(t_run), d, "--goal-id", gid, session="sess-cnt")
+            p_q = None
+            try:
+                self.assertTrue(DetachAndWait.wait_until(started.exists, timeout=15))
+                p_q = self._popen_cli(cfg_path, "run", "w", str(t_q), d, "--goal-id", gid, session="sess-cnt")
+                self.assertTrue(DetachAndWait.wait_until(
+                    lambda: (t_q / "status").exists() and (t_q / "status").read_text().startswith("queued, w runs 1 of 1"),
+                    timeout=10,
+                ))
+                # Cancel queued task before it starts -> must NOT increment tasks_started / attempts_started.
+                self.assertEqual(self._env_cli(cfg, "cancel", str(t_q), "not needed").returncode, 0)
+                p_q.communicate(timeout=15)
+                st = json.loads((runs / ".auto-sess-cnt" / "state.json").read_text())
+                self.assertEqual((st["tasks_started"], st["attempts_started"]), (1, 1))
+
+                # Cancel running task after it started -> must NOT refund its slot.
+                self.assertEqual(self._env_cli(cfg, "cancel", str(t_run), "superseded").returncode, 0)
+                p_run.communicate(timeout=15)
+                st = json.loads((runs / ".auto-sess-cnt" / "state.json").read_text())
+                self.assertEqual((st["tasks_started"], st["attempts_started"]), (1, 1))
+            finally:
+                release.write_text("go\n")
+                for p in (p_run, p_q):
+                    if p is None:
+                        continue
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                    if p.stdout:
+                        p.stdout.close()
+                    if p.stderr:
+                        p.stderr.close()
