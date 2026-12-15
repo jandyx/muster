@@ -1,14 +1,15 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, PromptOrigin, Register } from 'claude-code'
 
-import type { Agent, Decision, Run, StatsState, StatsTable, StatsView, Task, TaskCtx, Usage, WorkerBalance, WorkerQuota, WorkerWindow, Worktree, Disk } from '../types'
+import type { Agent, AutoDecision, AutoGoal, AutoState, Decision, Run, StatsState, StatsTable, StatsView, Task, TaskCtx, Usage, WorkerBalance, WorkerQuota, WorkerWindow, Worktree, Disk } from '../types'
 
 const PANE = 'muster'
 const TITLE = 'Muster'
 const POLL_MS = 5000
 
 // Change a tag when its value's fields change, so a reload declines old values.
-const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-19' })
+const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-20' })
+const autoAtom = atom({ plugin: 'muster', key: 'auto' } as const, null, { shape: 'auto-1' })
 const STATS_TABLES = ['Repos', 'Workers', 'Models'] as const
 const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shape: 'stats-5' })
 // The session's own subagents (`$.agent.list()`), refreshed every poll. They are not Muster runs: no worker,
@@ -86,7 +87,7 @@ function parseStats(json: string): StatsView {
 
 const isRunning = (t: Task) => t.status === 'running'
 const isFailed = (t: Task) => t.status.startsWith('failed')
-const isCanceled = (t: Task) => t.status.startsWith('canceled')
+const isCanceled = (t: Task) => /^cancell?ed/.test(t.status)
 // The runner is through with the task. `done` on disk means the worker and its check succeeded, not that the work
 // is accepted: isDone is that.
 const isFinished = (t: Task) => t.status === 'done' || isFailed(t) || isCanceled(t)
@@ -101,6 +102,45 @@ const rowStatus = (t: Task) => (isRunning(t) || isDone(t) ? '' : shownStatus(t))
 // Queued by the runner (waiting for a slot or a dependency), or `pending`: the folder exists, no runner yet.
 const isQueued = (t: Task) => !isRunning(t) && !isFinished(t)
 const isActive = (t: Task) => isRunning(t) || isQueued(t)
+const safeSession = (id: string) => !!id && !/[\\/]/.test(id) && !id.includes('..')
+const autoOutcomes = {
+  complete: ['Goal met', 'success'],
+  blocked: ['Needs you', 'error'],
+  time_limited: ['Time reached', 'warning'],
+  task_limited: ['Task limit reached', 'warning'],
+  budget_limited: ['Budget reached', 'error'],
+  stopped: ['Stopped', 'subtle'],
+} as const
+
+const parseAutoState = (text: string, session: string): AutoState | null => {
+  try {
+    const s: AutoState = JSON.parse(text)
+    if (s?.version !== 1 || s.session_id !== session || typeof s.id !== 'string' || !s.id) return null
+    if (typeof s.status !== 'string' || (s.status !== 'active' && !Object.hasOwn(autoOutcomes, s.status))) return null
+    if (typeof s.deadline !== 'string' || typeof s.end_reason !== 'string' || typeof s.blocker_key !== 'string' ||
+        !['', 'progress', 'verified_wait', 'no_progress'].includes(s.last_cycle_kind)) return null
+    if (![s.started_at, s.deadline_at, s.max_tasks, s.tasks_started, s.attempts_started, s.ended_at,
+      s.acceptance_done, s.acceptance_total, s.no_progress, s.blocker_streak, s.cycle_at].every(Number.isFinite)) return null
+    if (s.max_tasks <= 0 || s.deadline_at <= s.started_at) return null
+    if (s.max_attempts !== undefined && (!Number.isFinite(s.max_attempts) || s.max_attempts <= 0)) return null
+    if (s.budget_tokens !== null && (!Number.isFinite(s.budget_tokens) || s.budget_tokens <= 0)) return null
+    return s
+  } catch {
+    return null
+  }
+}
+
+const parseAutoDecisions = (text: string, id: string) =>
+  text.split('\n').slice(0, -1).map((line): AutoDecision | null => {
+    try {
+      const d: AutoDecision = JSON.parse(line)
+      if (d?.kind !== 'decision' || d.goal_id !== id || typeof d.at !== 'string' || typeof d.question !== 'string' ||
+          typeof d.choice !== 'string' || typeof d.why !== 'string' || (d.task !== undefined && typeof d.task !== 'string')) return null
+      return d
+    } catch {
+      return null
+    }
+  })
 // Queued tasks in the order they will start: ready before waiting on a dependency, then higher priority,
 // then first queued; tasks without a runner yet go last.
 const startOrder = (a: Task, b: Task) => {
@@ -573,6 +613,41 @@ const fmtElapsed = (ms: number) => {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
 }
 
+const autoTime = (ms: number) => {
+  if (ms < 3600000) return fmtElapsed(ms).replace(/m00s$/, 'm') || '0s'
+  return `${Math.floor(ms / 3600000)}h ${Math.floor(ms / 60000) % 60}m`
+}
+const autoTokens = (n: number) => fmtTokens(n).replace(/(\.\d)0M$/, '$1M').replace('.0M', 'M')
+const limitColor = (n: number, max: number) => n >= max ? 'error' : n >= max * 0.8 ? 'warning' : undefined
+const autoInfo = (auto: AutoGoal, runs: Run[], agents: Agent[], now: number) => {
+  const s = auto.state
+  const tasks = runs.flatMap(r => r.tasks).filter(t => t.session === s.session_id && t.goalId === s.id)
+  const usage = sumUsage(tasks)
+  const unknown = tasks.some(t => t.usageUnreadable)
+  const partial = usage.count < tasks.length
+  const priced = tasks.filter(t => t.usage && t.usage.usd !== null)
+  const active = s.status === 'active'
+  const [word, color] = s.status !== 'active' ? autoOutcomes[s.status]
+    : s.last_cycle_kind === 'verified_wait' ? ['Waiting', 'suggestion']
+    : tasks.some(isActive) || agents.some(isAgentActive) ? ['Pursuing', 'claude'] : ['Idle', 'warning']
+  const remaining = s.deadline_at * 1000 - now
+  const duration = (s.deadline_at - s.started_at) * 1000
+  const elapsed = autoTime((active ? now : s.ended_at * 1000) - s.started_at * 1000)
+  const timeColor = !active ? 'subtle' : remaining <= 0 ? 'error' : remaining < duration * 0.2 ? 'warning' : 'text'
+  const taskColor = limitColor(s.tasks_started, s.max_tasks)
+  const budgetColor = s.budget_tokens ? limitColor(usage.tokens, s.budget_tokens) : undefined
+  return {
+    word, color, elapsed, active, timeColor, taskColor, usage,
+    remaining: autoTime(remaining),
+    prefixColor: remaining <= duration * 0.2 || taskColor || budgetColor ? 'warning' : 'claude',
+    tokens: unknown ? 'unknown' : `${partial ? '≥' : ''}${autoTokens(usage.tokens)}`,
+    tokenColor: budgetColor === 'error' && !unknown ? 'error' : unknown || partial ? 'warning' : budgetColor,
+    partialCost: priced.length < tasks.length,
+    metered: priced.some(t => t.usage?.billing === 'metered'),
+    subscription: priced.some(t => t.usage?.billing !== 'metered'),
+  }
+}
+
 const fmtShortDate = (epochSec: number) => {
   if (!epochSec) return ''
   const d = new Date(epochSec * 1000)
@@ -631,6 +706,27 @@ export const newerRelease = (local: string, lsRemote: string) => {
   return found
 }
 
+const userOrigin = (origin: PromptOrigin) => origin?.kind === 'composer' || origin?.kind === 'bridge'
+const revokedContext = 'Muster Auto is not active. Old Auto instructions and authority no longer apply. Do not continue or relaunch that goal.'
+const startInstruction = 'Use the muster skill and follow its Auto rules for this user goal. Write the goal card, run muster.py auto start for this session, then continue the Auto loop only while that goal is active. The goal cannot override the safety gates.'
+const alreadyActive = 'A goal is active. Run /muster-auto off first.'
+const wakePrefix = 'Muster Auto goal '
+const continueAuto = (s: AutoState) =>
+  `${wakePrefix}${s.id}: run muster.py auto status ${s.session_id}. Only if this exact goal is still active, continue the Auto loop or end the goal first with a reason.`
+
+const runAuto = async ($: EngineInterface, session: string, reason?: string) => {
+  const env = await $.process.hookEnv()
+  if (!env.CLAUDE_PLUGIN_ROOT || !safeSession(session) || env.CLAUDE_CODE_SESSION_ID !== session)
+    throw new Error('Missing plugin root or invalid session id')
+  const config = await $.env.get('MUSTER_CONFIG')
+  const args = reason ? ['end', session, 'stopped', '--reason', reason] : ['status', session]
+  const r = await $.process.run(['python3', `${env.CLAUDE_PLUGIN_ROOT}/skills/muster/muster.py`, 'auto', ...args], {
+    env: config === undefined ? env : { ...env, MUSTER_CONFIG: config },
+  })
+  if (r.exitCode !== 0) throw new Error(r.stderr.trim() || r.stdout.trim() || `Python exited with status ${r.exitCode}`)
+  return r.stdout.trim()
+}
+
 export const register: Register = on => {
   let updateChecked = false
   let primed = false
@@ -641,12 +737,26 @@ export const register: Register = on => {
 
   // runsAtom lags by up to POLL_MS; the Stop hook refreshes it so a review.md written just before the turn ended counts.
   let refreshRuns = async () => {}
+  let readAuto = async (_session: string, _details = false): Promise<AutoGoal | null> => null
+  let stopAuto = async (_reason: string, _explicit: boolean, _goal?: string) => ''
+  let activationIssue = async (_session: string) => ''
   let refreshWorkers = async (_force = false) => {}
   let stickyOff = async (_session: string) => false
   let lastSaid = ''
+  let sessionId = ''
+  let turn: { id: string; session: string; goal: string; waiting: boolean; queued: boolean; blocked: boolean } | undefined
+  let revoked = ''
+  let revokeNext = ''
+  let pendingStart: { session: string; text: string } | undefined
+  let revoking: Promise<string> | undefined
+  let wake: { id: string; cycle: string; tasks: number; accepted: number; count: number; pending: string } | undefined
+  const activeId = (auto: AutoGoal | null) =>
+    auto?.state.status === 'active' && auto.state.id !== revoked && !revoking ? auto.state.id : ''
+  const remindable = (t: Task, id: string) => !t.autoRefused && (!t.goalId || t.goalId === id)
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'muster-panel', description: 'Open the Muster pane' })
+    await $.command.register({ name: 'muster-auto', description: 'Start, inspect or stop a Muster Auto goal', argumentHint: '<goal> | status | off', immediate: true })
     await $.command.register({ name: 'muster-stats', description: 'Open Muster stats' })
     const home = (await $.env.get('HOME')) ?? ''
     // runsDir comes from ~/.muster/config.json (MUSTER_CONFIG overrides the path); default ~/.muster/runs.
@@ -666,10 +776,38 @@ export const register: Register = on => {
     const root = expand(config.runsDir ?? '~/.muster/runs')
     // Runs are bound to the session that dispatched them (muster.py records it).
     // Unknown session id: show everything, as before.
-    let sessionId = ''
     const isMine = (run: Run) => !sessionId || run.tasks.some(t => t.session === sessionId)
 
     const readText = (path: string) => $.fs.read(path).then(t => (typeof t === 'string' ? t : ''), () => '')
+
+    const reported = new Set<string>()
+    activationIssue = async session => {
+      if (!safeSession(session) || (await $.process.hookEnv()).CLAUDE_CODE_SESSION_ID !== session)
+        return 'Muster Auto needs a valid CLAUDE_CODE_SESSION_ID for this session.'
+      if ((await readAuto(session))?.state.status === 'active' || pendingStart?.session === session) return alreadyActive
+      return ''
+    }
+    readAuto = async (session, details = false) => {
+      if (!safeSession(session)) return null
+      const dir = `${root}/.auto-${session}`
+      const raw = await readText(`${dir}/state.json`)
+      if (!raw && !await $.fs.exists(dir)) return null
+      const state = parseAutoState(raw, session)
+      const goal = state ? await readText(`${dir}/goal.md`) : ''
+      if (!state || !goal.trim()) {
+        const file = `${dir}/${state ? 'goal.md' : 'state.json'}`
+        if (!reported.has(file)) {
+          reported.add(file)
+          $.ui.toast(`Muster Auto: missing or invalid ${file}`)
+        }
+        return null
+      }
+      const [log, summary] = details
+        ? await Promise.all([readText(`${dir}/decisions.jsonl`), readText(`${dir}/summary.md`)])
+        : ['', '']
+      const path = `${dir.startsWith('/') ? dir : e.cwd + '/' + dir}/goal.md`
+      return { state, path, title: titleOf(goal, state.id), decisions: parseAutoDecisions(log, state.id), summary: summary.trim() }
+    }
 
     // Branch of a worktree or repo, read from .git without running git.
     const readBranch = async (cwd: string | undefined) => {
@@ -715,6 +853,8 @@ export const register: Register = on => {
           let usage: Usage | null = null
           try {
             usage = usageText ? (JSON.parse(usageText) as Usage) : null
+            if (usage !== null && (!Number.isFinite(usage.input) || !Number.isFinite(usage.output) ||
+                (usage.usd !== null && !Number.isFinite(usage.usd)))) usage = null
           } catch {
             usage = null
           }
@@ -796,6 +936,8 @@ export const register: Register = on => {
             review,
             branch,
             session: kv.session ?? '',
+            goalId: kv.goal_id ?? '',
+            autoRefused: kv.failure === 'auto_limit' || status.startsWith('failed: refused, auto '),
             title: titleOf(prompt, id),
             // A queued task has no `worker` yet, only the `workers` it may start on.
             worker: kv.worker ?? (kv.workers ? kv.workers.split(',').join('|') : '?'),
@@ -814,6 +956,7 @@ export const register: Register = on => {
             reason,
             logPath: failed ? (kv.log_path ?? '') : '',
             usage,
+            usageUnreadable: !!kv.goal_id && !usage && (!!usageText || await $.fs.exists(`${dir}/usage`)),
             ctx,
             progress: live.progress,
             lastCmd: live.lastCmd,
@@ -853,7 +996,7 @@ export const register: Register = on => {
     // The pane keeps every run of this session: the session line on top sums them all.
     const loadRuns = async (): Promise<Run[]> => {
       if (!(await $.fs.exists(root))) return []
-      const names = (await $.fs.list(root)).filter(r => r.kind === 'dir').map(r => r.name).sort().reverse()
+      const names = (await $.fs.list(root)).filter(r => r.kind === 'dir' && !r.name.startsWith('.')).map(r => r.name).sort().reverse()
       const mine: string[] = []
       for (const name of names) {
         if (!sessionId || (await runSessions(name)).has(sessionId)) mine.push(name)
@@ -921,9 +1064,16 @@ export const register: Register = on => {
 
     const poll = async () => {
       // Re-read each poll: /clear and resume move the session to a new id.
-      sessionId = await $.session.id().catch(() => '')
+      const session = await $.session.id().catch(() => '')
+      if (session !== sessionId) {
+        sessionId = session
+        await update($, autoAtom, () => null)
+      }
+      const [runs, auto] = await Promise.all([loadRuns().catch(() => [] as Run[]), readAuto(session, true)])
+      if (session !== sessionId) return
+      await update($, autoAtom, () => auto?.state.status === 'active' && auto.state.id === revoked ? null : auto)
       // A run another session also launched into shows only this session's tasks, and ones whose meta is not written yet.
-      const all = (await loadRuns().catch(() => [] as Run[]))
+      const all = runs
         .map(r => (sessionId ? { ...r, tasks: r.tasks.filter(t => t.session === sessionId || t.session === '') } : r))
         .filter(isMine)
       const shown = [...all].reverse()
@@ -955,7 +1105,7 @@ export const register: Register = on => {
         if (fresh.length) await update($, notifiedAtom, old => [...old, ...fresh.map(({ r, t }) => key(r, t))].slice(-500))
       }
 
-      if (sessionId !== '') await nudge(all)
+      if (sessionId !== '') await nudge(all, activeId(auto))
 
       const active = shown.filter(r => r.tasks.some(isActive))
       const unseen = active.filter(r => !opened.has(r.name))
@@ -964,9 +1114,9 @@ export const register: Register = on => {
         void $.ui.open({ id: PANE, title: TITLE })
       }
     }
-    const nudge = async (runs: Run[]) => {
+    const nudge = async (runs: Run[], goal: string) => {
       const attempts = lineage(runs)
-      const mine = runs.flatMap(r => r.tasks.filter(t => t.session === sessionId).map(t => ({ r, t })))
+      const mine = runs.flatMap(r => r.tasks.filter(t => t.session === sessionId && remindable(t, goal)).map(t => ({ r, t })))
       const silent = mine.filter(({ t }) => isRunning(t) && t.phase === '' && t.logMs > 0)
       const waiting = mine.filter(({ t }) => attempts.latest.has(t) && (needsReview(t) || isFailed(t)) && t.finishedMs > 0)
       if (silent.length === 0 && waiting.length === 0) return
@@ -993,10 +1143,31 @@ export const register: Register = on => {
       const fresh = notices.filter(([key]) => !sent.has(key))
       if (fresh.length === 0) return
       await update($, nudgedAtom, old => [...old, ...fresh.map(([key]) => key)].slice(-500))
+      if (goal && activeId(await readAuto(sessionId)) !== goal) return
       const text = `${fresh.map(([, line]) => line).join('\n\n')}\n\nAnswer in the language the user writes in, not the language of this notice.`
-      void $.prompt.submit({ text }).catch(() => undefined)
+      if (turn) turn.queued = true
+      void $.prompt.submit({ text }).then(r => {
+        if (r.drop !== undefined) $.ui.toast(`Muster reminder dropped: ${r.drop}`)
+      }, error => $.ui.toast(`Muster reminder failed: ${error}`))
     }
     refreshRuns = poll
+    stopAuto = async (reason, explicit, goal) => {
+      try {
+        const session = await $.session.id()
+        const auto = await readAuto(session)
+        if (!explicit && (auto?.state.status !== 'active' || auto.state.id === revoked || (goal && goal !== auto.state.id))) return ''
+        revoked = auto?.state.id ?? ''
+        if (!explicit) revokeNext = session
+        const text = await runAuto($, session, reason)
+        const ended = await readAuto(session, true)
+        if (session === sessionId) await update($, autoAtom, () => ended?.state.status === 'active' ? null : ended)
+        return text || 'Muster Auto stopped.'
+      } catch (error) {
+        const text = `Muster Auto stop failed: ${error}`
+        if (!explicit) $.ui.toast(text)
+        return text
+      }
+    }
     refreshWorkers = checkWorkers
     stickyOff = session => $.fs.exists(`${root}/.off-${session}`).catch(() => false)
 
@@ -1012,28 +1183,141 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Reviewing is the dispatching session's job, and nothing else wakes it for that. Send it back once per task, only
-  // when its run has stopped working, so a session that chooses to leave a task open is not nagged every turn.
-  on('classic.Stop', async ($, e, next) => {
-    if (e.stop_hook_active) return next(e)
-    // Subagents or workflows still in flight will wake the session again; keep the one reminder for then.
-    if (e.background_tasks?.some(t => t.type === 'subagent' || t.type === 'workflow')) return next(e)
+  // Stop arrives before the abort, without waiting for this hook. Invalidate the turn synchronously.
+  const revoke = (reason: string, explicit = false) => {
+    const interrupted = turn
+    turn = undefined
+    pendingStart = undefined
+    wake = undefined
+    if (revoking) return revoking
+    revoking = stopAuto(reason, explicit, interrupted?.goal).finally(() => { revoking = undefined })
+    return revoking
+  }
+
+  on('session.stop', async ($, e, next) => {
+    const stopped = revoke('interrupted by user')
+    const result = await next(e)
+    await stopped
+    return result
+  })
+
+  on('command.run', { command: 'muster-auto' }, async ($, e) => {
+    if (!userOrigin(e.origin)) return { text: 'Only a user can run /muster-auto.' }
+    const goal = e.args.trim()
+    if (/^(off|stop)$/i.test(goal))
+      return { text: await revoke('user ran /muster-auto off', true), context: [revokedContext] }
+    const session = await $.session.id()
+    try {
+      if (!goal || /^status$/i.test(goal)) {
+        await $.ui.open({ id: PANE, title: TITLE, focus: true })
+        return { text: await runAuto($, session) }
+      }
+      const issue = await activationIssue(session)
+      if (issue) return { text: issue }
+      await $.ui.open({ id: PANE, title: TITLE })
+      revokeNext = ''
+      const start = { session, text: `${startInstruction}\n\nUser goal:\n${goal}` }
+      pendingStart = start
+      // The host refuses prompt.submit inside command.run. Release the command before starting the first turn.
+      $.clock.after(0, async () => {
+        try {
+          if (await $.session.id() !== session || pendingStart !== start) return
+          const auto = await readAuto(session)
+          if (pendingStart !== start) return
+          if (auto?.state.status === 'active') return $.ui.toast(alreadyActive)
+          const result = await $.prompt.submit({ text: start.text })
+          if (result.drop !== undefined) $.ui.toast(`Muster Auto dropped: ${result.drop}`)
+        } catch (error) {
+          $.ui.toast(`Muster Auto start failed: ${error}`)
+        } finally {
+          if (pendingStart === start) pendingStart = undefined
+        }
+      })
+      return { text: 'Muster Auto goal queued.' }
+    } catch (error) {
+      return { text: `Muster Auto failed: ${error}` }
+    }
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    const current = { id: e.turnId, session: '', goal: '', waiting: false, queued: false, blocked: false }
+    turn = current
+    current.session = await $.session.id()
+    current.goal = activeId(await readAuto(current.session))
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    const current = turn
+    if (current && current.id !== e.turnId) return next(e)
+    if (e.reason === 'aborted') await revoke('interrupted by user')
+    const result = await next(e)
+    if (!current || current !== turn || e.reason !== 'answer' || current.waiting || current.queued) return result
+    const session = current.session
+    const id = activeId(await readAuto(session))
+    if (!id || (current.goal && current.goal !== id) || wake?.pending) return result
+
     await refreshRuns()
+    const tasks = (await read($, runsAtom)).flatMap(r => r.tasks).filter(t => t.session === session)
+    if (tasks.some(isActive) || (await read($, agentsAtom)).some(isAgentActive)) return result
+    const auto = await readAuto(session)
+    if (!auto || activeId(auto) !== id || await $.session.id() !== session || current !== turn || current.queued || wake?.pending) return result
+
+    const s = auto.state
+    const accepted = tasks.filter(t => t.goalId === id && isDone(t)).length + s.acceptance_done
+    const cycle = [s.cycle_at, s.last_cycle_kind, s.no_progress, s.tasks_started, accepted].join('/')
+    if (!wake || wake.id !== id || s.tasks_started > wake.tasks || accepted > wake.accepted)
+      wake = { id, cycle: '', tasks: s.tasks_started, accepted, count: 0, pending: '' }
+    if (wake.cycle === cycle || wake.count >= 2) return result
+
+    const sent = wake
+    sent.cycle = cycle
+    sent.count++
+    sent.pending = continueAuto(s)
+    void $.prompt.submit({ text: sent.pending }).then(r => {
+      if (r.drop !== undefined) $.ui.toast(`Muster Auto wake-up dropped: ${r.drop}`)
+    }, error => $.ui.toast(`Muster Auto wake-up failed: ${error}`)).finally(() => { sent.pending = '' })
+    return result
+  })
+
+  // Stop is the only event with the session's background jobs and scheduled wakes.
+  on('classic.Stop', async ($, e, next) => {
+    const current = turn?.session === e.session_id ? turn : undefined
+    const waitingForHost = !!(e.background_tasks?.length || e.session_crons?.length)
+    const result = await next(e)
+    if (current) current.waiting = waitingForHost || !!result.preventContinuation
+    if (e.stop_hook_active || waitingForHost || result.preventContinuation) return result
+    await refreshRuns()
+    if (sessionId !== e.session_id) return result
     const runs = await read($, runsAtom)
     const attempts = lineage(runs)
     const seen = new Set(await read($, remindedAtom))
+    const auto = await readAuto(e.session_id)
+    if (current && current !== turn) return result
+    const id = current?.goal && current.goal !== auto?.state.id ? '' : activeId(auto)
+    // The first turn can create the goal after turn.start.
+    if (current && !current.goal) current.goal = id
+    if (id && runs.some(r => r.tasks.some(t => t.session === e.session_id && isActive(t)))) return result
     const waiting = runs
       .filter(r => !r.tasks.some(t => isActive(t) && t.status !== 'pending'))
-      .flatMap(r => r.tasks.filter(t => t.session === e.session_id && attempts.latest.has(t) && needsAttention(t)).map(t => ({ key: `${r.name}/${t.id}`, review: t.review })))
+      .flatMap(r => r.tasks
+        .filter(t => t.session === e.session_id && remindable(t, id) && attempts.latest.has(t) && needsAttention(t))
+        .map(t => ({ key: `${r.name}/${t.id}`, review: t.review })))
       .filter(w => !seen.has(w.key))
-    if (waiting.length === 0) return next(e)
-    const result = await next(e)
-    if (result.preventContinuation) return result
-    await update($, remindedAtom, old => [...old, ...waiting.map(w => w.key)].slice(-500))
-    const list = waiting.map(w => `- ${w.key}: ${w.review}`).join('\n')
-    const text = `Muster: finished tasks from this session still wait for you:\n${list}\nFollow step 6 of the muster skill now: review each one and record review.md, or launch its fix. If one needs the user's decision, write its decision.md as step 6 says. Answer in the language the user writes in, not the language of this reminder. This reminder comes once per task.`
-    // Our block would replace a lower hook's, so join them.
-    return { ...result, block: result.block ? `${result.block}\n\n${text}` : text }
+    const blocks = result.block ? [result.block] : []
+    if (waiting.length) {
+      await update($, remindedAtom, old => [...old, ...waiting.map(w => w.key)].slice(-500))
+      if (id && activeId(await readAuto(e.session_id)) !== id) return result
+      const list = waiting.map(w => `- ${w.key}: ${w.review}`).join('\n')
+      blocks.push(`Muster: finished tasks from this session still wait for you:\n${list}\nFollow step 6 of the muster skill now: review each one and record review.md, or launch its fix. If one needs the user's decision, write its decision.md as step 6 says. Answer in the language the user writes in, not the language of this reminder. This reminder comes once per task.`)
+    }
+    if (auto && id && !current?.blocked && !current?.queued && !wake?.pending && activeId(auto) === id) {
+      if (current) current.blocked = true
+      blocks.push(continueAuto(auto.state))
+    }
+    return blocks.length ? { ...result, block: blocks.join('\n\n') } : result
   })
 
   // Compaction can drop the user's "use muster" from the conversation; this session's tasks on disk still carry it.
@@ -1043,7 +1327,9 @@ export const register: Register = on => {
     if (e.source !== 'compact' || !e.session_id) return result
     // A reminder is not worth failing the session start over.
     const runs = await refreshRuns().then(() => read($, runsAtom)).catch(() => [] as Run[])
-    if (!runs.some(r => r.tasks.some(t => t.session === e.session_id))) return result
+    if (sessionId !== e.session_id) return result
+    const auto = await readAuto(e.session_id)
+    if (!auto && !runs.some(r => r.tasks.some(t => t.session === e.session_id))) return result
     // The summary tends to retell the user in English, which pulled answers into English after a compaction.
     const said = lastSaid === '' ? '' : ` The user's last own message began: "${lastSaid}".`
     const texts = [
@@ -1052,6 +1338,9 @@ export const register: Register = on => {
         ? []
         : ['Muster is active in this session: the user asked for it before the conversation was compacted. Keep routing implementation work through the muster skill as its "Staying on" section says, until the user says to stop.']),
     ]
+    if (auto) texts.push(activeId(auto)
+      ? `Re-read ${auto.path} and follow the muster skill's Auto rules. ${continueAuto(auto.state)}`
+      : revokedContext)
     return { ...result, additionalContext: [...(result.additionalContext ?? []), ...texts] }
   })
 
@@ -1062,7 +1351,22 @@ export const register: Register = on => {
     // shortcut: kept in memory, so a reload forgets it until the user's next message.
     // Only the person's own words: an inbox choice or a stall notice is a plugin's English, sent asUser or not.
     if (typed !== '' && !typed.startsWith('/') && e.origin?.kind !== 'plugin') lastSaid = typed.slice(0, 80)
-    if (/^\s*(\/muster(?!-stats(?:\s|$))(:muster)?\b|muster\s*:)/i.test(e.text ?? '')) {
+    if (e.origin?.kind === 'plugin' && e.origin.name === PANE && e.text.startsWith(wakePrefix)) {
+      const sent = wake
+      const session = await $.session.id()
+      if (!sent || sent.pending !== e.text || activeId(await readAuto(session)) !== sent.id || wake !== sent)
+        return { drop: 'Muster Auto goal changed or ended.' }
+    }
+    if (userOrigin(e.origin) && /^muster\s+auto\s*:\s*\S/i.test(typed)) {
+      const session = await $.session.id()
+      const issue = await activationIssue(session)
+      if (issue) return { drop: issue }
+      await $.ui.open({ id: PANE, title: TITLE })
+      revokeNext = ''
+      return next({ ...e, context: [...(e.context ?? []), startInstruction] })
+    }
+    if (e.turnId && turn?.id === e.turnId && userOrigin(e.origin)) turn.queued = true
+    if (/^\s*(\/muster(?!-(?:stats|auto)(?:\s|$))(:muster)?\b|muster\s*:)/i.test(e.text ?? '')) {
       void $.ui.open({ id: PANE, title: TITLE })
       void refreshWorkers(false)
       // Say when a newer release is out, once per session on first use; never waits on or fails the prompt.
@@ -1078,6 +1382,10 @@ export const register: Register = on => {
           if (latest) $.ui.toast(`muster ${latest} is out (you have ${local}): claude plugin marketplace update muster && claude plugin update muster@muster`)
         })().catch(() => {})
       }
+    }
+    if (revokeNext && revokeNext === await $.session.id()) {
+      revokeNext = ''
+      return next({ ...e, context: [...(e.context ?? []), revokedContext] })
     }
     return next(e)
   })
@@ -1131,8 +1439,11 @@ export const register: Register = on => {
     // Same rows as text, so a session that cannot show the pane still gets the state in its own context.
     const runs = await read($, runsAtom)
     const agents = (await read($, agentsAtom)).filter(isAgentActive)
+    const auto = await read($, autoAtom)
+    const info = auto && autoInfo(auto, runs, agents, await $.clock.now())
     const waiting = inboxOf(runs, lineage(runs), await read($, sentAtom))
     const rows = [
+      ...(auto && info ? [`∞ Auto mode · ${info.word} · ⏱ ${info.elapsed} · ${auto.title} · ${auto.state.tasks_started}/${auto.state.max_tasks} tasks`] : []),
       ...waiting.map(i => `to decide · ${i.decision.question} · ${i.key}`),
       ...runs.flatMap(r =>
         r.tasks.filter(isActive).map(t => `${t.id} · ${t.worker} · ${t.status}${t.pctText ? ` · ${t.pctText}` : ''} · ${t.title}`),
@@ -1273,6 +1584,44 @@ export const register: Register = on => {
     const workers = await read($, workersAtom)
     const folds = await read($, foldsAtom)
     const now = await $.clock.now()
+    const auto = await read($, autoAtom)
+    const info = auto && autoInfo(auto, runs, agents, now)
+    const AutoHeader = () => {
+      if (!auto || !info) return null
+      const s = auto.state
+      const { word, color, active, timeColor, usage, partialCost } = info
+      const maxAttempts = s.max_attempts ?? s.max_tasks * 3
+      const attemptsColor = limitColor(s.attempts_started, maxAttempts)
+      const priced = (usd: number, billing: string) =>
+        <Text color={partialCost ? 'warning' : usdColor(billing)}>{partialCost ? '≥' : ''}{fmtUsd(usd, billing)}</Text>
+      return (
+        <Box flexDirection="column" marginBottom={1}>
+          <Text>
+            <Text bold>∞ Auto mode</Text> · <Text color={color} bold={color === 'claude' || (!active && s.status !== 'stopped')}>{word}</Text>
+            {' · '}<Text color={timeColor}>⏱ {info.elapsed}</Text>
+          </Text>
+          <Text>{'  '}{auto.title}</Text>
+          <Text>
+            {'  '}
+            {s.acceptance_total > 0 && <Text color={s.acceptance_done === s.acceptance_total ? 'success' : undefined}>Acceptance {s.acceptance_done}/{s.acceptance_total} · </Text>}
+            {active
+              ? <Text color={timeColor}>{info.remaining} left (until {s.deadline.slice(11, 16)})</Text>
+              : <Text color={color}>{s.end_reason || word}</Text>}
+            {' · '}<Text color={info.taskColor}>{s.tasks_started}/{s.max_tasks} tasks</Text>
+            {' · '}<Text dimColor={!attemptsColor} color={attemptsColor}>attempts {s.attempts_started}/{maxAttempts}</Text>
+            {' · '}<Text color={info.tokenColor}>{info.tokens}{s.budget_tokens && `/${autoTokens(s.budget_tokens)}`} worker tokens</Text>
+            {' · '}{info.metered && priced(usage.billed, 'metered')}
+            {info.metered && info.subscription && ' + '}
+            {info.subscription && priced(usage.equiv, 'subscription')}
+            {!info.metered && !info.subscription && '-'}
+            {' · '}{auto.decisions.length}<Text dimColor> decisions</Text>
+            {s.no_progress > 0 && <Text color={s.no_progress >= 2 ? 'warning' : undefined}> · no-progress {s.no_progress}/3</Text>}
+            {s.blocker_streak > 0 && <Text color={s.blocker_streak >= 2 ? 'warning' : undefined}> · blocker {s.blocker_key} ×{s.blocker_streak}/3</Text>}
+            {s.last_cycle_kind && s.cycle_at > 0 && <Text dimColor> · cycle: {s.last_cycle_kind} {autoTime(now - s.cycle_at * 1000)} ago</Text>}
+          </Text>
+        </Box>
+      )
+    }
     const isWorkersFolded = folds.workers ?? false
     const WorkersHeader = () => {
       if (workers === null || workers.items.length === 0) return null
@@ -1350,7 +1699,7 @@ export const register: Register = on => {
         </Box>
       )
     }
-    if (runs.length === 0 && agents.length === 0) {
+    if (!auto && runs.length === 0 && agents.length === 0) {
       return (
         <Box flexDirection="column">
           {workers !== null && workers.items.length > 0 && (
@@ -1373,12 +1722,14 @@ export const register: Register = on => {
     const isFinishedAgentsFolded = folds['agents/finished'] ?? true
     const isInboxFolded = folds.inbox ?? false
     const isDecidedFolded = folds['inbox/decided'] ?? true
+    const autoFolded = folds['auto/decisions'] ?? false
     const finishedAgents = agents.filter(isAgentFinished)
     const keys = [
       ...runs.flatMap(r => [r.name, ...SECTIONS.map(([label]) => `${r.name}/${label}`)]),
       ...(agents.length > 0 ? ['agents', 'agents/finished'] : []),
       'inbox',
       'inbox/decided',
+      'auto/decisions',
     ]
     const setAll = (folded: boolean) => () => void update($, foldsAtom, old => ({ ...old, ...Object.fromEntries(keys.map(k => [k, folded])) }))
     const toggle = (run: Run) => () => void update($, foldsAtom, old => ({ ...old, [run.name]: !isFolded(run) }))
@@ -1562,6 +1913,7 @@ export const register: Register = on => {
         </Box>
         <Text dimColor>{e.props.isFocused ? '↑↓ scroll · Enter folds · r refreshes quota' : 'Click or ctrl+x tab here to scroll and fold'}</Text>
         <Text> </Text>
+        {AutoHeader()}
         {WorkersHeader()}
         {runs.length > 0 && SessionHeader()}
         {(inbox.length > 0 || decided.length > 0) && (
@@ -1578,6 +1930,20 @@ export const register: Register = on => {
               </Box>
             )}
             {!isInboxFolded && !isDecidedFolded && decided.map(DecidedRow)}
+          </Box>
+        )}
+        {auto && info && (
+          <Box flexDirection="column" marginBottom={1}>
+            <Button key="auto/decisions" plain onPress={() => void update($, foldsAtom, old => ({ ...old, 'auto/decisions': !autoFolded }))}>
+              <Text bold>{autoFolded ? '▸' : '▾'} <Text color="claude">∞</Text> Auto decisions · {auto.decisions.length}</Text>
+            </Button>
+            {!autoFolded && auto.decisions.map(d => d ? (
+              <Text>
+                <Text dimColor>{'  '}{d.at.slice(11, 16)} {d.task || ''} </Text>{d.choice}
+                <Text dimColor> · {d.why.replace(/\s+/g, ' ')}</Text>
+              </Text>
+            ) : <Text color="warning">{'  '}corrupt decision in decisions.jsonl</Text>)}
+            {!info.active && auto.summary && <Text color={info.color}>Summary: {auto.summary}</Text>}
           </Box>
         )}
         {agents.length > 0 && (
@@ -1753,9 +2119,12 @@ export const register: Register = on => {
     const activeAgents = (await read($, agentsAtom)).filter(isAgentActive)
     // Work waiting for the user keeps the band up even after its run has finished.
     const asks = inboxOf(runs, attempts, await read($, sentAtom)).length
-    if (e.props.hasSurvey || (active.length === 0 && activeAgents.length === 0 && asks === 0)) return next(e)
+    const auto = await read($, autoAtom)
+    const showAuto = !!activeId(auto)
+    if (e.props.hasSurvey || (!showAuto && active.length === 0 && activeAgents.length === 0 && asks === 0)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
     const now = await $.clock.now()
+    const info = showAuto && auto ? autoInfo(auto, runs, activeAgents, now) : null
     // One line across all runs, short enough for a docked pane: what needs you, most urgent first. The bar's number
     // already says what is accepted; the pane has the per-run detail.
     const inBand = active.flatMap(r => r.tasks)
@@ -1805,7 +2174,10 @@ export const register: Register = on => {
     ].filter(Boolean)
     return (
       <Box flexDirection="row" flexWrap="wrap">
-        <Text color="cyan" bold>⇉ muster </Text>
+        {info && <Text bold color={info.prefixColor}>∞ auto</Text>}
+        {auto && info && planned === 0 && <Text> · {auto.state.tasks_started}/{auto.state.max_tasks} · {info.remaining.replace(' ', '')} left</Text>}
+        {info && parts.length > 0 && <Text> · </Text>}
+        {parts.length > 0 && <Text color="cyan" bold>⇉ muster </Text>}
         {parts.map((part, i) => (
           <Text>
             {part}

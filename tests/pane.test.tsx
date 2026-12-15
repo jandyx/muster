@@ -128,6 +128,7 @@ test('the band above the prompt colors each running run', async ($, on) => {
 })
 
 test('a muster prompt opens the pane; other prompts do not', async ($, on) => {
+  const clock = mock.clock(on)
   const opened: string[] = []
   const registered: string[] = []
   on('command.register', (_, e) => {
@@ -141,12 +142,12 @@ test('a muster prompt opens the pane; other prompts do not', async ($, on) => {
   on('env.get', () => ({ value: undefined }))
   on('fs.exists', () => ({ value: false }))
   on('fs.read', () => ({ deny: 'ENOENT' }))
-  on('clock.every', () => ({ value: undefined }))
   on('ui.status', () => ({ value: undefined }))
   on('session.id', () => ({ value: 'S1' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('prompt.submit', (_, e: any) => ({ text: e.text }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
   expect(registered).toContain('muster-stats')
 
   await $.prompt.submit({ text: 'fix the login bug' })
@@ -162,7 +163,10 @@ const mountWith = async (
   $: any,
   on: any,
   tree: Record<string, string>,
-  opts: { config?: string; session?: string; clock?: boolean; agents?: any[]; toasts?: string[]; run?: (argv: string[]) => any } = {},
+  opts: {
+    config?: string; session?: string; clock?: boolean; agents?: any[]; toasts?: string[]; run?: (argv: string[]) => any
+    registered?: { name: string; immediate?: boolean; argumentHint?: string }[]; opened?: string[]
+  } = {},
 ) => {
   const dirs = new Map<string, Set<string>>()
   for (const path of Object.keys(tree)) {
@@ -173,8 +177,14 @@ const mountWith = async (
       if (i < parts.length - 1) dirs.get(parent)!.add(parts[i]!)
     }
   }
-  on('command.register', () => ({ value: { command: 'muster-panel' } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('command.register', (_: any, e: any) => {
+    opts.registered?.push(e)
+    return { value: { command: e.name } }
+  })
+  on('ui.open', (_: any, e: any) => {
+    opts.opened?.push(e.id)
+    return { value: { isPlaced: true } }
+  })
   on('env.get', (_: any, e: any) => ({ value: e.name === 'HOME' ? '/h' : undefined }))
   on('fs.exists', (_: any, e: any) => ({ value: dirs.has(e.path) || e.path in tree }))
   on('fs.list', (_: any, e: any) => ({
@@ -198,7 +208,7 @@ const mountWith = async (
   })
   on('session.id', () => ({ value: opts.session ?? 'S1' }))
   on('agent.list', () => ({ value: opts.agents ?? [] }))
-  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/plugin' } }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/plugin', CLAUDE_CODE_SESSION_ID: opts.session ?? 'S1' } }))
   on('process.run', (_: any, e: any) => ({ value: opts.run?.(e.argv) ?? { stdout: '', stderr: '', exitCode: 0 } }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -1649,5 +1659,567 @@ test('running tasks show live context usage with threshold colors and finished t
   expect((await ui.find({ type: 'Text', text: /^\s+ctx 290k$/ }))?.text).toMatch(/^\s+ctx 290k$/)
   expect((await ui.find({ type: 'Text', text: /in 1\.50M/ }))?.text).toMatch(/in 1\.50M \(80% cached\) · out 14k · ≈\$2\.50 · peak ctx 290k \(35%\)$/)
   expect((await ui.find({ type: 'Text', text: /in 600k/ }))?.text).toMatch(/in 600k \(83% cached\) · out 8k · no price · peak ctx 290k$/)
+  await ui.unmount()
+})
+
+const autoDir = `${R}/.auto-S1`
+const autoStart = new Date('2026-11-05T11:00:00').getTime() / 1000
+const autoId = '20261105-110000-a3f1'
+const autoFiles = (overrides: Record<string, unknown> = {}): Record<string, string> => ({
+  [`${autoDir}/goal.md`]: '# Verify the release\n',
+  [`${autoDir}/state.json`]: JSON.stringify({
+    version: 1, id: autoId, session_id: 'S1', status: 'active',
+    started: '2026-11-05 11:00:00', started_at: autoStart,
+    deadline: '2026-11-05 19:00:00', deadline_at: autoStart + 8 * 3600,
+    max_tasks: 60, budget_tokens: null, tasks_started: 0, attempts_started: 0,
+    last_cycle_kind: '', cycle_at: 0, acceptance_done: 0, acceptance_total: 0,
+    blocker_key: '', blocker_streak: 0, no_progress: 0, ended: '', ended_at: 0, end_reason: '',
+    ...overrides,
+  }),
+})
+
+const mountAuto = async ($: any, on: any, files: Record<string, string>, opts: Parameters<typeof mountWith>[3] = {}) => {
+  const clock = mock.clock(on, { now: (autoStart + 32 * 60) * 1000 })
+  await mountWith($, on, files, { ...opts, clock: true })
+  await clock.settle()
+  return clock
+}
+
+const autoCommand = { ...statsCommand, command: 'muster-auto' } as const
+const nonUserOrigins = [{ kind: 'plugin', name: 'other', asUser: true }, { kind: 'sdk' }, { kind: 'scheduled-trigger' }] as const
+
+const capturePrompts = (on: import('claude-code').On) => {
+  const prompts: string[] = []
+  on('prompt.submit', (_, e) => {
+    prompts.push(e.text)
+    return e
+  })
+  return prompts
+}
+
+test('muster-auto registers as immediate and starts a model turn only for a user goal', async ($, on) => {
+  const registered: { name: string; immediate?: boolean; argumentHint?: string }[] = []
+  const opened: string[] = []
+  const prompts = capturePrompts(on)
+  const clock = await mountAuto($, on, {}, { registered, opened })
+  const spec = registered.find(c => c.name === 'muster-auto')
+  expect(spec?.immediate).toBe(true)
+  expect(spec?.argumentHint).toMatch(/goal/i)
+  const args = 'Verify the release'
+  for (const origin of nonUserOrigins) await $.command.run({ ...autoCommand, args, origin })
+  await clock.settle()
+  expect(prompts).toEqual([])
+  expect(opened).toEqual([])
+  expect((await $.command.run({ ...autoCommand, args })).text).toContain('queued')
+  await clock.settle()
+  expect(opened).toContain('muster')
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toContain(args)
+  expect(prompts[0]).toMatch(/auto/i)
+})
+
+test('off cancels the queued first turn before the command releases it', async ($, on) => {
+  const prompts = capturePrompts(on)
+  const clock = await mountAuto($, on, {})
+  await $.command.run({ ...autoCommand, args: 'Verify the release' })
+  await $.command.run({ ...autoCommand, args: 'stop' })
+  await clock.settle()
+  expect(prompts).toEqual([])
+})
+
+test('muster-auto status opens the pane and an active goal cannot be replaced', async ($, on) => {
+  const opened: string[] = []
+  const prompts = capturePrompts(on)
+  await mountAuto($, on, autoFiles(), { opened, run: () => processReport('active: Verify the release') })
+  for (const args of ['', 'status']) {
+    const status = await $.command.run({ ...autoCommand, args })
+    expect(status.text).toMatch(/active|Verify the release|Idle/)
+  }
+  expect(opened).toEqual(['muster', 'muster'])
+  const refused = await $.command.run({ ...autoCommand, args: 'Replace the goal', origin: { kind: 'bridge' } })
+  expect(refused.text).toContain('/muster-auto off')
+  const prefix = await $.prompt.submit({ text: 'muster auto: Replace the goal', wait: false, origin: { kind: 'composer' } })
+  expect(prefix.drop).toContain('/muster-auto off')
+  expect(prompts).toEqual([])
+})
+
+test('an unsafe session id cannot authorize an auto goal', async ($, on) => {
+  const prompts = capturePrompts(on)
+  await mountAuto($, on, {}, { session: '../other' })
+  const result = await $.command.run({ ...autoCommand, args: 'Verify the release' })
+  expect(result.text).toMatch(/session/i)
+  expect(prompts).toEqual([])
+})
+
+test('only a user can revoke auto with the immediate off command', async ($, on) => {
+  const calls: string[][] = []
+  await mountAuto($, on, autoFiles(), { run: argv => {
+    if (argv[2] === 'auto') calls.push(argv)
+    return processReport('stopped')
+  } })
+  const stop = { ...autoCommand, args: 'off' }
+  for (const origin of nonUserOrigins) await $.command.run({ ...stop, origin })
+  expect(calls).toEqual([])
+  const result = await $.command.run(stop)
+  expect(calls).toEqual([['python3', '/plugin/skills/muster/muster.py', 'auto', 'end', 'S1', 'stopped', '--reason', 'user ran /muster-auto off']])
+  expect(result.text).toMatch(/stop|off/i)
+  expect(result.context?.join()).toMatch(/no longer|revok|not active/i)
+})
+
+test('the auto prefix appends context to unchanged composer and bridge prompts only', async ($, on) => {
+  const opened: string[] = []
+  on('prompt.submit', (_, e) => e)
+  await mountAuto($, on, {}, { opened })
+  const prompt = { text: '  MusTer  AUTO :  verify the release  ', context: ['prior context'], wait: false }
+  for (const origin of nonUserOrigins) {
+    const result = await $.prompt.submit({ ...prompt, origin })
+    expect(result.context).toEqual(prompt.context)
+  }
+  expect(opened).toEqual([])
+  for (const kind of ['composer', 'bridge'] as const) {
+    const result = await $.prompt.submit({ ...prompt, origin: { kind } })
+    expect(result.text).toBe(prompt.text)
+    expect(result.context).toHaveLength(2)
+    expect(result.context?.[0]).toBe('prior context')
+    expect(result.context?.[1]).toMatch(/auto/i)
+  }
+  expect(opened).toEqual(['muster', 'muster'])
+})
+
+test('compaction restores a taskless goal from disk and revokes its instructions after it ends', async ($, on) => {
+  const files = autoFiles()
+  on('classic.SessionStart', () => ({ additionalContext: ['prior context'] }))
+  on('prompt.submit', (_, e) => e)
+  await mountAuto($, on, files)
+  await $.prompt.submit({ text: 'continue verifying', wait: false, origin: { kind: 'composer' } })
+  const compact = async () => (await $.classic.SessionStart({ source: 'compact', session_id: 'S1' })).additionalContext?.join('\n')
+  const active = await compact()
+  expect(active).toContain('prior context')
+  expect(active).toContain('continue verifying')
+  expect(active).toContain(autoId)
+  expect(active).toContain(`${autoDir}/goal.md`)
+  expect(active).toContain('muster.py auto status S1')
+  Object.assign(files, autoFiles({ status: 'blocked', ended_at: autoStart + 900 }))
+  expect(await compact()).toMatch(/no longer|revok|not active/i)
+})
+
+const stopping = { session_id: 'S1', stop_hook_active: false }
+const autoWaits = [
+  ...['shell', 'subagent', 'workflow', 'monitor'].map(type => ({ background_tasks: [{ id: 'job', type, status: 'running', description: 'check' }] })),
+  { session_crons: [{ id: 'wake', schedule: '0 9 * * *', recurring: true, prompt: 'check' }] },
+]
+
+test('Stop joins Auto and waiting work once, preserving the lower block and stop guards', async ($, on) => {
+  const files = { ...autoFiles(), ...waitingTree() }
+  let prevent = true
+  on('classic.Stop', () => prevent ? { preventContinuation: true } : { block: 'lower block' })
+  await mountAuto($, on, files)
+  expect((await $.classic.Stop(stopping)).block).toBeUndefined()
+  prevent = false
+  const joined = (await $.classic.Stop(stopping)).block
+  expect(joined).toContain('lower block')
+  expect(joined).toContain('20261119-1000-wait/rev')
+  expect(joined).toMatch(/auto/i)
+  expect((await $.classic.Stop({ ...stopping, stop_hook_active: true })).block).toBe('lower block')
+  Object.assign(files, autoFiles({ status: 'stopped' }))
+  expect((await $.classic.Stop(stopping)).block).toBe('lower block')
+})
+
+test('an ended goal and a limit refusal cannot trigger stall, rerun or review reminders', async ($, on) => {
+  const notices = capturePrompts(on)
+  on('classic.Stop', () => ({}))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, isLink: false, mtimeMs: autoStart * 1000 } }))
+  const meta = `goal_id=${autoId}\nfinished=2026-11-05 11:00:00\n`
+  const files = {
+    ...autoFiles({ status: 'task_limited' }),
+    ...tree(R, {
+      ended: { review: task('done', meta + 'changes=1 file\n'), failed: task('failed', meta) },
+      late: { stale: task('running', meta) },
+      refused: { denied: task('failed: refused, auto task_limited', 'failure=auto_limit\nfinished=2026-11-05 11:00:00\n') },
+    }),
+  }
+  await mountAuto($, on, files)
+  expect((await $.classic.Stop(stopping)).block).toBeUndefined()
+  expect(notices).toEqual([])
+})
+
+const mountAutoTurns = async ($: any, on: import('claude-code').On, files = autoFiles()) => {
+  const prompts = capturePrompts(on)
+  const commands: string[][] = []
+  const agents: { id: string; description: string; type: string; status: string }[] = []
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('classic.Stop', () => ({}))
+  on('session.stop', (_, e) => e)
+  const clock = await mountAuto($, on, files, { agents, run: argv => {
+    if (argv[2] === 'auto') commands.push(argv.slice(2))
+    return processReport('stopped')
+  } })
+  let turn = 0
+  const start = async (agentId?: string) => {
+    const turnId = String(++turn)
+    await $.turn.start({ turnId, text: '', agentId })
+    return async (reason = 'answer') => {
+      await $.turn.complete({ turnId, agentId, reason, isAborted: reason === 'aborted', answer: '', durationMs: 100,
+        ...(reason === 'refusal' ? { refusal: { category: null, explanation: null } } : {}) })
+      await clock.settle()
+    }
+  }
+  return { start, prompts, commands, agents, clock }
+}
+
+test('each background or scheduled wake source suppresses both the Stop block and the answer wake-up', async ($, on) => {
+  const { start, prompts } = await mountAutoTurns($, on)
+  for (const source of autoWaits) {
+    const complete = await start()
+    expect((await $.classic.Stop({ ...stopping, ...source })).block).toBeUndefined()
+    await complete()
+  }
+  expect(prompts).toEqual([])
+  const complete = await start()
+  expect((await $.classic.Stop(stopping)).block).toMatch(/auto/i)
+  expect((await $.classic.Stop(stopping)).block).toBeUndefined()
+  expect((await $.classic.Stop({ ...stopping, stop_hook_active: true })).block).toBeUndefined()
+  await complete()
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toContain(autoId)
+  expect(prompts[0]).toContain('auto status')
+})
+
+test('a queued user prompt takes precedence and a late wake cannot outlive a stopped goal', async ($, on) => {
+  const { start, prompts, commands } = await mountAutoTurns($, on)
+  const queued = await start()
+  await $.prompt.submit({ text: 'How is it going?', turnId: '1', wait: true, origin: { kind: 'composer' } })
+  await queued()
+  expect(prompts).toEqual(['How is it going?'])
+  const answer = await start()
+  await answer()
+  expect(prompts).toHaveLength(2)
+  const interrupted = await start()
+  await $.session.stop({ isTurnRunning: true })
+  await interrupted('aborted')
+  expect(commands).toHaveLength(1)
+  const late = await $.prompt.submit({ text: prompts[1]!, wait: false, origin: { kind: 'plugin', name: 'muster' } })
+  expect(late.drop).toBeDefined()
+  const user = await $.prompt.submit({ text: 'What happened?', wait: false, origin: { kind: 'composer' } })
+  expect(user.context?.join()).toContain('no longer apply')
+})
+
+test('queued and running session tasks allow Stop and suppress wake-ups, as does a live agent on answer', async ($, on) => {
+  const files = { ...autoFiles(), ...tree(R, { run: { job: task('queued') } }) }
+  const { start, prompts, agents } = await mountAutoTurns($, on, files)
+  for (const status of ['queued', 'running']) {
+    files[`${R}/run/job/status`] = status
+    const complete = await start()
+    expect((await $.classic.Stop(stopping)).block).toBeUndefined()
+    await complete()
+  }
+  files[`${R}/run/job/status`] = 'done'
+  agents.push({ id: 'agent', description: 'review', type: 'reviewer', status: 'running' })
+  const complete = await start()
+  await complete()
+  expect(prompts).toEqual([])
+  agents.pop()
+  const idle = await start()
+  await idle()
+  expect(prompts).toHaveLength(1)
+})
+
+test('an answer never wakes a replacement or limited goal, nor can an agent, refusal or error wake it', async ($, on) => {
+  const files = autoFiles()
+  const { start, prompts, commands } = await mountAutoTurns($, on, files)
+  for (const reason of ['refusal', 'error']) {
+    const complete = await start()
+    await complete(reason)
+  }
+  const main = await start()
+  const agent = await start('agent')
+  await agent()
+  const aborted = await start('other-agent')
+  await aborted('aborted')
+  expect(commands).toEqual([])
+  Object.assign(files, autoFiles({ id: '20261105-113000-b4a2' }))
+  await main()
+  const complete = await start()
+  Object.assign(files, autoFiles({ id: '20261105-113000-b4a2', status: 'budget_limited' }))
+  await complete()
+  expect(prompts).toEqual([])
+  Object.assign(files, autoFiles({ id: '20261105-113100-c5a3' }))
+  const current = await start()
+  await current()
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toContain('20261105-113100-c5a3')
+})
+
+test('a pending wake excludes a second submission and a drop releases it for the next cycle', async ($, on) => {
+  const files = autoFiles()
+  const toasts: string[] = []
+  let submitted!: () => void
+  const started = new Promise<void>(resolve => { submitted = resolve })
+  let drop!: (result: { drop: string }) => void
+  const pending = new Promise<{ drop: string }>(resolve => { drop = resolve })
+  let calls = 0
+  on('prompt.submit', (_, e) => {
+    calls++
+    submitted()
+    return calls === 1 ? pending : e
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  const clock = await mountAuto($, on, files, { toasts })
+  const answer = async (turnId: string) => {
+    await $.turn.start({ text: '', turnId })
+    await $.turn.complete({ turnId, reason: 'answer', isAborted: false, answer: '', durationMs: 100 })
+  }
+  await answer('first')
+  await started
+  Object.assign(files, autoFiles({ tasks_started: 1, attempts_started: 1 }))
+  await answer('second')
+  expect(calls).toBe(1)
+  drop({ drop: 'session busy' })
+  await clock.settle()
+  expect(toasts.join()).toContain('session busy')
+  await answer('third')
+  await clock.settle()
+  expect(calls).toBe(2)
+})
+
+test('wake-ups deduplicate each cycle and stop at two until new acceptance or a new task', async ($, on) => {
+  const files = autoFiles({ acceptance_total: 2 })
+  const { start, prompts, clock } = await mountAutoTurns($, on, files)
+  await clock.advance(10_000)
+  expect(prompts).toEqual([])
+  const answer = async (cycle: number, accepted = 0, tasks = 0) => {
+    Object.assign(files, autoFiles({
+      last_cycle_kind: 'no_progress', cycle_at: autoStart + cycle,
+      acceptance_total: 2, acceptance_done: accepted, tasks_started: tasks, attempts_started: tasks,
+    }))
+    const complete = await start()
+    await complete()
+  }
+  await answer(1)
+  await answer(1)
+  expect(prompts).toHaveLength(1)
+  await answer(2)
+  await answer(3)
+  expect(prompts).toHaveLength(2)
+  await answer(4, 1)
+  await answer(5, 1)
+  expect(prompts).toHaveLength(4)
+  await answer(6, 1, 1)
+  expect(prompts).toHaveLength(5)
+})
+
+for (const action of ['session.stop', 'aborted']) {
+  test(`${action} revokes immediately, even before the next poll sees stopped`, async ($, on) => {
+    const { start, prompts, commands, clock } = await mountAutoTurns($, on)
+    const complete = await start()
+    if (action === 'session.stop') {
+      await $.session.stop({ isTurnRunning: true })
+      await clock.settle()
+    } else {
+      await complete('aborted')
+    }
+    expect(commands).toEqual([['auto', 'end', 'S1', 'stopped', '--reason', 'interrupted by user']])
+    expect((await $.classic.Stop(stopping)).block).toBeUndefined()
+    if (action === 'session.stop') await complete()
+    expect(prompts).toEqual([])
+  })
+}
+
+const autoBand = { plugin: 'muster', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false } as any } as const
+
+test('the Auto header and band start before any run, yield to surveys and clear with the session', async ($, on) => {
+  const opts = { session: 'S1', clock: true }
+  const clock = mock.clock(on, { now: (autoStart + 120) * 1000 })
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
+  })
+  await mountWith($, on, autoFiles(), opts)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const band = await $.ui.mount(autoBand)
+  expect((await band.find({ text: /^∞ auto$/ }))?.props.color).toBe('claude')
+  expect(await band.find({ text: /0\/60 · 7h58m left/ })).toBeDefined()
+  expect(await band.find({ text: /0\/0/ })).toBeUndefined()
+  expect(await ui.find({ text: /∞ Auto mode · Idle · ⏱ 2m/ })).toBeDefined()
+  expect(await ui.find({ text: /Verify the release/ })).toBeDefined()
+  expect(await ui.find({ text: /Acceptance|no-progress|blocker|No Muster runs/ })).toBeUndefined()
+  expect(await ui.find({ text: /7h 58m left \(until 19:00\) · 0\/60 tasks · attempts 0\/180 · 0 worker tokens · -/ })).toBeDefined()
+  const panel = await $.command.run({ ...autoCommand, command: 'muster-panel' })
+  expect(panel.text).toContain('∞ Auto mode · Idle')
+  expect(panel.text).toContain('Verify the release')
+  await clock.advance(5000)
+  expect(await ui.find({ text: /⏱ 2m05s/ })).toBeDefined()
+  opts.session = 'S2'
+  await clock.advance(5000)
+  expect(await band.find({ text: /∞ auto/ })).toBeUndefined()
+  expect(await ui.find({ text: /Auto mode|Verify the release/ })).toBeUndefined()
+  await band.unmount()
+  await ui.unmount()
+  opts.session = 'S1'
+  await clock.advance(5000)
+  const survey = await $.ui.mount({ ...autoBand, props: { hasSurvey: true } as any })
+  expect(await survey.find({ text: /engine/ })).toBeDefined()
+  await survey.unmount()
+})
+
+test('the shaped runs and auto atoms skip hidden runs and keep goal ids only on bound tasks', async ($, on) => {
+  const shapes: Record<string, string> = {}
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'muster' && e.value) shapes[e.key] = e.value.shape
+    return next(e)
+  })
+  const files = {
+    ...autoFiles(),
+    ...tree(R, { '.hidden': { hidden: task('running') }, normal: { manual: task('done'), job: task('running', `goal_id=${autoId}\n`) } }),
+  }
+  await mountAuto($, on, files)
+  expect(shapes.runs).toBe('runs-20')
+  expect(shapes.auto).toBe('auto-1')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ text: /hidden/ })).toBeUndefined()
+  expect(await ui.find({ text: /1 runs · 2 tasks/ })).toBeDefined()
+  expect((await ui.find({ text: /^Pursuing$/ }))?.props.color).toBe('claude')
+  await ui.unmount()
+})
+
+test('Auto sums only recorded attempts of its goal, with quota colors, partial and corrupt usage', async ($, on) => {
+  const meta = `goal_id=${autoId}\n`
+  const state = {
+    tasks_started: 48, attempts_started: 144, budget_tokens: 50000000, acceptance_done: 3, acceptance_total: 3,
+    no_progress: 2, blocker_key: 'build', blocker_streak: 2, last_cycle_kind: 'progress', cycle_at: autoStart + 1800,
+  }
+  const files: Record<string, string> = {
+    ...autoFiles(state),
+    ...tree(R, { run: {
+      job: task('failed', meta), 'job-r2': task('running', meta), manual: task('done'), old: task('done', 'goal_id=previous\n'),
+      foreign: { status: 'done', meta: `session=S2\n${meta}` },
+    } }),
+    ...inboxTree(),
+  }
+  const usage = (usd: number | null, input: number) => JSON.stringify({ input, output: 100000, cached: 90000, usd, billing: 'subscription' })
+  for (const name of ['manual', 'foreign', 'old']) files[`${R}/run/${name}/usage`] = usage(10, 10000000)
+  files[`${R}/run/job/usage`] = usage(8.4, 12300000)
+  const clock = await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const band = await $.ui.mount(autoBand)
+  const color = async (text: RegExp) => (await ui.find({ type: 'Text', text }))?.props.color
+  expect((await band.find({ text: /^∞ auto$/ }))?.props.color).toBe('warning')
+  expect(await band.find({ text: /⇉ muster/ })).toBeDefined()
+  expect(await band.find({ text: /⚖️ 1 to decide/ })).toBeDefined()
+  expect(await color(/^Acceptance 3\/3/)).toBe('success')
+  expect(await color(/^48\/60 tasks$/)).toBe('warning')
+  expect(await color(/^attempts 144\/180$/)).toBe('warning')
+  expect(await color(/^≥12\.4M\/50M worker tokens$/)).toBe('warning')
+  expect(await color(/^≥≈\$8\.40$/)).toBe('warning')
+  expect(await color(/^ · no-progress 2\/3$/)).toBe('warning')
+  expect(await color(/^ · blocker build ×2\/3$/)).toBe('warning')
+  expect(await ui.find({ text: /cycle: progress 2m ago/ })).toBeDefined()
+  files[`${R}/run/job-r2/usage`] = usage(null, 27500000)
+  Object.assign(files, autoFiles({ ...state, tasks_started: 60 }))
+  await clock.advance(5000)
+  expect(await color(/^40M\/50M worker tokens$/)).toBe('warning')
+  expect(await color(/^≥≈\$8\.40$/)).toBe('warning')
+  expect(await color(/^60\/60 tasks$/)).toBe('error')
+  files[`${R}/run/job-r2/usage`] = usage(0.6, 37500000)
+  await clock.advance(5000)
+  expect(await color(/^50M\/50M worker tokens$/)).toBe('error')
+  expect(await color(/^≈\$9\.00$/)).toBe('permission')
+  files[`${R}/run/job-r2/usage`] = '{'
+  await clock.advance(5000)
+  expect(await color(/^unknown\/50M worker tokens$/)).toBe('warning')
+  await band.unmount()
+  await ui.unmount()
+})
+
+test('a verified wait and a live agent change the Auto state, with time warnings below 20 percent', async ($, on) => {
+  const files = autoFiles({ deadline_at: autoStart + 2400, deadline: '2026-11-05 11:40:00' })
+  const clock = await mountAuto($, on, files, { agents: [{ id: 'a', status: 'running', type: 'review', description: 'check' }] })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const band = await $.ui.mount(autoBand)
+  expect((await ui.find({ text: /^Pursuing$/ }))?.props.bold).toBe(true)
+  expect((await ui.find({ text: /^⏱ 32m$/ }))?.props.color).toBe('text')
+  expect((await band.find({ text: /^∞ auto$/ }))?.props.color).toBe('warning')
+  const state = { last_cycle_kind: 'verified_wait', cycle_at: autoStart + 1920, deadline: '2026-11-05 11:40:00' }
+  Object.assign(files, autoFiles({ ...state, deadline_at: autoStart + 2400 }))
+  await clock.advance(5000)
+  expect((await ui.find({ text: /^Waiting$/ }))?.props.color).toBe('suggestion')
+  expect((await ui.find({ text: /^7m55s left/ }))?.props.color).toBe('warning')
+  Object.assign(files, autoFiles({ ...state, deadline_at: autoStart + 1929 }))
+  await clock.advance(5000)
+  expect((await ui.find({ text: /^⏱ 32m10s$/ }))?.props.color).toBe('error')
+  await ui.unmount()
+  await band.unmount()
+})
+
+test('the decision history follows the inbox, folds and keeps corrupt lines separate from incomplete writes', async ($, on) => {
+  const entry = { kind: 'decision', goal_id: autoId, at: '2026-11-05T11:24:00+08:00', task: 'run/job', question: 'How?', choice: 'Split work', why: 'Isolate\nfailures' }
+  const files = {
+    ...autoFiles(), ...inboxTree(),
+    [`${autoDir}/decisions.jsonl`]: [JSON.stringify(entry), '{', JSON.stringify({ ...entry, choice: 'Verify again' }), '{"kind":'].join('\n'),
+  }
+  await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const buttons = (await ui.findAll({ type: 'Button' })).map(b => b.text).join('\n')
+  expect(buttons).toMatch(/To decide · 1[\s\S]*▾ ∞ Auto decisions · 3/)
+  expect(await ui.find({ text: /11:24 run\/job Split work · Isolate failures/ })).toBeDefined()
+  expect(await ui.find({ text: /corrupt decision/ })).toBeDefined()
+  expect(await ui.find({ text: /Verify again/ })).toBeDefined()
+  for (const [key, open] of [['auto/decisions', false], ['expand-all', true], ['collapse-all', false], ['auto/decisions', true]] as const) {
+    await ui.press({ key })
+    expect(!!await ui.find({ text: /Verify again/ })).toBe(open)
+  }
+  await ui.unmount()
+})
+
+test('ending hides the band prefix and freezes elapsed time and outcome colors even without runs', async ($, on) => {
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
+  })
+  const files = autoFiles()
+  const clock = await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const band = await $.ui.mount(autoBand)
+  expect(await band.find({ text: /^∞ auto$/ })).toBeDefined()
+  for (const [status, word, color] of [
+    ['complete', 'Goal met', 'success'], ['blocked', 'Needs you', 'error'], ['time_limited', 'Time reached', 'warning'],
+    ['task_limited', 'Task limit reached', 'warning'], ['budget_limited', 'Budget reached', 'error'], ['stopped', 'Stopped', 'subtle'],
+  ] as const) {
+    Object.assign(files, autoFiles({ status, ended_at: autoStart + 188, end_reason: 'Final outcome' }))
+    files[`${autoDir}/summary.md`] = 'All work accounted for'
+    await clock.advance(5000)
+    expect(await band.find({ text: /∞ auto/ })).toBeUndefined()
+    expect((await ui.find({ text: new RegExp(`^${word}$`) }))?.props.color).toBe(color)
+    expect((await ui.find({ text: /^⏱ 3m08s$/ }))?.props.color).toBe('subtle')
+    expect(await ui.find({ text: /left \(until/ })).toBeUndefined()
+    expect((await ui.find({ text: /^Summary: All work accounted for$/ }))?.props.color).toBe(color)
+  }
+  await band.unmount()
+  await ui.unmount()
+})
+
+test('a missing, corrupt or unknown goal never shows Auto and reports each broken file once', async ($, on) => {
+  const files = autoFiles({ version: 2 })
+  const toasts: string[] = []
+  const clock = await mountAuto($, on, files, { toasts })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ text: /Auto mode/ })).toBeUndefined()
+  delete files[`${autoDir}/state.json`]
+  await clock.advance(5000)
+  expect(await ui.find({ text: /Auto mode/ })).toBeUndefined()
+  for (const raw of ['{', autoFiles({ deadline: null })[`${autoDir}/state.json`]!, autoFiles({ session_id: 'S2' })[`${autoDir}/state.json`]!]) {
+    files[`${autoDir}/state.json`] = raw
+    await clock.advance(5000)
+    expect(await ui.find({ text: /Auto mode/ })).toBeUndefined()
+  }
+  Object.assign(files, autoFiles())
+  delete files[`${autoDir}/goal.md`]
+  await clock.advance(10000)
+  expect(await ui.find({ text: /Auto mode/ })).toBeUndefined()
+  expect(toasts.filter(t => t.includes('state.json'))).toHaveLength(1)
+  expect(toasts.filter(t => t.includes('goal.md'))).toHaveLength(1)
   await ui.unmount()
 })
