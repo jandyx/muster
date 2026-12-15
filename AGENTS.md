@@ -4,18 +4,24 @@ Guidance for coding agents (Claude Code, Codex, others) working **on** this repo
 
 ## What this is
 
-A Claude Code plugin with three parts:
+A Claude Code plugin with these parts:
 
 | Part | Path | Language |
 |---|---|---|
-| `muster` skill (the dispatch loop Claude follows) | `skills/muster/SKILL.md` | Markdown |
+| `muster` skill (interactive dispatch and the auto goal loop) | `skills/muster/SKILL.md` | Markdown |
 | `muster-setup` skill (writes the user's config) | `skills/muster-setup/SKILL.md` | Markdown |
-| Runner: run a task, enforce `only` / `caps`, price usage, `detect`, `doctor` | `skills/muster/muster.py` | Python 3.10+, standard library only |
+| Runner: run a task, enforce `only` / `caps` and auto limits, price usage, `detect`, `doctor` | `skills/muster/muster.py` | Python 3.10+, standard library only |
 | JSON stats view for `/muster-stats` | `skills/muster/stats_view.py` | Python 3.10+, standard library only |
 | Pane and band (Claude Code mod) | `hooks/register.tsx`, `types/index.d.ts` | TypeScript, Claude Code hooks API |
 | Prices | `prices.json` | JSON, USD per 1M tokens |
 
-The runner and the pane talk only through files in a task folder: `prompt.md`, `meta` (key=value), `status`, `log.txt` or `stream.jsonl`, `result.md`, `usage` (JSON), `ctx` (JSON), `review.md` (written by Claude; the pane reads its `Verdict:` and `changes-sha256:` to mark a task reviewed, `Summary:` as the task's result), `decision.md` (written by Claude when only the user can decide; the pane shows it in the inbox until a `Decided:` line). A change to any of these is a change to both sides. The runner also writes `changes.diff` and `check.txt` for the skill, the SQLite stats ledger at `~/.muster/ledger.db` (config `ledger`) for `stats` and `clean`, and the append-only event log at `~/.muster/events.jsonl` (config `events`); the pane does not read any of them. The pane also runs `muster.py worktrees <session>` (JSON) in the background for its worktree line and `muster.py workers --json` (5-minute cache in `<runsDir>/.quota-cache.json`, `--refresh` on `r`) for its worker quota header, as `/muster-stats` runs `stats --json`.
+The runner, pane and skill share these task files: `prompt.md`, `meta` (key=value), `status`, `log.txt` or `stream.jsonl`, `result.md`, `usage` (JSON), `ctx` (JSON), `review.md` (written by Claude; the pane reads its `Verdict:` and `changes-sha256:` to mark a task reviewed, `Summary:` as the task's result), `decision.md` (written by Claude when only the user can decide; the pane shows it in the inbox until a `Decided:` line). Auto launches pass `run --goal-id <id>`. Task `meta` records `goal_id`, read as `Task.goalId` by the pane.
+
+The session contract is `<runsDir>/.auto-<session>/`. Claude supplies temporary goal cards and closing summaries. `muster.py auto start` installs `goal.md` and archives a previous ended goal's files in `history/<goal_id>/`. Only the runner writes `state.json` (`auto` and `run`), including progress from `auto cycle`. `auto decide` appends `decisions.jsonl`, `auto status` reads live state and `auto end` installs `summary.md` when supplied. The pane reads all four files on its existing poll. Keep hidden directories out of run scans and `.auto-*` out of cleanup. Check all three consumers when changing either contract.
+
+The runner also writes `changes.diff` and `check.txt` for the skill, the SQLite stats ledger at `~/.muster/ledger.db` (config `ledger`) for `auto`, `stats` and `clean`, and the append-only event log at `~/.muster/events.jsonl` (config `events`); the pane does not read any of them. Ledger `pieces` schema 3 adds nullable `goal_id` (schema 2 rows decode with null). `auto_goals` schema 1 stores one row per goal with a frozen end snapshot, never goal or decision text. Cover attribution, limits, cancellation, snapshot recovery and privacy in `tests/test_muster.py`.
+
+The pane also runs `muster.py worktrees <session>` (JSON) in the background for its worktree line and `muster.py workers --json` (5-minute cache in `<runsDir>/.quota-cache.json`, `--refresh` on `r`) for its worker quota header, as `/muster-stats` runs `stats --json`.
 
 ## Checks
 
@@ -32,7 +38,7 @@ claude plugin validate .                  # manifest, hooks module, marketplace
 - English only in code, comments, docs, tests and commit messages.
 - `muster.py` stays dependency-free. No pip packages.
 - New behaviour in `muster.py` gets a test in `tests/test_muster.py`; new pane rows get an assertion in `tests/pane.test.tsx`.
-- When a stored value's shape changes in `hooks/register.tsx`, bump that atom's `shape` tag (`runs-6` → `runs-7`) so old stored values are declined.
+- When a stored value's shape changes in `hooks/register.tsx`, bump that atom's `shape` tag so old stored values are declined. Auto adds `auto` (`auto-1`) and `Task.goalId` bumps `runs-19` → `runs-20` in `types/index.d.ts`. The `auto/decisions` fold key alone needs no bump. Cover the header, band, fold and wake-ups in `tests/pane.test.tsx`.
 - Colors in the pane are theme keys (`success`, `merged`, …), never hex, so both terminal themes work.
 - Prices in `prices.json` carry their source and check date in `_note`; update both together. `scripts/update_prices.py` does both: run it rather than editing prices by hand, and add a model by naming it.
 - Keep user data out of the repo: no real account names, paths, repos or branches in docs, tests or screenshots. `assets/screenshot.html` is the source of `assets/screenshot.png`.

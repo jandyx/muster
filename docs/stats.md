@@ -2,7 +2,7 @@
 
 What `muster.py stats` and `/muster-stats` report, and what each column means. Back to the [README](../README.md).
 
-`python3 <plugin>/skills/muster/muster.py stats [--days N] [--since D] [--until D] [--by FIELDS]` reports on run history, including settled work (and legacy counts) saved in a SQLite ledger at `~/.muster/ledger.db` (override with the `ledger` config key) so stats outlive deleted runs. `stats --json`, `stats --by` with `repo`, and `clean` (before listing runs to remove) write settled work to the ledger; deleting the ledger file forgets runs whose folders were already deleted. Retries linked with `--retry-of` or named `x`, `x-r2` belong to one piece of work. Canceled attempts and attempts that never started are ignored.
+`python3 <plugin>/skills/muster/muster.py stats [--days N] [--since D] [--until D] [--by FIELDS]` reports on run history, including settled work, legacy counts and [auto goals](#auto-goals) saved in a SQLite ledger at `~/.muster/ledger.db` (override with the `ledger` config key) so stats outlive deleted runs. `stats --json`, `stats --by` with `repo`, and `clean` (before listing runs to remove) write settled work to the ledger. Deleting the ledger file forgets runs whose folders were already deleted. Retries linked with `--retry-of` or named `x`, `x-r2` belong to one piece of work. Piece outcomes ignore canceled attempts and attempts that never started.
 
 `stats --json` writes the data for `/muster-stats` to standard output. The heatmap covers the history loaded with `--days`, `--since` and `--until`. The pane's date range selects which metrics and table rows to show.
 
@@ -33,3 +33,32 @@ The newest counted attempt determines the outcome. If it is `done` and its metad
 | `billing` | `metered`, `subscription` or `mixed` across settled attempts, or `-` when unknown |
 
 A settled piece can count in more than one failure column, even if a later attempt was accepted. A row with only open work shows `-` for all rates, costs, timing and billing. Work whose newest attempt failed for a provider, infra or interruption reason is open: it waits for its rerun. Work accepted after an escalation stays in its starting row, so `first_pass` shows how often the starting tier was enough. A failed attempt on settled work contributes its cost, including provider and infra failures and interruptions. Subscription dollars express the API-equivalent cost. With fewer than 30 settled pieces, only large differences are meaningful.
+
+## Auto goals
+
+When the window includes auto goals, `muster.py stats` appends an **Auto** summary without tabs so scripts can still read the tab-separated table. The same metrics appear in **Overview** in `/muster-stats`. Auto v1 keeps the four existing tabs. The fifth **Auto** tab (key `5`), `stats --auto` for per-goal TSV and `--by mode` for auto versus manual work are planned for v1.1.
+
+| Metric | What counts |
+|---|---|
+| Goals started | Active and ended goals, including goals that already met every acceptance item and needed zero tasks |
+| Goal success rate | `complete / ended`. Outcomes count `complete`, `stopped`, `blocked`, `time_limited`, `task_limited` and `budget_limited` separately. A stopped goal stays in the denominator |
+| Wall duration | Total and median of `ended - started` across ended goals. Parallel workers share the same clock |
+| New tasks and retries | Starts without and with `--retry-of`, respectively. Together they make up attempts. Cancellation after a start still consumes the slot but contributes no task outcome |
+| Task success rate | `accepted / settled`. Completed means accepted. Open work counts separately, including work awaiting a rerun after an outside failure |
+| First pass | `first_pass / accepted`, using the same review and rework rules as the table above |
+| Decisions | Logged decisions, excluding mechanical retries |
+| Worker tokens recorded and cost | Input plus output and cost from all recorded attempts for the goal, including retries, failures, open work and canceled attempts with usage. Excludes the main Claude Code turns and Claude subagents. Incomplete usage shows `≥` or `unknown`. Partial pricing shows `≥` and absent pricing shows `-` |
+
+Active goals accrue `now - started` but stay out of ended aggregates and the goal success rate. Muster never infers an outcome from a missing end record. Rates with a zero denominator show `-`. Task-level `blocked`, `check_failed`, `median_minutes`, `outside_failures` and tokens and cost per accepted piece keep the definitions above.
+
+**Which goal gets the work?** The runner binds `goal_id` at enqueue and checks it again when claiming a worker slot. Work queued before activation stays outside the goal. A later goal never inherits earlier tasks. Stats joins the full retry chain first. The first valid attempt determines which goal gets the piece, the newest counted attempt determines its outcome, and each attempt charges usage to its own goal.
+
+`--days`, `--since` and `--until` select goals by **start time** with the same inclusive and exclusive boundaries as pieces. A goal running from 23:00 to 06:00 contributes its whole snapshot to the first day, including work after midnight. `--by` groups pieces only.
+
+### What the ledger keeps
+
+The `pieces` record schema moves from 2 to 3, adding `goal_id` (null for manual work and older rows). `auto_goals` (schema 1) holds one row per goal. `auto start` records an active row. `auto end` or a runner limit freezes counts, usage, cost, usage completeness and limits, including the open count at that moment. Finishing that work by hand later leaves the snapshot unchanged. Stats derives rates and durations at query time.
+
+`stats`, `stats --json`, `--by` with `repo` and `clean` backfill recoverable missing terminal rows before reporting or listing. With only `state.json` left for a goal, Muster reconstructs its missing snapshot from live pieces. Live state wins for the same id, except an active row can never replace a terminal one. Ledger errors print a warning and the command continues. Saved history survives deletion of the runs or state directory.
+
+Goal rows contain only ids, timestamps, status codes and numbers. Goal text, acceptance items, decisions, free-text end reasons, prompts, diffs and command output stay out of the ledger. Read the goal and its decisions in `<runsDir>/.auto-<session>/`.

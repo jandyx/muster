@@ -7,7 +7,7 @@ Diagrams of the moving parts. The [README](../README.md) covers install, config 
 ```mermaid
 flowchart LR
     you([You]) <--> claude["Claude Code<br/>plans · verifies · reports"]
-    claude -- "muster skill:<br/>python3 muster.py run" --> runner[muster.py]
+    claude -- "muster skill:<br/>python3 muster.py run / auto" --> runner[muster.py]
     cfg[(~/.muster/config.json<br/>workers · routing · caps · tiers)] -.-> claude
     cfg -.-> runner
     runner -- "codex exec<br/>CODEX_HOME=…" --> cx1[Codex worker]
@@ -16,6 +16,10 @@ flowchart LR
     cx1 & cx2 & ds --> runs[("runs/&lt;run&gt;/&lt;task&gt;/<br/>prompt · status · meta<br/>log · result · usage<br/>changes.diff · check.txt · review.md")]
     prices[(prices.json)] -.-> runner
     runs --> pane["Muster pane (/muster-panel)<br/>+ band above prompt"]
+    runner --> goal[(".auto-&lt;session&gt;/<br/>goal.md · state.json<br/>decisions.jsonl · summary.md")]
+    goal --> pane
+    runner --> ledger[("ledger.db<br/>pieces · auto_goals")]
+    ledger --> stats["stats / Overview"]
     pane --> you
 ```
 
@@ -67,7 +71,8 @@ stateDiagram-v2
     needs_review --> done: review.md approves this changes.diff
     needs_fixes --> done: a later review approves it
     done --> [*]
-    failed --> running: Claude reruns it (same or next worker)
+    failed --> running: Claude reruns eligible work
+    failed --> [*]: MUSTER_AUTO_REFUSED
 ```
 
 What the pane reads for each task:
@@ -76,7 +81,7 @@ What the pane reads for each task:
 flowchart TB
     subgraph task["runs/&lt;run&gt;/&lt;task&gt;/"]
         prompt["prompt.md<br/># title"]
-        meta["meta<br/>worker · model · cwd · session · started · finished<br/>changes · changes_sha256"]
+        meta["meta<br/>worker · model · cwd · session · goal_id · started · finished<br/>changes · changes_sha256"]
         status[status]
         live["log.txt (codex)<br/>stream.jsonl (claude)"]
         usage["usage<br/>tokens · usd · billing · peak"]
@@ -92,6 +97,39 @@ flowchart TB
     result --> row5["↳ one-line result"]
     meta -- "session = this session?" --> filter{shown}
 ```
+
+## Auto goal loop
+
+`/muster-auto <goal>` or a user prompt starting with `muster auto:` opens the pane. Claude turns the request into a card with numbered checks. `auto start` gives it a fresh id. A session can have only one active goal.
+
+```mermaid
+flowchart TD
+    start["auto start · install goal.md"] --> auth{"auto status · same active goal?"}
+    auth -- yes --> review["Review finished diffs · fix within limits<br/>merge approvals locally · cancel superseded work"]
+    review --> verify["Check every item on the integrated branch<br/>recheck evidence invalidated by merges or edits"]
+    verify --> gaps{"Gaps with a safe next task?"}
+    gaps -- yes --> dispatch["Dispatch only those gaps<br/>run --goal-id · worktree for every writer"]
+    gaps -- no --> flight
+    dispatch --> flight{"Work in flight?"}
+    flight -- yes --> wait["wait / watch · name live process, reason and wake source"]
+    wait --> cycle["auto cycle · progress / verified_wait / no_progress<br/>record verified count and apply brakes"]
+    flight -- no --> cycle
+    cycle --> audit{"All original items verified?"}
+    audit -- yes --> complete["Completion audit · auto end complete"]
+    audit -- "no, can continue or wait" --> auth
+    audit -- "blocked" --> blocked["Log evidence and alternatives · auto end blocked"]
+    auth -- "terminal or revoked" --> report["Report outcome and evidence"]
+    complete --> report
+    blocked --> report
+```
+
+Hard gates stop work immediately. `MUSTER_AUTO_REFUSED` takes priority over all retry paths. Read status and report without changing a terminal outcome. Off or interruption ends the goal as `stopped`. A deadline stops even a running check.
+
+**Brakes.** Three failed rounds leave the piece open. Continue independent work and end blocked if that piece prevents acceptance. Two consecutive outside failures require a different path. Three cycles without accepted work or decisive new evidence trigger a blocked audit and decision. A verified wait preserves the count. Changing blockers resets only the blocker streak.
+
+**What wakes Claude?** Worker exit and stall reports usually do. The Stop hook rereads state and can block once if there are no background tasks (shell, subagent, workflow or monitor), session crons or queued or running session tasks. It respects `stop_hook_active` and downstream `preventContinuation`. After a main-turn `answer` with no work or other wake source pending, the pane rechecks the active id and submits a prompt to continue or end. It deduplicates by goal and cycle, with one pending at most and two consecutive wake-ups at most without accepted work or a new task start. A timer, subagent completion, abort, refusal or error never triggers a wake-up.
+
+**Which goal gets credit?** The runner binds the goal at enqueue and rechecks it at worker claim. The pane sums usage by `meta.goal_id`. [Stats](stats.md#auto-goals) joins complete retry chains before attribution. The first valid attempt assigns the piece, the newest counted attempt decides its outcome and each attempt charges its own goal for usage. When the goal ends, the runner freezes its snapshot, including open work. Filtering by goal start keeps overnight work together.
 
 ## How a task gets its worker, and what happens when it fails
 
@@ -114,7 +152,7 @@ flowchart TB
     outcome -- "approved" --> done([Done])
 ```
 
-Provider, infra and interrupted failures do not count toward the three-round limit (the first run and two fixes); after three failed rounds, Claude switches to a stronger worker, does it itself or asks. Two failures outside the task in a row on one piece of work also stop the reruns and go to the user, and a context or turn limit counts as a task failure.
+Provider, infra and interrupted failures stay outside the three-round limit (the first run and two fixes). A context or turn limit counts as a task failure. Interactive sessions ask the user after three failed rounds or two consecutive outside failures. Auto follows the [brakes above](#auto-goal-loop).
 
 ## How a task's cost is worked out
 
