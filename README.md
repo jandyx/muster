@@ -12,7 +12,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Workers: Codex · Claude-compatible](https://img.shields.io/badge/workers-Codex%20%C2%B7%20Claude--compatible-8B5CF6.svg)](#configure)
 
-[Quick start](#quick-start) · [Agent setup](#set-up-with-any-coding-agent) · [Configure](#configure) · [The pane](#the-pane) · [Tokens and cost](#tokens-and-cost) · [How it works](docs/how-it-works.md) · [FAQ](#faq)
+[Quick start](#quick-start) · [Agent setup](#set-up-with-any-coding-agent) · [Configure](#configure) · [Auto mode](#auto-mode) · [The pane](#the-pane) · [Tokens and cost](#tokens-and-cost) · [How it works](docs/how-it-works.md) · [FAQ](#faq)
 
 </div>
 
@@ -20,7 +20,7 @@
 
 You talk to one Claude Code session. Claude splits the job, hands each piece to a worker (a Codex account, Claude Code on another backend such as DeepSeek), checks what comes back, and reports. Muster gives that loop a fixed shape so you stop re-explaining it every session, and puts a pane beside the chat that shows what every worker is doing right now and what it has cost.
 
-<p align="center"><img src="assets/screenshot.png" alt="Claude Code with the Muster pane: a plan table with done checks and the review of each finished task on the left; on the right each worker&#39;s remaining quota, a session summary with each worker&#39;s share, speed and cache hits, a reviewer subagent at work, live task progress, each task&#39;s model, tokens and cost, and a done task marked needs review; the muster band above the prompt" width="100%"></p>
+<p align="center"><img src="assets/screenshot.png" alt="Claude Code with the Muster pane: a plan table with done checks and the review of each finished task on the left; on the right the auto goal, acceptance progress, decisions, each worker&#39;s remaining quota, a session summary with each worker&#39;s share, speed and cache hits, a reviewer subagent at work, live task progress, each task&#39;s model, tokens and cost, and a done task marked needs review; the auto band above the prompt" width="100%"></p>
 
 ## Why Muster
 
@@ -39,6 +39,7 @@ Muster turns that into a habit Claude already knows and a screen you can glance 
 ## Features
 
 - **A `muster` skill.** Plan → isolate → self-contained prompts → launch in the background → run the done check itself (`--check`) → review the whole diff (`changes.diff`, written by the runner) into `review.md`; the pane marks unreviewed tasks → one report table. The same loop every time.
+- **[Auto mode](#auto-mode).** Give Claude one goal. It checks what already works, dispatches the gaps and reviews and merges locally until it can show evidence for every item, hits a limit or needs your authorization.
 - **Any number of workers.** Each Codex account is a `codex` worker with its own `CODEX_HOME`; any Claude Code compatible CLI is a `claude` worker; the Antigravity CLI (`agy`, Gemini) is an `agy` worker. Several tasks can run on one account at once.
 - **Routing you write once.** Per-repo worker priority with quota fallbacks, workers fenced to certain repos, parallel caps. The fences and caps are enforced by the runner, not left to Claude's memory.
 - **Evidence, not claims.** Around each task the runner snapshots the repo and writes `changes.diff` with only that worker's changes, runs the done check itself (`--check`), and flags edits to tests (`tests_touched`) and other tasks in the same repo (`shared_with`). Claude reviews against the brief and records `review.md`.
@@ -183,19 +184,20 @@ Claude picks each task's tier; the runner applies `prefer` and `args`. `stats` s
 | `slots` | runs `muster.py worktree <repo> <task-id>` for parallel writers (falling back to a one-off worktree on exit 4) | picks the lowest free slot `<repo>-muster-<n>` (up to `slots`, default 3) or creates the next one, switches it to `muster/<task-id>` keeping ignored build output, and writes a 30-minute lease under `<runsDir>/.slots/` |
 | `tiers` | picks each task's tier by its `when` (the matching `routing` entry's first) or the skill's default rule, and passes `--tier` | moves `prefer` workers to the front of the task's list (after the `only` and `routing` checks), so they win when several have a free slot; appends the tier's `args` after the worker's own |
 | `preamble` | adds the lines to every prompt, then the first matching `routing` entry's `preamble` | only its shape (`doctor`) |
+| Auto limits | turns your deadline, task cap and optional token threshold into `auto start` arguments | checks the goal id and limits under a lock when a worker takes a task |
 | `--check` | writes a done check for each task and passes it | runs it after the worker, one at a time per `runsDir`; a failing check fails the task |
 
-When a worker fails, `status` reads `failed: <reason>`: the last error line of its log (secrets such as `sk-…` or `Bearer …` masked, cut to 160 characters), or `exit <code>` when there is none. `meta` keeps it as `last_error`, with the log's path as `log_path`, and the pane shows both. A worker that ran out of disk shows `failed: disk full (ENOSPC), …` and its `result.md` ends with the command to rerun it. A worker that exits 0 but opens its report with `Status: BLOCKED` or `Status: NEEDS_CONTEXT` shows `failed: worker reported BLOCKED` (or `NEEDS_CONTEXT`): its done check is skipped and tasks waiting on it with `--after` are canceled. A failed task records `failure=provider` when the worker's own error line names a provider problem (usage limit, quota, rate limit, too many requests, HTTP 429/401/403/529, overloaded, billing, credits, access token, unauthorized, authentication, `codex_login`, `RESOURCE_EXHAUSTED`). Retry on another worker at the same tier. Any other non-zero worker exit (disk full, a dropped connection, a server error, a crash) records `failure=infra`, and a runner stopped by an outside signal records `failure=interrupted`: retry both at the same tier on the same or another worker. After two such failures in a row on one piece of work, Claude stops and asks instead of rerunning again; a context or turn limit counts as the task's failure. A `BLOCKED` or `NEEDS_CONTEXT` report records `failure=blocked`: answer it or split the task; a stronger tier does not help. A failed done check records `failure=task`. Canceled tasks have no `failure` key.
+Check for `MUSTER_AUTO_REFUSED` first in auto mode (see [refusals](#faq)). For ordinary worker failures, `status` reads `failed: <reason>`: the last error line of its log (secrets such as `sk-…` or `Bearer …` masked, cut to 160 characters), or `exit <code>` when there is none. `meta` keeps it as `last_error`, with the log's path as `log_path`, and the pane shows both. A worker that ran out of disk shows `failed: disk full (ENOSPC), …` and its `result.md` ends with the command to rerun it. A worker that exits 0 but opens its report with `Status: BLOCKED` or `Status: NEEDS_CONTEXT` shows `failed: worker reported BLOCKED` (or `NEEDS_CONTEXT`): its done check is skipped and tasks waiting on it with `--after` are canceled. A failed task records `failure=provider` when the worker's own error line names a provider problem (usage limit, quota, rate limit, too many requests, HTTP 429/401/403/529, overloaded, billing, credits, access token, unauthorized, authentication, `codex_login`, `RESOURCE_EXHAUSTED`). Retry on another worker at the same tier. Any other non-zero worker exit (disk full, a dropped connection, a server error, a crash) records `failure=infra`, and a runner stopped by an outside signal records `failure=interrupted`: retry both at the same tier on the same or another worker. After two such failures in a row on one piece of work, Claude stops and asks in interactive mode, or looks for a different approach in auto; a context or turn limit counts as the task's failure. A `BLOCKED` or `NEEDS_CONTEXT` report records `failure=blocked`: answer it or split the task; a stronger tier does not help. A failed done check records `failure=task`. Canceled tasks have no `failure` key.
 
 </details>
 
-**Staying on.** Once you ask for muster in a conversation, Claude keeps sending implementation work through it until you say stop; small edits and questions it still handles itself. After an automatic compaction the pane reminds the session of this, and of the language you write in, as long as the session has muster tasks on disk. Saying stop writes `<runsDir>/.off-<session id>`, which keeps the reminder off.
+**Staying on.** Once you ask for muster in a conversation, Claude keeps sending implementation work through it until you say stop; small edits and questions it still handles itself. After an automatic compaction the pane reminds the session of this, and of the language you write in, as long as the session has muster tasks on disk. Saying "stop using muster" writes `<runsDir>/.off-<session id>`, which keeps the reminder off.
 
-**Stalls and waiting tasks.** The pane wakes the session that launched a task when the task needs it: once when it ended 3 minutes ago and still waits for review or a rerun, and when its worker has written nothing for 20 minutes, again at 40 and 80 minutes of the same silence, so neither a finished nor a hung task sits for hours. The notice asks Claude to act; the pane stops nothing itself.
+**Stalls and waiting tasks.** The pane wakes the session that launched a task when the task needs it: once when it ended 3 minutes ago and still waits for review or a rerun, and when its worker has written nothing for 20 minutes, again at 40 and 80 minutes of the same silence, so neither a finished nor a hung task sits for hours. Stall notices ask Claude to act. They never stop a worker or prompt a rerun for an ended goal.
 
 ### How settings combine
 
-Your words in the conversation win over the config ("run this on deepseek", "make it high"), except for the limits the runner enforces. For one task, in order:
+Your words in the conversation win over the config ("run this on deepseek", "make it high"), subject to runner limits and the [auto safety rules](docs/safety.md#auto-mode). For one task, in order:
 
 | Step | Rule | Who |
 |---|---|---|
@@ -211,9 +213,37 @@ Your words in the conversation win over the config ("run this on deepseek", "mak
 
 Example, with the config above: a `low` task in `~/workspace/work-app` matches the first `routing` entry (`codex-work`, `codex`, `deepseek`); `only` keeps all three; `low` moves `deepseek` to the front. It starts on `deepseek` when that has a free slot, otherwise on the first Codex worker with one; on `codex-work` that means `-m gpt-6-astra` from its own `args` plus `low`'s reasoning effort. Its prompt carries the global `preamble` and the entry's pull-request line.
 
+## Auto mode
+
+After [setup](#quick-start), give Claude a goal and any limits in your own words:
+
+> /muster-auto Fix the failing parser tests and verify the full suite. Stay in the parser and its tests. Stop after two hours or 12 new tasks.
+
+You can also start with `muster auto: <goal>`. Only a user can start auto. Claude writes a goal card with your original request, objective, numbered acceptance checks, scope and base branch, forbidden actions, limits and assumptions. It shows the resolved local deadline and starts without waiting for confirmation.
+
+| Command | What happens |
+|---|---|
+| `/muster-auto <goal>` | Start one goal in this session. An active goal must end before another can start. |
+| `/muster-auto` or `/muster-auto status` | Open the pane and show status. You can also ask a question or steer the work without canceling it. |
+| `/muster-auto off`, `/muster-auto stop` or "stop auto" | Stop the goal and cancel its queued and running tasks, even mid-turn. Ordinary muster stays on. |
+
+Compaction and `claude --resume` keep the goal and deadline. A new session, `--fork-session` or `/clear` starts without it. Each activation gets a fresh `goal_id`. Ended goals stay ended.
+
+**Limits** apply per goal. Give them in the request. Claude passes them to `muster.py auto start`.
+
+- **8 hours** by default (`--hours` or an absolute `--until`). The deadline also covers retries, queued work and checks.
+- **60 new tasks** (`--max-tasks`) and at most **3 times that many starts** including retries (180 by default). A start counts when a worker takes the task. Canceling later does not refund it. A recheck uses no slot.
+- **Worker tokens recorded** (`--budget-tokens`, optional). This checks input plus output across all attempts before starting another worker. Usage arrives at exit, so concurrent workers can overshoot. Missing or corrupt finished usage blocks budgeted starts. Unpriced tokens count. Main Claude turns and subagents are excluded. There is no dollar budget.
+
+Claude logs engineering decisions in `decisions.jsonl` with reasons, alternatives and risks. Only requests for your authorization go to **To decide**. The closing summary gives the outcome, evidence for each item, local merges, decisions, worker usage and anything left for you. See [the loop](docs/how-it-works.md#auto-goal-loop) and [safety rules](docs/safety.md#auto-mode) before leaving it unattended.
+
 ## The pane
 
-The pane opens by itself when a prompt starts with `muster:` or `/muster`. `/muster-panel` opens it and gives it the keyboard. While tasks run or wait for review, a one-line band above the prompt counts them across runs, most urgent first, behind a progress bar that fills only with accepted work. A rerun launched with `--retry-of <task-dir>` is the same piece of work as the attempt it names, even under another id or in another run, and its newest attempt decides, as with a CI retry; older tasks fall back to `x`, `x-r2`, `x-r3` inside one run. Canceled work leaves the total. At the very top, **Quota** shows each worker's remaining quota as a bar, with its tightest window and when it resets (metered workers show `metered`, or `metered · <amount> left` when `balanceKeyFile` is set); it updates every 5 minutes and on `r`. Below it a line sums the session: runs, tasks, tokens, cache hits and cost, its worktrees (merged, unmerged, dirty, cleaned, disk used), and one row per worker, even a lone one, with its share of tokens as a bar, its output speed and its cache hits. Names, bars and percentages line up with the Quota rows. A task's own percentage comes only from a `Progress: 12/40` or `Progress: 45%` line its worker prints; words after the numbers (`Progress: 4/5 run the iOS tests`) say what it does now, and show in place of the worker's last note. Running tasks also show their live per-call context usage (`ctx 290k / 828k (35%)`, colored at 60% and 80% when the window is known), and finished tasks append their peak context to the token line.
+The pane opens for `muster:`, `/muster`, `muster auto:` and `/muster-auto`. `/muster-panel` opens it and gives it the keyboard. While tasks run or wait for review, a one-line band above the prompt counts them across runs, most urgent first, behind a progress bar that fills only with accepted work. A rerun launched with `--retry-of <task-dir>` is the same piece of work as the attempt it names, even under another id or in another run, and its newest attempt decides, as with a CI retry; older tasks fall back to `x`, `x-r2`, `x-r3` inside one run. Canceled work leaves the total. **Quota** shows each worker's remaining quota as a bar, with its tightest window and when it resets (metered workers show `metered`, or `metered · <amount> left` when `balanceKeyFile` is set); it updates every 5 minutes and on `r`. Below it a line sums the session: runs, tasks, tokens, cache hits and cost, its worktrees (merged, unmerged, dirty, cleaned, disk used), and one row per worker, even a lone one, with its share of tokens as a bar, its output speed and its cache hits. Names, bars and percentages line up with the Quota rows. A task's own percentage comes only from a `Progress: 12/40` or `Progress: 45%` line its worker prints; words after the numbers (`Progress: 4/5 run the iOS tests`) say what it does now, and show in place of the worker's last note. Running tasks also show their live per-call context usage (`ctx 290k / 828k (35%)`, colored at 60% and 80% when the window is known), and finished tasks append their peak context to the token line.
+
+**In auto**, the band starts with `∞ auto` before `⇉ muster`, even with no open runs. Before the first task it can read `∞ auto · 0/60 · 7h58m left`. The prefix disappears at the end. Above Quota, **∞ Auto mode** shows the title, elapsed time, acceptance count when known, time left and local deadline, new tasks, attempts, worker tokens recorded and cost, decisions and last cycle. It flags repeated blockers and cycles without progress. Time warns below 20% left and task, attempt and token counts warn at 80% used. `≥` marks partial totals and `unknown` unreadable usage.
+
+The header reads **Pursuing** for queued or running work, **Waiting** for a verified wait or **Idle** when neither applies. When the goal ends, elapsed time freezes and the outcome replaces time left: **Goal met**, **Needs you**, **Time reached**, **Task limit reached**, **Budget reached** or **Stopped**. `/muster-panel` also includes status in its text output.
 
 Above the runs, **Claude agents** lists the subagents this Claude Code session spawned — the Agent tool's, including plugin agents such as `oh-my-claudecode:executor-high`. Running and waiting ones show with their status and, while they work, their latest tool call (`$ …`); finished ones fold into a count. The engine supplies the list (`$.agent.list()`), so they carry no worker, tokens or cost.
 
@@ -229,7 +259,9 @@ Above the runs, **Claude agents** lists the subagents this Claude Code session s
 
 Inside a run, tasks are grouped as Running, Queued, Failed, Needs fixes, Needs review, Canceled and Done; earlier attempts of reworked tasks fold under Retried. A task that changed nothing counts as a finished read-only review once `review.md` covers it, whatever its verdict. Done holds only reviewed work (and older tasks with no recorded diff); the `status` file still says `done` for the others, because the worker and its check succeeded. When a run has stopped working and tasks in it still wait for review or fixes, the session that dispatched it is sent back once per task at the end of its turn; a closed session is not reopened.
 
-At the top, **To decide** lists what only you can settle, in your language: a question Claude wrote into the task's `decision.md`, with what each option leads to and which it recommends. Picking an option sends it to Claude as your answer; **Other…** only fills the prompt box for your own. Reviewed work is not listed: Claude merges an approved task's `muster/*` branch into the branch it started from on its own, resolving conflicts itself, and records `Merged:` in `review.md`. The band shows `⚖️ N to decide` while anything waits there, even after its run has finished.
+**To decide** lists what only you can settle, in your language: a question Claude wrote into the task's `decision.md`, with what each option leads to and which it recommends. Picking an option sends it to Claude as your answer; **Other…** only fills the prompt box for your own. Reviewed work is not listed. In interactive mode Claude merges an approved task's `muster/*` branch into the branch it started from on its own, resolving conflicts itself, and records `Merged:` in `review.md`. The band shows `⚖️ N to decide` while anything waits there, even after its run has finished.
+
+Below To decide, **∞ Auto decisions · N** folds with the runs (`e` and `c`). Each entry shows the time, run and task if any, choice and a one-line reason. The closing summary appears underneath.
 
 Finished runs fold to one line with their totals; a run with work left to review or fix stays open. A toast tells you when a task ends. Each worker keeps one color everywhere, and each task names the model it ran on (with its reasoning effort for Codex).
 
@@ -239,7 +271,7 @@ Finished runs fold to one line with their totals; a run with work left to review
 
 ## Tokens and cost
 
-- **Metered workers** (an API key, DeepSeek) show billed dollars in green, marked `peak` when they started in DeepSeek's peak hours (weekdays 01:00–04:00 and 06:00–10:00 UTC, double price). The skill warns before sending a large, non-urgent batch into peak hours.
+- **Metered workers** (an API key, DeepSeek) show billed dollars in green, marked `peak` when they started in DeepSeek's peak hours (weekdays 01:00–04:00 and 06:00–10:00 UTC, double price). The skill warns before a large, non-urgent peak batch. In auto it prefers off-peak or subscription workers when time allows and logs the choice.
 - **Subscription workers** (Codex on a ChatGPT login) show `≈$`: what the same tokens would cost on the API. You are not billed per token.
 - **Codex is priced per request**, so requests past the long-context threshold use the long-context rate.
 - **Prices** live in [`prices.json`](prices.json) with their source and date. Override any model in `~/.muster/prices.json`. `python3 scripts/update_prices.py [model …]` refreshes them from LiteLLM's community price list, the one ccusage uses, and adds the models you name.
@@ -250,9 +282,13 @@ The full decision chain is drawn in [docs/how-it-works.md](docs/how-it-works.md#
 
 `python3 <plugin>/skills/muster/muster.py stats` reports, per tier, worker and model, how much work was accepted, how often it passed first time, how many attempts and minutes it took, and what each accepted piece cost. History is kept in a SQLite ledger at `~/.muster/ledger.db`, so stats outlive deleted runs; `/muster-stats` shows the same data in a pane. Options, how work is counted and every column: **[docs/stats.md](docs/stats.md)**.
 
+If the window includes auto goals, `stats` appends an [Auto summary](docs/stats.md#auto-goals) and `/muster-stats` shows it in Overview. Compare goals met per ended goal (including stopped goals), wall time, new tasks, retries, completed and open work, task success, first pass, decisions and worker usage. A goal counts in full on its start date. Later manual fixes leave its end snapshot unchanged.
+
 ## How it works
 
 Claude runs the `muster` skill, which calls `muster.py` once per task in the background. `muster.py` checks the fences and caps, starts the worker, writes everything under `runsDir`, and prices the usage when the worker exits. The pane reads those files every 5 seconds, and asks the engine for the session's own subagents on the same poll.
+
+In auto, Claude checks authority and limits, handles finished work, then verifies the numbered items on the integrated branch before dispatching any gaps. It rechecks evidence after merges. A live wait needs a reason and a wake source. Three failed rounds leave that piece open, two outside failures in a row stop that approach and three cycles without progress trigger a blocker audit. Completion requires current evidence for the whole goal.
 
 Architecture, a run's sequence, a task's states and what each pane row reads are drawn in **[docs/how-it-works.md](docs/how-it-works.md)**. Why it is built this way is in **[docs/design.md](docs/design.md)**; **[docs/](docs/README.md)** indexes all of it.
 
@@ -262,13 +298,16 @@ Architecture, a run's sequence, a task's states and what each pane row reads are
 | What | Where | Size, roughly |
 |---|---|---|
 | Runs: prompts, status, logs, results, usage, `changes.diff`, `check.txt`, `review.md` | `runsDir` (`~/.muster/runs`) | 1–3 MB per run; `log.txt` is the bulk |
-| Stats ledger (settled work and legacy counts) | `ledger` (`~/.muster/ledger.db`) | a few KB per hundred tasks |
+| Auto card, state, decision log and closing summary | `<runsDir>/.auto-<session>/` holds `goal.md`, `state.json`, `decisions.jsonl`, `summary.md` and earlier goals in `history/<goal_id>/` | grows with decisions and goals |
+| Stats ledger (settled work, legacy counts and auto snapshots) | `ledger` (`~/.muster/ledger.db`) | a few KB per hundred tasks |
 | Event log (append-only runner decisions and lifecycle) | `events` (`~/.muster/events.jsonl`) | ~200 bytes per event |
 | Worker transcripts | each CLI's own folder (`codexHome/sessions`, the Claude profile's `projects`) | owned by those tools |
 | Worktree slot leases (task id and timestamp) | `<runsDir>/.slots/<slot-dir>` | a few bytes per slot; live for 30 minutes until a task dir takes over |
-| Worktrees for parallel writers | reusable slots `<repo>-muster-<n>` next to the repo (up to `slots`, default 3), plus one-off worktrees when all slots are busy; branch `muster/<task>` | bounded by `slots` (ignored build output stays across tasks) |
+| Worktrees for parallel writers and every auto writer | reusable slots `<repo>-muster-<n>` next to the repo (up to `slots`, default 3), plus one-off worktrees when all slots are busy; branch `muster/<task>` | bounded by `slots` (ignored build output stays across tasks) |
 
-`python3 <plugin>/skills/muster/muster.py clean [--days N]` updates the stats ledger first, then lists what could go without deleting anything: logs and work files of 1 MB and up that the pane does not read, in runs untouched for N days (default 14; a failed task keeps `log.txt` and `stream.jsonl`), reusable slot worktrees (with their build output size and state: `free`, `busy`, `dirty` or `unmerged`), non-slot task worktrees (with their build output size) and `muster/*` branches, each marked merged or not (rebased and cherry-picked work counts as merged) and with uncommitted changes counted, next to the command that would remove it. Passing `--apply` deletes those run files, keeping every run folder and what the pane shows (`status`, `meta`, `prompt.md`, `result.md`, `usage`, `review.md`, `decision.md`, `changes.diff`, `check.txt` and small files), drops `thinking_tokens` progress lines from any kept `stream.jsonl` (`claude` workers' `stream.jsonl` also drops them after the worker exits), and (optionally limited by `--only <worktree>`, which trims no runs) removes only merged, clean non-slot task worktrees — deleting ignored files (build output, local config such as .env) with the worktree, while keeping active queued or running tasks' worktrees — and merged `muster/*` branches not checked out anywhere; slot worktrees (`<repo>-muster-<n>`) are never removed and are listed with their build output size and state. The `muster` skill runs `clean --apply --only <worktree>` after merging a non-slot worktree. Run folders, slot worktrees, unmerged or dirty worktrees, the main checkout and non-`muster/*` branches stay manual.
+Auto tasks record `goal_id` in `meta`. The ledger's `pieces` schema goes from 2 to 3 with that field (null for manual work and older rows). `auto_goals` (schema 1) holds ids, times, status and numbers only. Goal and decision text, acceptance items, free-text reasons, prompts, diffs and check output stay out of the ledger. `clean` leaves `.auto-*` alone.
+
+`python3 <plugin>/skills/muster/muster.py clean [--days N]` updates the stats ledger first, then lists what could go without deleting anything: logs and work files of 1 MB and up that the pane does not read, in runs untouched for N days (default 14; a failed task keeps `log.txt` and `stream.jsonl`), reusable slot worktrees (with their build output size and state: `free`, `busy`, `dirty` or `unmerged`), non-slot task worktrees (with their build output size) and `muster/*` branches, each marked merged or not (rebased and cherry-picked work counts as merged) and with uncommitted changes counted, next to the command that would remove it. Passing `--apply` deletes those run files, keeping every run folder and what the pane shows (`status`, `meta`, `prompt.md`, `result.md`, `usage`, `review.md`, `decision.md`, `changes.diff`, `check.txt` and small files), drops `thinking_tokens` progress lines from any kept `stream.jsonl` (`claude` workers' `stream.jsonl` also drops them after the worker exits), and (optionally limited by `--only <worktree>`, which trims no runs) removes only merged, clean non-slot task worktrees — deleting ignored files (build output, local config such as .env) with the worktree, while keeping active queued or running tasks' worktrees — and merged `muster/*` branches not checked out anywhere; slot worktrees (`<repo>-muster-<n>`) are never removed and are listed with their build output size and state. In interactive mode the `muster` skill runs `clean --apply --only <worktree>` after merging a non-slot worktree. Run folders, slot worktrees, unmerged or dirty worktrees, the main checkout and non-`muster/*` branches stay manual.
 
 </details>
 
@@ -277,13 +316,15 @@ Architecture, a run's sequence, a task's states and what each pane row reads are
 > [!WARNING]
 > Workers and done checks run with approvals and sandboxing off (`codex` with `--dangerously-bypass-approvals-and-sandbox`, `agy` with `--dangerously-skip-permissions`, `claude` workers with the flags you configure). The folder you give a worker is only where it starts: it runs as your user, with your files, environment and network. Use Muster in repos you trust, keep secrets out of prompts, and check what was merged before you push.
 
-- **Merges on its own, pushes only when asked.** Claude merges each approved task's `muster/*` branch into the local branch it came from without asking: it commits the worker's leftovers, stashes your uncommitted edits around the merge if git needs it, and resolves conflicts itself. A lone writer may work in your main checkout directly. Not pushing, force-pushing or opening pull requests is a rule Claude follows, not something the runner enforces; use branch protection for a hard gate.
-- **Workers outlive the session.** A launched task keeps running after you quit Claude Code; `muster.py cancel <task-dir>` stops it and every process it started.
+- **Interactive merges.** Claude merges each approved task's `muster/*` branch into the local branch it came from without asking: it commits the worker's leftovers, stashes your uncommitted edits around the merge if git needs it, and resolves conflicts itself. A lone writer may work in your main checkout directly. Not pushing, force-pushing or opening pull requests is a rule Claude follows, not something the runner enforces; use branch protection for a hard gate.
+- **Auto merges locally.** Every writer uses a worktree. Claude merges approved changes into `muster/auto-<goal_id>` from the starting HEAD for you to review, or a base named in the card when the checkout is clean. It never stashes or resolves your edits. Auto forbids pushes, force-pushes, creating or editing pull requests, deploying, publishing, changing remote resources and editing outside scope. New dependencies require your explicit permission in the goal. These are skill rules. Worker permissions stay the same.
+- **Auto can keep dispatching.** The skill uses `muster.py auto` subcommands `start`, `status`, `cycle`, `decide` and `end`. The pane can submit a wake-up prompt after an idle answer, at most twice in a row without accepted work or a new start. The runner checks `run --goal-id` and returns `MUSTER_AUTO_REFUSED` for limit violations. The token threshold gates starts and can be exceeded.
+- **Workers can outlive the session.** Quitting alone can leave detached work running. `muster.py cancel <task-dir>` stops a task and its child processes. Turning auto off, pressing Stop, aborting or ending the goal cancels its queued and running tasks. The deadline also stops live workers and checks.
 - **Diffs without touching your work.** `changes.diff` comes from a throwaway copy of the index; your index, branches and files are untouched. It does write unreferenced objects into `.git` (removed by `git gc` after about two weeks; Git LFS copies need `git lfs prune`).
-- **Deletes are narrow, not zero.** `muster.py clean` only lists. `clean --apply`, which Claude also runs on a worktree right after merging it, removes large unread run files, merged clean task worktrees (with their ignored files, such as build output or a local `.env`) and merged `muster/*` branches. Reusing a slot worktree runs `git clean -fd` there. Run folders, unmerged or dirty work, other branches and the main checkout are never removed.
+- **Deletes are narrow, not zero.** `muster.py clean` only lists. `clean --apply`, which Claude can run on a single worktree after merging it, removes large unread run files, merged clean task worktrees (with their ignored files, such as build output or a local `.env`) and merged `muster/*` branches. Auto forbids global cleanup and branch deletion. It may remove only its own merged, clean non-slot worktrees after checking ignored files for loss. Reusing a slot worktree runs `git clean -fd` there. Run folders, unmerged or dirty work, other branches and the main checkout are never removed.
 - **Network.** Workers send prompts and whatever they read to their model providers. Muster itself reads Codex quota with a GET to `chatgpt.com` using that account's token, runs `agy usage`, reads a DeepSeek worker's balance with a read-only GET to `api.deepseek.com/user/balance` using the key in `balanceKeyFile` (when set, on the same schedule as the Codex quota check), and the first `muster:` or `/muster` of a session checks GitHub for a newer release.
 - **Local readers.** An `agy` worker gets its prompt as a command-line argument, visible in the process list. Run folders, logs and `~/.muster` use your umask, so on a shared machine `chmod 700` them.
-- **What is kept.** Run folders keep each prompt, diff and review until you delete them. `~/.muster/events.jsonl` records task events and, on failure, one error line from the worker or check output with known secret patterns masked; it is never trimmed.
+- **What is kept.** The goal card (including your request), state, decisions and summary stay in `.auto-<session>/`. In `~/.muster/ledger.db`, `auto_goals` keeps numeric snapshots and `pieces` records `goal_id`. Run folders keep each prompt, diff and review until you delete them. `~/.muster/events.jsonl` records task events and, on failure, one error line from the worker or check output with known secret patterns masked; it is never trimmed.
 
 Every command's exact reads, writes and deletes: **[docs/safety.md](docs/safety.md)**.
 
@@ -306,14 +347,14 @@ Yes. Configure only `claude` workers (Claude Code on another backend, or any CLI
 <details>
 <summary><b>Why is a task "failed: refused"?</b></summary>
 
-The runner stopped it before it started: exit 3 means a worker it was given is fenced away from that repo (`only`) or not in the `routing` entry matching it; `status` names which. A worker at its parallel cap (`caps`) does not refuse; the task shows `queued` until a slot frees.
+Exit 3 with `MUSTER_AUTO_REFUSED` means the goal id or state disallows the launch or a limit was reached. Check `/muster-auto status`. Claude reports the refusal without retrying. Otherwise exit 3 means a worker it was given is fenced away from that repo (`only`) or not in the `routing` entry matching it; `status` names which. A worker at its parallel cap (`caps`) does not refuse; the task shows `queued` until a slot frees.
 
 </details>
 
 <details>
 <summary><b>A task shows "canceled", "failed: lost" or "failed: interrupted".</b></summary>
 
-`canceled`: Claude stopped it on purpose with `muster.py cancel` (superseded, no longer needed), or a task it runs `--after` failed; not counted as a failure. `interrupted`: the runner was told to stop (SIGTERM, SIGHUP, Ctrl-C); it stopped the worker and recorded that. `lost`: the runner process is gone without writing a final status (killed with SIGKILL, a crash, a reboot), so the pane marks it instead of showing a `running` that never ends. Read the task's `log.txt` or `stream.jsonl` for what the worker got done. Editing `muster.py` while tasks run is safe: Python reads the whole file at start.
+`canceled`: Claude stopped it on purpose with `muster.py cancel` (superseded, no longer needed), a task it runs `--after` failed, or its auto goal ended or reached its deadline. Cancellations do not count as failures. `interrupted`: the runner was told to stop (SIGTERM, SIGHUP, Ctrl-C); it stopped the worker and recorded that. `lost`: the runner process is gone without writing a final status (killed with SIGKILL, a crash, a reboot), so the pane marks it instead of showing a `running` that never ends. Read the task's `log.txt` or `stream.jsonl` for what the worker got done. Editing `muster.py` while tasks run is safe: Python reads the whole file at start.
 
 </details>
 
@@ -337,7 +378,7 @@ Runs are tied to the session id that started them. `claude --resume` keeps the i
 - `≈$` is an estimate of API cost, not what a subscription charges.
 - While a `claude` worker is thinking, its `↻` note stays on the previous line.
 - A Claude agent's latest tool call is kept in memory: a plugin reload forgets it until that agent calls another tool.
-- The pane shows the last 30 runs of the current session.
+- The pane lists all runs of the current session, with no run-count limit.
 - `changes.diff` cannot tell who made a change: edits you make by hand in the same repo while a worker runs land in its diff (other muster tasks are named in `shared_with`). A large untracked, un-ignored folder makes the snapshot slow.
 
 ## Contributing
