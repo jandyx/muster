@@ -2229,3 +2229,14 @@ test('a missing, corrupt or unknown goal never shows Auto and reports each broke
   expect(toasts.filter(t => t.includes('goal.md'))).toHaveLength(1)
   await ui.unmount()
 })
+
+test('folders named like `.pagecache` or `_ghidra` inside a run are not tasks', async ($, on) => {
+  const files = tree('/h/.muster/runs', { '20261105-1000-live': { A: task('running', 'pid=0\n') } })
+  files['/h/.muster/runs/20261105-1000-live/_ghidra/notes.md'] = 'x'
+  files['/h/.muster/runs/20261105-1000-live/.pagecache/meta'] = 'session=S1\n'
+  await mountWith($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /task A/ }))?.text).toMatch(/… task A/)
+  expect(await ui.find({ type: 'Text', text: /pagecache|_ghidra/ })).toBeUndefined()
+  await ui.unmount()
+})

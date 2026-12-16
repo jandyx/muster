@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, PromptOrigin, Register } from 'claude-code'
+import type { CommandSpec, EngineInterface, PromptOrigin, Register } from 'claude-code'
 
 import type { Agent, AutoDecision, AutoGoal, AutoState, Decision, Run, StatsState, StatsTable, StatsView, Task, TaskCtx, Usage, WorkerBalance, WorkerQuota, WorkerWindow, Worktree, Disk } from '../types'
 
@@ -755,9 +755,13 @@ export const register: Register = on => {
   const remindable = (t: Task, id: string) => !t.autoRefused && (!t.goalId || t.goalId === id)
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'muster-panel', description: 'Open the Muster pane' })
-    await $.command.register({ name: 'muster-auto', description: 'Start, inspect or stop a Muster Auto goal', argumentHint: '<goal> | status | off', immediate: true })
-    await $.command.register({ name: 'muster-stats', description: 'Open Muster stats' })
+    // A refused registration must not end this hook here: the poller and the pane hooks below would never be set up.
+    const commands: CommandSpec[] = [
+      { name: 'muster-panel', description: 'Open the Muster pane' },
+      { name: 'muster-auto', description: 'Start, inspect or stop a Muster Auto goal', argumentHint: '<goal> | status | off', immediate: true },
+      { name: 'muster-stats', description: 'Open Muster stats' },
+    ]
+    for (const command of commands) await $.command.register(command).catch(() => {})
     const home = (await $.env.get('HOME')) ?? ''
     // runsDir comes from ~/.muster/config.json (MUSTER_CONFIG overrides the path); default ~/.muster/runs.
     const expand = (p: string) => p.replace(/^~(?=\/|$)/, home)
@@ -834,7 +838,8 @@ export const register: Register = on => {
     }
 
     const loadTasks = async (name: string): Promise<Task[]> => {
-      const dirs = (await $.fs.list(`${root}/${name}`)).filter(d => d.kind === 'dir').map(d => d.name).sort()
+      // Task ids never start with a dot or underscore: folders like `.pagecache` are not tasks.
+      const dirs = (await $.fs.list(`${root}/${name}`)).filter(d => d.kind === 'dir' && !/^[._]/.test(d.name)).map(d => d.name).sort()
       const tasks = await Promise.all(
         dirs.map(async (id): Promise<Task | null> => {
           const dir = `${root}/${name}/${id}`
@@ -977,7 +982,7 @@ export const register: Register = on => {
     // A task's session never changes: each task dir's meta is read once and kept.
     const sessionOf = new Map<string, string>()
     const runSessions = async (name: string) => {
-      const dirs = (await $.fs.list(`${root}/${name}`).catch(() => [])).filter(d => d.kind === 'dir')
+      const dirs = (await $.fs.list(`${root}/${name}`).catch(() => [])).filter(d => d.kind === 'dir' && !/^[._]/.test(d.name))
       const out = new Set<string>()
       for (const d of dirs) {
         const key = `${name}/${d.name}`
@@ -1111,7 +1116,7 @@ export const register: Register = on => {
       const unseen = active.filter(r => !opened.has(r.name))
       if (unseen.length) {
         for (const r of unseen) opened.add(r.name)
-        void $.ui.open({ id: PANE, title: TITLE })
+        void $.ui.open({ id: PANE, title: TITLE }).catch(() => {})
       }
     }
     const nudge = async (runs: Run[], goal: string) => {
@@ -1150,7 +1155,9 @@ export const register: Register = on => {
         if (r.drop !== undefined) $.ui.toast(`Muster reminder dropped: ${r.drop}`)
       }, error => $.ui.toast(`Muster reminder failed: ${error}`))
     }
-    refreshRuns = poll
+    // No caller may see a rejected poll: an unhandled rejection from the 5s timer counts the plugin as runaway and the
+    // engine unloads its module (commands and pane) for the rest of the session.
+    refreshRuns = () => poll().catch(() => {})
     stopAuto = async (reason, explicit, goal) => {
       try {
         const session = await $.session.id()
@@ -1173,12 +1180,12 @@ export const register: Register = on => {
 
     // The band above the prompt replaced the status line; clear what an older version pinned.
     $.ui.status(undefined)
-    $.clock.every(POLL_MS, () => void poll())
+    $.clock.every(POLL_MS, () => void poll().catch(() => {}))
     $.clock.every(WORKTREES_MS, () => void checkWorktrees())
     $.clock.every(WORKERS_MS, () => {
       if (workersActive) void checkWorkers(false)
     })
-    void poll()
+    void poll().catch(() => {})
 
     return next(e)
   })
@@ -1318,7 +1325,7 @@ export const register: Register = on => {
       blocks.push(continueAuto(auto.state))
     }
     return blocks.length ? { ...result, block: blocks.join('\n\n') } : result
-  })
+  }).catch(($, e, next) => next(e))
 
   // Compaction can drop the user's "use muster" from the conversation; this session's tasks on disk still carry it.
   // `<runsDir>/.off-<session>`, written when the user turns muster off, keeps it from coming back.
@@ -1342,7 +1349,7 @@ export const register: Register = on => {
       ? `Re-read ${auto.path} and follow the muster skill's Auto rules. ${continueAuto(auto.state)}`
       : revokedContext)
     return { ...result, additionalContext: [...(result.additionalContext ?? []), ...texts] }
-  })
+  }).catch(($, e, next) => next(e))
 
   // Starting a batch ("/muster …", "muster: …") opens the pane too. Opened from the person's own prompt,
   // it is placed at any terminal width; without focus, so typing goes on in the prompt.
@@ -1367,7 +1374,7 @@ export const register: Register = on => {
     }
     if (e.turnId && turn?.id === e.turnId && userOrigin(e.origin)) turn.queued = true
     if (/^\s*(\/muster(?!-(?:stats|auto)(?:\s|$))(:muster)?\b|muster\s*:)/i.test(e.text ?? '')) {
-      void $.ui.open({ id: PANE, title: TITLE })
+      void $.ui.open({ id: PANE, title: TITLE }).catch(() => {})
       void refreshWorkers(false)
       // Say when a newer release is out, once per session on first use; never waits on or fails the prompt.
       if (!updateChecked) {
@@ -1388,7 +1395,7 @@ export const register: Register = on => {
       return next({ ...e, context: [...(e.context ?? []), revokedContext] })
     }
     return next(e)
-  })
+  }).catch(($, e, next) => next(e))
 
   // Remember each subagent's latest tool call for the pane; the main loop carries no agentId, so its calls stay
   // out. Best effort: bookkeeping must never stand in a tool call's way.
@@ -1402,7 +1409,7 @@ export const register: Register = on => {
       }
     }
     return next(e)
-  })
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'muster-stats' }, async $ => {
     await update($, statsAtom, () => ({ loading: true as const }))
@@ -1462,7 +1469,7 @@ export const register: Register = on => {
     const button = /^stats-(tab|range)-(\d+)$/.exec(e.element ?? '')
     if (button) await update($, statsAtom, selectStats(button[1] === 'tab' ? 'tab' : 'range', Number(button[2])))
     return next(e)
-  })
+  }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: 'muster-stats' }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
@@ -1575,6 +1582,9 @@ export const register: Register = on => {
       {tab === 0 ? overview() : tableRows()}
       <Text dimColor>{labels.pane_hint}</Text>
     </Box>
+  }).catch(($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box/>
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -2109,6 +2119,9 @@ export const register: Register = on => {
         ))}
       </Box>
     )
+  }).catch(($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box/>
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -2187,5 +2200,5 @@ export const register: Register = on => {
         ))}
       </Box>
     )
-  })
+  }).catch(($, e, next) => next(e))
 }
