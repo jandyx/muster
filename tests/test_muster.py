@@ -1159,6 +1159,68 @@ class CodexQuota(unittest.TestCase):
         self.rollout.write_text(self.event(100, self.until) + "\n" + self.event(100, 1))
         self.assertIsNone(M.codex_quota(str(self.home)))
 
+    def claude_stream(self, task_id, worker, five, seven, *, status="allowed", stamp=0, written="2026-12-01T10:00:00Z"):
+        task = self.root / "claude-run" / task_id
+        task.mkdir(parents=True, exist_ok=True)
+        (task / "meta").write_text(f"worker={worker}\ntype=claude\n")
+        windows = {"five_hour": {"utilization": five, "resetsAt": self.until, "status": status},
+                   "seven_day": {"utilization": seven, "resetsAt": self.until + 3600, "status": "allowed"}}
+        event = {"type": "rate_limit_event", "written_at": written, "rate_limit_info": {
+            "status": status, "resetsAt": self.until, "overageStatus": "rejected", "unifiedWindows": windows}}
+        (task / "stream.jsonl").write_text("\n".join([json.dumps({"type": "system", "subtype": "init"}),
+                                                      json.dumps(event), "{broken", json.dumps({"type": "result"})]))
+        if stamp:
+            os.utime(task / "stream.jsonl", (stamp, stamp))
+        return task
+
+    def test_claude_worker_quota_comes_from_its_newest_task_stream(self):
+        self.claude_stream("old", "c", 1.0, 1.0, status="rejected", stamp=1000)
+        self.claude_stream("new", "c", 0.34, 0.875, stamp=2000)
+        self.claude_stream("other", "d", 0.99, 0.99, stamp=3000)
+        written = M._parse_iso_utc("2026-12-01T10:00:00Z")
+        self.assertEqual(M.claude_stream_quota(str(self.root), "c"), {
+            "left_percent": 12.5, "used_percent": 87.5, "resets_at": self.until + 3600, "reached": False,
+            "plan": None, "observed": written, "source": "stream", "credits": False,
+            "windows": [{"label": "5h", "left_percent": 66, "resets_at": self.until},
+                        {"label": "7d", "left_percent": 12.5, "resets_at": self.until + 3600}]})
+        self.assertIsNone(M.claude_stream_quota(str(self.root), "nobody"))
+        # Without runs and name a claude worker still has no snapshot, as before.
+        self.assertEqual(M.worker_quota({"type": "claude"}, {}), (None, 0))
+
+    def test_claude_stream_with_elapsed_reset_or_no_event_is_ignored(self):
+        task = self.claude_stream("t", "c", 0.5, 0.5)
+        self.assertIsNotNone(M.claude_stream_quota(str(self.root), "c"))
+        self.assertIsNone(M.claude_stream_quota(str(self.root), "c", now_ts=self.until + 7200))
+        (task / "stream.jsonl").write_text(json.dumps({"type": "result"}))
+        self.assertIsNone(M.claude_stream_quota(str(self.root), "c"))
+
+    def test_rejected_claude_stream_marks_the_worker_out_and_dispatch_skips_it(self):
+        self.cfg["workers"]["a"] = {"type": "claude", "command": fake_cli(self.root, "claude-fail", "exit 9\n")}
+        self.claude_stream("t", "a", 1.0, 0.4, status="rejected")
+        result = Cli.run_cli(self.cfg, "workers")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.splitlines()[0].split("\t")[-1].startswith("OUT until "))
+        self.assertEqual(self.run_workers("a,b"), 0)
+        self.assertEqual((self.root / "invoked").read_text().strip(), self.cfg["workers"]["b"]["codexHome"])
+
+    def test_a_rejected_window_sets_the_reset_even_when_another_has_less_left(self):
+        task = self.claude_stream("t", "c", 0.9, 0.95)
+        event = json.loads((task / "stream.jsonl").read_text().splitlines()[1])
+        event["rate_limit_info"]["unifiedWindows"]["five_hour"]["status"] = "rejected"
+        (task / "stream.jsonl").write_text(json.dumps(event))
+        snap = M.claude_stream_quota(str(self.root), "c")
+        self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until))
+
+    def test_newer_claude_stream_heals_a_spent_quota_record(self):
+        self.cfg["workers"]["a"] = {"type": "claude", "command": "claude"}
+        self.claude_stream("t", "a", 0.1, 0.2, written="2026-12-01T10:00:00Z")
+        recorded = M._parse_iso_utc("2026-12-01T09:00:00Z")
+        self.quota.write_text(json.dumps({"a": {"until": self.until, "reason": "usage limit",
+                                                "recorded_at": recorded, "brief": False}}))
+        _, items = M.workers_view(self.cfg)
+        self.assertEqual((items[0]["left_percent"], items[0]["out_until"], items[0]["source"]), (80, 0, "stream"))
+        self.assertNotIn("a", json.loads(self.quota.read_text()))
+
     def test_quota_reads_only_the_tail_and_handles_missing_sessions(self):
         self.assertIsNone(M.codex_quota(str(self.root / "missing")))
         self.rollout.write_text(self.event(100, self.until) + "\n" + "x" * (512 * 1024))

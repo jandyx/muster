@@ -396,6 +396,99 @@ def codex_rollout_quota(home, now_ts=None):
     return snapshot if snapshot and snapshot["resets_at"] > current else None
 
 
+CLAUDE_WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
+
+
+def _claude_snapshot(info, observed):
+    spans = info.get("unifiedWindows") if isinstance(info, dict) else None
+    if not isinstance(spans, dict):
+        return None
+    windows = []
+    for key, w in spans.items():
+        if not (isinstance(w, dict) and type(w.get("utilization")) in (int, float)
+                and type(w.get("resetsAt")) in (int, float)):
+            continue
+        try:
+            datetime.datetime.fromtimestamp(w["resetsAt"])
+        except (ValueError, OverflowError, OSError):
+            continue
+        used = _clean_percent(w["utilization"] * 100)
+        windows.append({"label": CLAUDE_WINDOWS.get(key, key), "left_percent": _clean_percent(100 - used),
+                        "used_percent": used, "resets_at": w["resetsAt"], "rejected": w.get("status") == "rejected"})
+    if not windows:
+        return None
+    # A rejected window is the one that blocks, so its reset is when the worker is back.
+    window = next((w for w in windows if w["rejected"]), None) or _pick_bottleneck(windows)
+    overage = info.get("overageStatus") == "allowed"
+    rejected = info.get("status") == "rejected" or window["rejected"]
+    return {
+        "left_percent": window["left_percent"],
+        "used_percent": window["used_percent"],
+        "resets_at": window["resets_at"],
+        "reached": rejected or (window["left_percent"] <= 0 and not overage),
+        "plan": None,
+        "observed": observed,
+        "source": "stream",
+        "credits": overage,
+        "windows": [{"label": w["label"], "left_percent": w["left_percent"], "resets_at": w["resets_at"]}
+                    for w in windows],
+    }
+
+
+@functools.lru_cache(maxsize=64)
+def stream_quota(path, mtime_ns, size):
+    """The last rate_limit_event in a claude task's stream.jsonl, as a quota snapshot."""
+    limit = 512 * 1024
+    with open(path, "rb") as f:
+        f.seek(max(0, size - limit))
+        lines = f.read(limit).splitlines()
+    for line in reversed(lines):
+        if b'"rate_limit_event"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
+            continue
+        observed = _parse_iso_utc(event.get("written_at")) or mtime_ns / 1_000_000_000
+        snap = _claude_snapshot(event.get("rate_limit_info"), observed)
+        if snap:
+            return snap
+    return None
+
+
+_stream_worker = {}  # stream.jsonl path -> its task's worker, which never changes once written
+
+
+def _task_worker(stream_path):
+    if stream_path not in _stream_worker:
+        worker = read_meta(os.path.dirname(stream_path)).get("worker")
+        if not worker:
+            return None
+        _stream_worker[stream_path] = worker
+    return _stream_worker[stream_path]
+
+
+def claude_stream_quota(runs, name, now_ts=None):
+    """The quota a claude worker's newest task streamed; Claude Code reports it on every call, so no request is made."""
+    # shortcut: keyed by worker name, so two workers on one account each read only their own tasks; key by account if that matters.
+    streams = []
+    for path in glob.iglob(os.path.join(glob.escape(runs), "*", "*", "stream.jsonl")):
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        streams.append((stat.st_mtime_ns, stat.st_size, path))
+    newest = next((s for s in sorted(streams, reverse=True) if _task_worker(s[2]) == name), None)
+    try:
+        snapshot = stream_quota(newest[2], newest[0], newest[1]) if newest else None
+    except OSError:
+        return None
+    current = time.time() if now_ts is None else now_ts
+    return snapshot if snapshot and snapshot["resets_at"] > current else None
+
+
 def parse_codex_usage(body, now_ts=None):
     if not isinstance(body, dict):
         return None
@@ -1446,7 +1539,7 @@ def record_quota(runs, name, worker, line):
     if until is None or until <= now_ts:
         snapshot = None
         if not brief:
-            snapshot, _ = worker_quota(worker, {}, cache=quota_cache(runs), now_ts=now_ts)
+            snapshot, _ = worker_quota(worker, {}, cache=quota_cache(runs), now_ts=now_ts, runs=runs, name=name)
         if not brief and snapshot and snapshot.get("resets_at", 0) > now_ts:
             until = snapshot["resets_at"]
         else:
@@ -1465,14 +1558,15 @@ def _record_healed(record, snapshot):
     recorded_at = record.get("recorded_at", 0)
     if snapshot.get("source") == "live":
         return snapshot.get("observed", 0) > recorded_at
-    if snapshot.get("source") == "rollout" and recorded_at > 0:
+    if snapshot.get("source") in ("rollout", "stream") and recorded_at > 0:
         return snapshot.get("observed", 0) > recorded_at + 5
     return False
 
 
-def worker_quota(worker, record, *, cache=None, now_ts=None):
+def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=None):
     """(Quota snapshot or None, epoch until which the worker is out of quota or 0). Any worker type can carry a
-    record from a failed run; Codex and agy also supply live snapshots."""
+    record from a failed run; Codex and agy also supply live snapshots, and a claude worker the one its last task
+    streamed (needs `runs` and the worker's `name`)."""
     current = time.time() if now_ts is None else now_ts
     kind = worker.get("type")
     snapshot = None
@@ -1484,6 +1578,8 @@ def worker_quota(worker, record, *, cache=None, now_ts=None):
         cmd = expand(worker.get("command", "agy")) if worker.get("command") else shutil.which("agy")
         entry = (cache or {}).get("agy", {}).get(cmd) if cmd else None
         snapshot = agy_quota(worker, cache_entry=entry, now_ts=current)
+    elif kind == "claude" and runs and name:
+        snapshot = claude_stream_quota(runs, name, now_ts=current)
     until = record.get("until", 0) if record else 0
     if until > current and _record_healed(record, snapshot):
         until = 0
@@ -5347,7 +5443,7 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 healed = []
                 for n in names:
                     rec = records.get(n, {})
-                    snap, until = worker_quota(cfg["workers"][n], rec, cache=cache)
+                    snap, until = worker_quota(cfg["workers"][n], rec, cache=cache, runs=runs, name=n)
                     if rec and not until and _record_healed(rec, snap):
                         healed.append(n)
                     if until:
@@ -5633,7 +5729,7 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
     live_stamps = []
     for name, w in cfg["workers"].items():
         rec = records.get(name, {})
-        snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current)
+        snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current, runs=runs, name=name)
         balance, bal_observed = _balance_entry(w, cache)
         if snapshot and snapshot.get("source") == "live" and snapshot.get("observed"):
             live_stamps.append(snapshot["observed"])
