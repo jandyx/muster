@@ -872,7 +872,7 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
   await ui.unmount()
 })
 
-test('the Quota section renders metered worker balance and colors it by threshold', async ($, on) => {
+test('Quota labels providers and Go windows, and colors metered balances by threshold', async ($, on) => {
   const start = new Date('2026-11-05T11:32:00').getTime()
   const clock = mock.clock(on, { now: start })
   const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: task('done') } })
@@ -883,7 +883,25 @@ test('the Quota section renders metered worker balance and colors it by threshol
       {
         name: 'dsd', type: 'claude', billing: 'metered', left_percent: null, resets_at: 0,
         out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
-        balance: { available: true, currency: 'CNY', total: 103.2 },
+        balance_provider: 'deepseek', balance: { available: true, currency: 'CNY', total: 103.2 },
+      },
+      {
+        name: 'go', type: 'claude', billing: 'subscription', left_percent: 42, resets_at: start / 1000 + 7200,
+        out_until: 0, plan: 'OpenCode Go', source: 'live', credits: false, observed: start / 1000,
+        balance_provider: 'opencode-go', balance: null,
+        windows: [
+          { label: '5h', left_percent: 80, resets_at: start / 1000 + 3600 },
+          { label: '7d', left_percent: 42, resets_at: start / 1000 + 7200 },
+          { label: 'month', left_percent: 90, resets_at: start / 1000 + 10800 },
+        ],
+      },
+      {
+        name: 'go-out', type: 'claude', billing: 'subscription', balance_provider: 'opencode-go',
+        out_until: start / 1000 + 3600, left_percent: null, balance: null,
+      },
+      {
+        name: 'ds-error', type: 'claude', billing: 'metered', balance_provider: 'deepseek',
+        out_until: 0, left_percent: null, balance: null, error: 'HTTP Error 401: Unauthorized',
       },
       {
         name: 'dsd-low', type: 'claude', billing: 'metered', left_percent: null, resets_at: 0,
@@ -913,7 +931,10 @@ test('the Quota section renders metered worker balance and colors it by threshol
   })
   await clock.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /metered · ¥103\.20 left/ }))).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /OpenCode Go · 7d 42% left \(5h 80%, month 90%\) · resets/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /OpenCode Go · OUT until/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /DeepSeek · no quota data · HTTP Error 401/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /DeepSeek · metered · ¥103\.20 left/ }))).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /^¥103\.20$/ }))?.props.color).toBe('success')
   expect((await ui.find({ type: 'Text', text: /metered · \$4\.50 left/ }))).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /^\$4\.50$/ }))?.props.color).toBe('warning')

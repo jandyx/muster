@@ -10,17 +10,26 @@
       "codexHome": "~/.codex-homes/work",
       "args": ["-m", "gpt-6-astra"]
     },
+    "go": {
+      "type": "claude",
+      "command": "~/.local/bin/go-claude",
+      "args": ["--dangerously-skip-permissions"],
+      "billing": "subscription",
+      "balanceProvider": "opencode-go",
+      "balanceKeyFile": "~/.config/opencode-go/api-key"
+    },
     "deepseek": {
       "type": "claude",
       "command": "~/.local/bin/deepseek-claude",
       "args": ["--dangerously-skip-permissions"],
       "billing": "metered",
+      "balanceProvider": "deepseek",
       "balanceKeyFile": "~/.config/deepseek/api-key"
     }
   },
   "routing": [
     { "match": "~/workspace/work-*", "workers": ["codex-work", "codex", "deepseek"] },
-    { "match": "*", "workers": ["codex", "deepseek"] }
+    { "match": "*", "workers": ["codex", "go", "deepseek"] }
   ],
   "only": {
     "codex-work": ["~/workspace/work-*"]

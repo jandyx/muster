@@ -19,7 +19,7 @@ const worktreesAtom = atom({ plugin: 'muster', key: 'worktrees' } as const, null
 // Worktrees are checked this often, and whenever another task of the session finishes.
 const WORKTREES_MS = 10 * 60_000
 // Configured workers and their remaining quota from `muster.py workers --json` (5m cache, matching OpenUsage).
-const workersAtom = atom({ plugin: 'muster', key: 'workers' } as const, null as { checkedMs: number; refreshing?: boolean; items: WorkerQuota[] } | null, { shape: 'workers-2' })
+const workersAtom = atom({ plugin: 'muster', key: 'workers' } as const, null as { checkedMs: number; refreshing?: boolean; items: WorkerQuota[] } | null, { shape: 'workers-3' })
 const WORKERS_MS = 5 * 60_000
 const WORKERS_MIN_REFRESH_MS = 15_000
 const QUOTA_BAR = 10
@@ -1651,6 +1651,8 @@ export const register: Register = on => {
           </Button>
           {!isWorkersFolded &&
             workers.items.map(w => {
+              const go = w.balance_provider === 'opencode-go'
+              const provider = go ? 'OpenCode Go · ' : w.balance_provider === 'deepseek' ? 'DeepSeek · ' : ''
               const isOut = w.out_until * 1000 > now
               if (isOut) {
                 return (
@@ -1660,6 +1662,7 @@ export const register: Register = on => {
                     {'  '}
                     <Text dimColor>{'─'.repeat(QUOTA_BAR)}</Text>
                     {'  '}
+                    {provider}
                     <Text color="error">OUT until {fmtShortDate(w.out_until)}</Text>
                   </Text>
                 )
@@ -1667,7 +1670,7 @@ export const register: Register = on => {
               if (w.left_percent !== null) {
                 const barColor = w.left_percent <= 0 && !w.credits ? 'error' : w.left_percent <= LOW_QUOTA ? 'warning' : 'success'
                 const bar = quotaBarParts(w.left_percent)
-                const main = w.windows.length > 1 ? bottleneckWindow(w.windows) : null
+                const main = bottleneckWindow(w.windows)
                 const others = main ? w.windows.filter(win => win !== main && win.label) : []
                 const extra = others.length > 0 ? ` (${others.map(win => `${win.label} ${win.left_percent}%`).join(', ')})` : ''
                 const creditNote = w.left_percent <= 0 && w.credits ? ' (credits)' : ''
@@ -1680,7 +1683,9 @@ export const register: Register = on => {
                     {bar.fill && <Text color={barColor}>{bar.fill}</Text>}
                     {bar.rest && <Text dimColor>{bar.rest}</Text>}
                     {'  '}
-                    <Text color={barColor}>{String(w.left_percent).padStart(3)}% left</Text>
+                    {provider}
+                    {go && main && `${main.label} `}
+                    <Text color={barColor}>{go ? w.left_percent : String(w.left_percent).padStart(3)}% left</Text>
                     {extra}
                     {creditNote}
                     {reset}
@@ -1693,7 +1698,7 @@ export const register: Register = on => {
                     {'  '}
                     <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
                     {'  '}
-                    metered · <Text color={balanceColor(w.balance)}>{fmtBalance(w.balance)}</Text> left
+                    {provider}metered · <Text color={balanceColor(w.balance)}>{fmtBalance(w.balance)}</Text> left
                   </Text>
                 )
               }
@@ -1703,7 +1708,8 @@ export const register: Register = on => {
                   {'  '}
                   <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
                   {'  '}
-                  {w.billing === 'metered' ? 'metered' : <Text color={w.error ? 'warning' : undefined}>{note}</Text>}
+                  {provider}
+                  {w.billing === 'metered' && !provider ? 'metered' : <Text color={w.error ? 'warning' : undefined}>{note}</Text>}
                 </Text>
               )
             })}
