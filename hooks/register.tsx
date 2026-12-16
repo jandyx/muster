@@ -1687,12 +1687,13 @@ export const register: Register = on => {
                   </Text>
                 )
               }
+              const note = w.error ? `no quota data · ${w.error}` : 'no quota data'
               return (
                 <Text dimColor>
                   {'  '}
                   <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
                   {'  '}
-                  {w.billing === 'metered' ? 'metered' : '-'}
+                  {w.billing === 'metered' ? 'metered' : <Text color={w.error ? 'warning' : undefined}>{note}</Text>}
                 </Text>
               )
             })}

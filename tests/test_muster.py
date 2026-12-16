@@ -1444,6 +1444,21 @@ class CodexQuota(unittest.TestCase):
         M.workers(self.cfg, refresh=True, now_ts=t0 + 671, codex_fetcher=fake_fetch)
         self.assertEqual(len(calls), 5)
 
+    def test_workers_json_surfaces_quota_error_when_no_snapshot(self):
+        import urllib.error
+        (self.home / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt", "tokens": {"access_token": "tok", "account_id": "acc"}}))
+        t0 = time.time()
+
+        def failing(home):
+            raise urllib.error.HTTPError(M.CODEX_USAGE_URL, 401, "Unauthorized", {}, None)
+
+        view = json.loads(M.workers(self.cfg, as_json=True, now_ts=t0, codex_fetcher=failing))
+        by_name = {w["name"]: w for w in view["workers"]}
+        self.assertIsNone(by_name["a"]["left_percent"])
+        self.assertEqual(by_name["a"]["error"], "HTTP Error 401: Unauthorized")
+        self.assertIsNone(by_name["b"]["error"])  # no auth token: not probed, still no data
+
     def test_fetch_deepseek_balance_parses_currencies_and_rejects_malformed(self):
         import urllib.error
         key_file = self.root / "deepseek.key"

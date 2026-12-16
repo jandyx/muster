@@ -822,6 +822,11 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
         out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
         balance: null,
       },
+      {
+        name: 'cxd-b', type: 'codex', billing: 'subscription', left_percent: null, resets_at: 0,
+        out_until: 0, plan: null, source: null, credits: false, observed: 0, windows: [],
+        balance: null, error: 'HTTP Error 401: Unauthorized',
+      },
     ],
   })
   let pct = 77
@@ -839,6 +844,7 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
   expect((await ui.find({ type: 'Text', text: /77% left \(5h 94%\)/ }))).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /OUT until / }))).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /metered/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /no quota data · HTTP Error 401: Unauthorized/ }))).toBeDefined()
   // Manual refresh runs with --refresh; a rapid second press inside the 15s cooldown is ignored.
   pct = 75
   await ui.press({ key: 'refresh-quota' })

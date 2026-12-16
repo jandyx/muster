@@ -130,6 +130,7 @@ export type WorkerQuota = {
   observed: number
   windows: WorkerWindow[]
   balance: WorkerBalance | null
+  error: string | null
 }
 
 export type StatsTable = {

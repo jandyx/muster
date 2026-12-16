@@ -5601,6 +5601,19 @@ def format_worker_quota(snapshot, until, balance=None):
     return part
 
 
+def _quota_cache_error(worker, cache):
+    kind = worker.get("type")
+    if kind == "codex":
+        entry = (cache or {}).get("codex", {}).get(expand(worker.get("codexHome", "~/.codex")))
+    elif kind == "agy":
+        cmd = expand(worker.get("command", "agy")) if worker.get("command") else shutil.which("agy")
+        entry = (cache or {}).get("agy", {}).get(cmd) if cmd else None
+    else:
+        return None
+    err = entry.get("error") if isinstance(entry, dict) else None
+    return err if isinstance(err, str) and err else None
+
+
 def workers_view(cfg, *, refresh=False, now_ts=None,
                  codex_fetcher=fetch_codex_live_quota, agy_fetcher=fetch_agy_live_usage,
                  balance_fetcher=fetch_deepseek_balance):
@@ -5636,6 +5649,7 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
             "observed": snapshot["observed"] if snapshot else 0,
             "windows": snapshot.get("windows") or [] if snapshot else [],
             "balance": balance,
+            "error": None if snapshot else _quota_cache_error(w, cache),
             "_snapshot": snapshot,
             "_worker": w,
         })
