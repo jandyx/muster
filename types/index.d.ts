@@ -129,6 +129,7 @@ export type WorkerQuota = {
   credits: boolean
   observed: number
   windows: WorkerWindow[]
+  balance_provider: 'opencode-go' | 'deepseek' | null
   balance: WorkerBalance | null
   error: string | null
 }

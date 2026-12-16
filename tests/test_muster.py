@@ -239,6 +239,19 @@ class Usage(unittest.TestCase):
 
 
 class Run(unittest.TestCase):
+    def test_recomputing_usage_keeps_provider_and_billing_from_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            task = make_task(pathlib.Path(d))
+            fake = fake_cli(pathlib.Path(d), "fake-claude", 'echo \'{"type":"result","result":"DONE"}\'\n')
+            worker = {"type": "claude", "command": fake, "balanceProvider": "opencode-go",
+                      "balanceKeyFile": str(pathlib.Path(d, "go.key"))}
+            cfg = {"runsDir": d, "workers": {"go": worker}}
+            with unittest.mock.patch.object(M, "fetch_opencode_go_usage", return_value=None):
+                self.assertEqual(M.run(cfg, "go", str(task), d), 0)
+            worker.update(balanceProvider="deepseek", billing="metered")
+            usage = M.write_usage(str(task), cfg)
+            self.assertEqual((usage["balance_provider"], usage["billing"]), ("opencode-go", "subscription"))
+
     def test_claude_worker_end_to_end(self):
         with tempfile.TemporaryDirectory() as d:
             fake = pathlib.Path(d, "fake-claude")
@@ -1036,9 +1049,13 @@ class Setup(unittest.TestCase):
                 "routing": [{"match": "*", "workers": ["ds"]}],
             }
             self.assertEqual(M.doctor(good), [])
+            good["workers"]["ds"]["balanceProvider"] = "opencode-go"
+            self.assertEqual(M.doctor(good), [])
 
             bad = {
                 "workers": {
+                    "typo": {"type": "claude", "command": sys.executable, "balanceProvider": "other", "balanceKeyFile": str(key_file)},
+                    "no-key": {"type": "claude", "command": sys.executable, "balanceProvider": "opencode-go"},
                     "cx": {"type": "codex", "command": sys.executable, "codexHome": str(home), "balanceKeyFile": str(key_file)},
                     "nonstr": {"type": "claude", "command": sys.executable, "balanceKeyFile": 42},
                     "blank": {"type": "claude", "command": sys.executable, "balanceKeyFile": "  "},
@@ -1047,6 +1064,8 @@ class Setup(unittest.TestCase):
                 "routing": [{"match": "*", "workers": ["cx", "nonstr", "blank", "missing"]}],
             }
             probs = "\n".join(M.doctor(bad))
+            self.assertIn("workers.typo.balanceProvider:", probs)
+            self.assertIn("workers.no-key.balanceProvider:", probs)
             self.assertIn("workers.cx.balanceKeyFile: only supported on claude workers", probs)
             self.assertIn("workers.nonstr.balanceKeyFile: expected a path string", probs)
             self.assertIn("workers.blank.balanceKeyFile: expected a path string", probs)
@@ -1458,6 +1477,77 @@ class CodexQuota(unittest.TestCase):
         self.assertIsNone(by_name["a"]["left_percent"])
         self.assertEqual(by_name["a"]["error"], "HTTP Error 401: Unauthorized")
         self.assertIsNone(by_name["b"]["error"])  # no auth token: not probed, still no data
+
+    @staticmethod
+    def go_usage():
+        return {"usage": {
+            "rolling": {"status": "ok", "percent": 20, "resetsAt": "2030-01-01T05:00:00Z"},
+            "weekly": {"status": "ok", "percent": 70, "resetsAt": "2030-01-07T00:00:00Z"},
+            "monthly": {"status": "ok", "percent": 45, "resetsAt": "2030-02-01T00:00:00Z"},
+        }}
+
+    def test_opencode_go_fetch_uses_go_endpoint_and_tightest_remaining_window(self):
+        key = self.root / "go.key"
+        key.write_text("oc_sk_fixture\n")
+        opener = unittest.mock.Mock(return_value=io.BytesIO(json.dumps(self.go_usage()).encode()))
+        snapshot = M.fetch_opencode_go_usage(str(key), opener=opener)
+        req = opener.call_args.args[0]
+        self.assertEqual(req.full_url, "https://opencode.ai/inference/go/v1/usage")
+        self.assertEqual(req.get_header("Authorization"), "Bearer oc_sk_fixture")
+        self.assertNotIn("Authorization", req.headers)  # Do not forward the key on redirects.
+        self.assertEqual([(w["label"], w["left_percent"]) for w in snapshot["windows"]],
+                         [("5h", 80), ("7d", 30), ("month", 55)])
+        self.assertEqual(snapshot["left_percent"], 30)
+        self.assertEqual(snapshot["resets_at"], snapshot["windows"][1]["resets_at"])
+        self.assertFalse(snapshot["reached"])
+
+    def test_wrong_provider_key_is_rejected_before_a_request(self):
+        key = self.root / "misconfigured.key"
+        opener = unittest.mock.Mock()
+        for fetch, value in ((M.fetch_deepseek_balance, "oc_sk_fixture"), (M.fetch_opencode_go_usage, "sk-fixture")):
+            key.write_text(value)
+            with self.assertRaises(ValueError):
+                fetch(str(key), opener=opener)
+        opener.assert_not_called()
+
+    def test_opencode_go_uses_last_exhausted_reset(self):
+        body = self.go_usage()
+        for name in ("weekly", "rolling"):
+            body["usage"][name].update(status="rate-limited", percent=100)
+        snap = M.parse_opencode_go_usage(body)
+        self.assertTrue(snap["reached"])
+        self.assertEqual(snap["resets_at"], snap["windows"][1]["resets_at"])
+
+    def test_opencode_go_rejects_malformed_meters(self):
+        for change in ({"percent": True}, {"percent": -1}, {"percent": 101}, {"percent": "0"},
+                       {"status": "unknown"}, {"resetsAt": "later"}):
+            body = self.go_usage()
+            body["usage"]["weekly"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                M.parse_opencode_go_usage(body)
+        with self.assertRaises(ValueError):
+            M.parse_opencode_go_usage({"usage": {}})
+
+    def test_go_and_legacy_deepseek_cache_separately_even_at_the_same_key_path(self):
+        worker = {"type": "claude", "balanceKeyFile": str(self.root / "key")}
+        cfg = {"runsDir": str(self.root), "workers": {
+            "native": worker, "go": dict(worker, balanceProvider="opencode-go", billing="subscription")}}
+        cash = {"available": True, "currency": "CNY", "total": 1.0}
+        native = unittest.mock.Mock(return_value=cash)
+        now = 1893456000
+        snap = M.parse_opencode_go_usage(self.go_usage(), now_ts=now)
+        with unittest.mock.patch.object(M, "fetch_opencode_go_usage", return_value=snap) as go:
+            for ts in (now, now + 1):
+                result = json.loads(M.workers(cfg, as_json=True, now_ts=ts, balance_fetcher=native))
+                by_name = {w["name"]: w for w in result["workers"]}
+                self.assertEqual(by_name["native"]["balance_provider"], "deepseek")
+                self.assertEqual(by_name["native"]["balance"], cash)
+                self.assertIsNone(by_name["native"]["left_percent"])
+                self.assertEqual(by_name["go"]["balance_provider"], "opencode-go")
+                self.assertIsNone(by_name["go"]["balance"])
+                self.assertEqual(by_name["go"]["left_percent"], 30)
+            native.assert_called_once()
+            go.assert_called_once()
 
     def test_fetch_deepseek_balance_parses_currencies_and_rejects_malformed(self):
         import urllib.error
@@ -2545,6 +2635,17 @@ class Cli(unittest.TestCase):
         r = self.run_cli({"workers": {"alpha": {"type": "claude", "command": "x"}}}, "workers")
         self.assertEqual(r.returncode, 0)
         self.assertTrue(r.stdout.startswith("alpha\tclaude"))
+
+    def test_workers_filter_only_probes_selected_worker(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {"runsDir": d, "workers": {
+                "alpha": {"type": "claude"},
+                "other": {"type": "claude", "balanceKeyFile": str(pathlib.Path(d, "missing"))}}}
+            r = self.run_cli(cfg, "workers", "--worker", "alpha", "--json", "--refresh")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual([w["name"] for w in json.loads(r.stdout)["workers"]], ["alpha"])
+            self.assertFalse(pathlib.Path(d, ".quota-cache.json").exists())
+            self.assertNotEqual(self.run_cli(cfg, "workers", "--worker", "unknown").returncode, 0)
 
     def test_missing_config_explains_itself(self):
         import subprocess

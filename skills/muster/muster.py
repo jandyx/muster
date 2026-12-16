@@ -56,7 +56,8 @@
     muster.py auto end <session> complete|blocked|stopped --reason TEXT [--summary-file PATH]
                                               end an active auto goal and cancel its queued/running tasks (refuses
                                               runner-owned limit statuses and overwriting *_limited states)
-    muster.py workers [--json] [--refresh]    list configured workers and their live quota (5m cache; --refresh bypasses)
+    muster.py workers [--worker NAME] [--json] [--refresh]
+                                              list worker quota (5m cache; --refresh bypasses)
     muster.py detect                          JSON: Codex homes and claude-like CLIs found on this machine
     muster.py doctor                          check the config; exit 1 when something is wrong
 
@@ -254,6 +255,8 @@ QUOTA_LIVE_TIMEOUT = 5
 AGY_USAGE_TIMEOUT = 15
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
+OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
+BALANCE_BUCKETS = {"deepseek": "balance", "opencode-go": "opencode-go"}
 
 
 def _parse_iso_utc(text):
@@ -503,25 +506,59 @@ def parse_deepseek_balance(body):
     return {"available": available, "currency": currency.strip(), "total": total}
 
 
-def fetch_deepseek_balance(key_file, *, timeout=QUOTA_LIVE_TIMEOUT, opener=urllib.request.urlopen):
+def parse_opencode_go_usage(body, *, now_ts=None):
+    usage = body.get("usage") if isinstance(body, dict) else None
+    windows = []
+    for name, label in (("rolling", "5h"), ("weekly", "7d"), ("monthly", "month")):
+        meter = usage.get(name) if isinstance(usage, dict) else None
+        if not isinstance(meter, dict) or meter.get("status") not in ("ok", "rate-limited"):
+            raise ValueError(f"malformed OpenCode Go meter: {name}")
+        used = meter.get("percent")
+        reset = _parse_iso_utc(meter.get("resetsAt"))
+        if type(used) is not int or not 0 <= used <= 100 or reset <= 0:
+            raise ValueError(f"malformed OpenCode Go usage: {name}")
+        left = 0 if meter["status"] == "rate-limited" else 100 - used
+        windows.append({"label": label, "left_percent": left, "resets_at": reset})
+    main = _pick_bottleneck(windows)
+    return {
+        "left_percent": main["left_percent"], "resets_at": main["resets_at"],
+        "reached": main["left_percent"] == 0, "plan": "OpenCode Go", "source": "live",
+        "observed": time.time() if now_ts is None else now_ts, "windows": windows,
+    }
+
+
+def _fetch_balance_json(key_file, url, timeout, opener):
     with open(expand(key_file)) as f:
         key = next((line.strip() for line in f if line.strip()), "")
     if not key:
         raise ValueError("empty balance key file")
-    req = urllib.request.Request(
-        DEEPSEEK_BALANCE_URL,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Accept": "application/json",
-        },
-    )
+    if key.startswith("oc_sk_") != (url == OPENCODE_GO_USAGE_URL):
+        raise ValueError("balance key does not match provider")
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Muster/1.0"})
+    req.add_unredirected_header("Authorization", f"Bearer {key}")
     try:
         with opener(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as e:
         e.close()
         raise
-    return parse_deepseek_balance(body)
+
+
+def fetch_deepseek_balance(key_file, *, timeout=QUOTA_LIVE_TIMEOUT, opener=urllib.request.urlopen):
+    return parse_deepseek_balance(_fetch_balance_json(key_file, DEEPSEEK_BALANCE_URL, timeout, opener))
+
+
+def fetch_opencode_go_usage(key_file, *, now_ts=None, timeout=QUOTA_LIVE_TIMEOUT, opener=urllib.request.urlopen):
+    body = _fetch_balance_json(key_file, OPENCODE_GO_USAGE_URL, timeout, opener)
+    return parse_opencode_go_usage(body, now_ts=now_ts)
+
+
+def balance_provider(worker):
+    path = worker.get("balanceKeyFile")
+    if worker.get("type") != "claude" or not isinstance(path, str) or not path.strip():
+        return None
+    provider = worker.get("balanceProvider", "deepseek")
+    return provider if isinstance(provider, str) and provider in BALANCE_BUCKETS else None
 
 
 def agy_model_group(args):
@@ -634,12 +671,13 @@ def agy_quota(worker, *, cache_entry=None, now_ts=None):
 def quota_cache(runs):
     data = load_json(os.path.join(runs, ".quota-cache.json"), {})
     if not isinstance(data, dict) or data.get("version") != 1:
-        return {"version": 1, "codex": {}, "agy": {}, "balance": {}}
+        data = {}
     return {
         "version": 1,
         "codex": data["codex"] if isinstance(data.get("codex"), dict) else {},
         "agy": data["agy"] if isinstance(data.get("agy"), dict) else {},
         "balance": data["balance"] if isinstance(data.get("balance"), dict) else {},
+        "opencode-go": data["opencode-go"] if isinstance(data.get("opencode-go"), dict) else {},
     }
 
 
@@ -707,13 +745,15 @@ def refresh_quota_cache(cfg, runs, names=None, *, force=False, now_ts=None,
                 if not _cache_entry_fresh(cache["agy"].get(cmd), current, force=force):
                     targets.append(("agy", cmd))
         elif kind == "claude":
-            bkf = w.get("balanceKeyFile")
-            if isinstance(bkf, str) and bkf.strip():
-                key_path = expand(bkf)
-                if ("balance", key_path) not in seen:
-                    seen.add(("balance", key_path))
-                    if not _cache_entry_fresh(cache["balance"].get(key_path), current, force=force):
-                        targets.append(("balance", key_path))
+            provider = balance_provider(w)
+            if not provider:
+                continue
+            bucket = BALANCE_BUCKETS[provider]
+            key_path = expand(w["balanceKeyFile"])
+            if (bucket, key_path) not in seen:
+                seen.add((bucket, key_path))
+                if not _cache_entry_fresh(cache[bucket].get(key_path), current, force=force):
+                    targets.append((bucket, key_path))
     if not targets:
         return cache
 
@@ -745,8 +785,8 @@ def refresh_quota_cache(cfg, runs, names=None, *, force=False, now_ts=None,
                 if snap:
                     return kind, key, {"fetched_at": ts, "snapshot": snap}
                 return kind, key, error_entry(prev, ts, "empty")
-            if kind == "balance":
-                snap = balance_fetcher(key)
+            if kind in ("balance", "opencode-go"):
+                snap = balance_fetcher(key) if kind == "balance" else fetch_opencode_go_usage(key, now_ts=ts)
                 if snap:
                     return kind, key, {"fetched_at": ts, "observed": ts, "snapshot": snap}
                 return kind, key, error_entry(prev, ts, "empty")
@@ -754,7 +794,7 @@ def refresh_quota_cache(cfg, runs, names=None, *, force=False, now_ts=None,
             return kind, key, {"fetched_at": ts, "observed": ts, "groups": groups}
         except Exception as e:
             try:
-                return kind, key, error_entry(prev, ts, str(e), e)
+                return kind, key, error_entry(prev, ts, redact(str(e)), e)
             finally:
                 if isinstance(e, urllib.error.HTTPError):
                     e.close()
@@ -1227,7 +1267,9 @@ def write_usage(task, cfg):
     elif meta.get("type") == "agy":
         u = usage_agy(task, prices, worker.get("billing", "subscription"), meta.get("model", ""))
     else:
-        u = usage_claude(task, prices, worker.get("billing", "metered"), started)
+        u = usage_claude(task, prices, meta.get("billing") or _worker_billing(worker), started)
+        if u and meta.get("balance_provider"):
+            u["balance_provider"] = meta["balance_provider"]
     if u:
         override = _worker_ctx_window(worker)
         if override is not None:
@@ -1472,7 +1514,7 @@ def _record_healed(record, snapshot):
 
 def worker_quota(worker, record, *, cache=None, now_ts=None):
     """(Quota snapshot or None, epoch until which the worker is out of quota or 0). Any worker type can carry a
-    record from a failed run; Codex and agy also supply live snapshots."""
+    record from a failed run; Codex, agy and OpenCode Go also supply live snapshots."""
     current = time.time() if now_ts is None else now_ts
     kind = worker.get("type")
     snapshot = None
@@ -1484,6 +1526,11 @@ def worker_quota(worker, record, *, cache=None, now_ts=None):
         cmd = expand(worker.get("command", "agy")) if worker.get("command") else shutil.which("agy")
         entry = (cache or {}).get("agy", {}).get(cmd) if cmd else None
         snapshot = agy_quota(worker, cache_entry=entry, now_ts=current)
+    elif balance_provider(worker) == "opencode-go":
+        entry = (cache or {}).get("opencode-go", {}).get(expand(worker["balanceKeyFile"]))
+        live = entry.get("snapshot") if isinstance(entry, dict) else None
+        if _live_snapshot_valid(live, current):
+            snapshot = live
     until = record.get("until", 0) if record else 0
     if until > current and _record_healed(record, snapshot):
         until = 0
@@ -1516,7 +1563,7 @@ EXHAUSTED = re.compile(r"usage limit|quota", re.I)  # out for hours; the rest of
 QUOTA_SKIP_S, RATE_SKIP_S = 30 * 60, 2 * 60  # how long to skip a worker whose error names no time
 ENOSPC = re.compile(r"ENOSPC|no space left on device", re.I)
 SECRET = re.compile(r"(?i)\b(bearer\s+|(?:api[_-]?key|token|secret|password)\s*[=:]\s*)\S+"
-                    r"|\b(sk-|xox[a-z]?-|ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_\-]+")
+                    r"|\b(oc_sk_|sk-|xox[a-z]?-|ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_\-]+")
 
 
 def redact(text):
@@ -1613,7 +1660,7 @@ def detect():
 
 
 KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "workers", "routing", "only", "caps", "tiers", "preamble"},
-        "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile", "contextWindow"},
+        "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile", "balanceProvider", "contextWindow"},
         "route": {"match", "workers", "preamble", "tiers"}}
 
 
@@ -1685,6 +1732,11 @@ def doctor(cfg):
                 probs.append(f"workers.{name}.{key}: expected a path string")
                 w = {k: v for k, v in w.items() if k != key}
         bkf = w.get("balanceKeyFile")
+        if "balanceProvider" in w:
+            if not isinstance(w["balanceProvider"], str) or w["balanceProvider"] not in BALANCE_BUCKETS:
+                probs.append(f"workers.{name}.balanceProvider: expected 'deepseek' or 'opencode-go'")
+            if not bkf:
+                probs.append(f"workers.{name}.balanceProvider: requires balanceKeyFile")
         if "balanceKeyFile" in w and not (isinstance(bkf, str) and bkf.strip()):
             probs.append(f"workers.{name}.balanceKeyFile: expected a path string")
             bkf = None
@@ -5403,6 +5455,9 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
 
     worker = cfg["workers"][name]
     kind = worker["type"]
+    provider = balance_provider(worker)
+    if provider:
+        append_meta(task, balance_provider=provider, billing=_worker_billing(worker))
     extra = [expand(a) for a in worker.get("args", [])] + [expand(a) for a in tier_args(t, name, kind)]
     started_model = next((b for a, b in reversed(list(zip(extra, extra[1:])))
                           if a == "--model" or (kind == "codex" and a == "-m")), None)
@@ -5541,20 +5596,17 @@ def disk_warning(path, *, disk_usage=shutil.disk_usage):
 def _worker_billing(w):
     if w.get("billing"):
         return w["billing"]
-    if w["type"] == "codex":
+    if w.get("type") == "codex":
         return codex_billing(expand(w.get("codexHome", "~/.codex")))
-    if w["type"] == "agy":
+    if w.get("type") == "agy" or balance_provider(w) == "opencode-go":
         return "subscription"
     return "metered"
 
 
 def _balance_entry(worker, cache):
-    if worker.get("type") != "claude":
+    if balance_provider(worker) != "deepseek":
         return None, None
-    bkf = worker.get("balanceKeyFile")
-    if not isinstance(bkf, str) or not bkf.strip():
-        return None, None
-    entry = (cache or {}).get("balance", {}).get(expand(bkf))
+    entry = (cache or {}).get("balance", {}).get(expand(worker["balanceKeyFile"]))
     snap = entry.get("snapshot") if isinstance(entry, dict) else None
     if not isinstance(snap, dict):
         return None, None
@@ -5593,6 +5645,8 @@ def format_worker_quota(snapshot, until, balance=None):
     windows = snapshot.get("windows") or []
     if len(windows) > 1:
         bottleneck = _pick_bottleneck(windows)
+        if snapshot.get("plan") == "OpenCode Go":
+            part = f"{bottleneck['label']} {part}"
         others = [w for w in windows if w is not bottleneck and w.get("label")]
         if others:
             part += " (" + ", ".join(f"{w['label']} {w['left_percent']:g}%" for w in others) + ")"
@@ -5601,7 +5655,7 @@ def format_worker_quota(snapshot, until, balance=None):
     if snapshot.get("resets_at"):
         reset = datetime.datetime.fromtimestamp(snapshot["resets_at"])
         part += f" · resets {reset:%m-%d %H:%M}"
-    if snapshot.get("plan"):
+    if snapshot.get("plan") and snapshot["plan"] != "OpenCode Go":
         part += f" · {snapshot['plan']}"
     return part
 
@@ -5613,6 +5667,9 @@ def _quota_cache_error(worker, cache):
     elif kind == "agy":
         cmd = expand(worker.get("command", "agy")) if worker.get("command") else shutil.which("agy")
         entry = (cache or {}).get("agy", {}).get(cmd) if cmd else None
+    elif provider := balance_provider(worker):
+        bucket = BALANCE_BUCKETS[provider]
+        entry = (cache or {}).get(bucket, {}).get(expand(worker["balanceKeyFile"]))
     else:
         return None
     err = entry.get("error") if isinstance(entry, dict) else None
@@ -5654,7 +5711,8 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
             "observed": snapshot["observed"] if snapshot else 0,
             "windows": snapshot.get("windows") or [] if snapshot else [],
             "balance": balance,
-            "error": None if snapshot else _quota_cache_error(w, cache),
+            "balance_provider": balance_provider(w),
+            "error": None if snapshot or balance else _quota_cache_error(w, cache),
             "_snapshot": snapshot,
             "_worker": w,
         })
@@ -5677,6 +5735,12 @@ def workers(cfg, *, refresh=False, as_json=False, now_ts=None, disk_usage=shutil
     for item in items:
         w = item["_worker"]
         quota = format_worker_quota(item["_snapshot"], item["out_until"], item["balance"])
+        if item["balance_provider"] and quota == "-" and item["error"]:
+            quota = f"no quota data · {item['error']}"
+        if item["balance_provider"] == "opencode-go":
+            quota = f"OpenCode Go · {quota}"
+        elif w.get("balanceProvider") == "deepseek":
+            quota = f"DeepSeek · {quota}"
         lines.append(f"{item['name']}\t{w['type']}\t{w.get('codexHome') or w.get('command', '')}\t{quota}")
     warn = disk_warning(runs, disk_usage=disk_usage)
     if warn:
@@ -5770,6 +5834,13 @@ def main():
         print(json.dumps({"version": 1, "worktrees": items, "disk": session_disk(cfg, items)}))
         return
     if cmd == "workers":
+        if "--worker" in args:
+            index = args.index("--worker")
+            if index + 1 >= len(args) or args[index + 1] not in cfg["workers"]:
+                sys.exit("muster: --worker requires a configured worker name")
+            name = args[index + 1]
+            cfg["workers"] = {name: cfg["workers"][name]}
+            del args[index:index + 2]
         if any(a not in ("--json", "--refresh") for a in args) or len(args) != len(set(args)):
             sys.exit(__doc__)
         out = workers(cfg, refresh="--refresh" in args, as_json="--json" in args)
