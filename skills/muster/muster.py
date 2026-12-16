@@ -439,12 +439,25 @@ def _claude_snapshot(info, observed):
     }
 
 
-@functools.lru_cache(maxsize=64)
-def stream_quota(path, mtime_ns, size):
+# stream.jsonl path -> ((mtime_ns, size), value); a growing stream replaces its own entry, a gone one is dropped.
+_stream_workers, _stream_snapshots = {}, {}
+
+
+def _stream_cached(cache, path, key, compute):
+    hit = cache.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    value = compute()
+    cache[path] = (key, value)
+    return value
+
+
+def stream_quota(path):
     """The last rate_limit_event in a claude task's stream.jsonl, as a quota snapshot."""
     limit = 512 * 1024
     with open(path, "rb") as f:
-        f.seek(max(0, size - limit))
+        st = os.fstat(f.fileno())  # the file read, not the one stat()ed before: it may have been compacted or replaced
+        f.seek(max(0, st.st_size - limit))
         lines = f.read(limit).splitlines()
     for line in reversed(lines):
         if b'"rate_limit_event"' not in line:
@@ -455,27 +468,17 @@ def stream_quota(path, mtime_ns, size):
             continue
         if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
             continue
-        observed = _parse_iso_utc(event.get("written_at")) or mtime_ns / 1_000_000_000
+        observed = _parse_iso_utc(event.get("written_at")) or st.st_mtime
         snap = _claude_snapshot(event.get("rate_limit_info"), observed)
         if snap:
             return snap
     return None
 
 
-_stream_worker = {}  # stream.jsonl path -> its task's worker, which never changes once written
-
-
-def _task_worker(stream_path):
-    if stream_path not in _stream_worker:
-        worker = read_meta(os.path.dirname(stream_path)).get("worker")
-        if not worker:
-            return None
-        _stream_worker[stream_path] = worker
-    return _stream_worker[stream_path]
-
-
 def claude_stream_quota(runs, name, now_ts=None):
-    """The quota a claude worker's newest task streamed; Claude Code reports it on every call, so no request is made."""
+    """The quota a claude worker's newest task streamed; Claude Code reports it as it runs, so no request is made.
+    A task that has not made its first call yet has no reading, so the newest of the worker's last few that has one
+    counts. A task dir holds only its current run's stream: a rerun removes the old one."""
     # shortcut: keyed by worker name, so two workers on one account each read only their own tasks; key by account if that matters.
     streams = []
     for path in glob.iglob(os.path.join(glob.escape(runs), "*", "*", "stream.jsonl")):
@@ -483,14 +486,28 @@ def claude_stream_quota(runs, name, now_ts=None):
             stat = os.stat(path)
         except OSError:
             continue
-        streams.append((stat.st_mtime_ns, stat.st_size, path))
-    newest = next((s for s in sorted(streams, reverse=True) if _task_worker(s[2]) == name), None)
-    try:
-        snapshot = stream_quota(newest[2], newest[0], newest[1]) if newest else None
-    except OSError:
-        return None
-    current = time.time() if now_ts is None else now_ts
-    return snapshot if snapshot and snapshot["resets_at"] > current else None
+        streams.append(((stat.st_mtime_ns, stat.st_size), path))
+    present = {path for _, path in streams}
+    for cache in (_stream_workers, _stream_snapshots):
+        for path in [p for p in cache if p not in present]:
+            del cache[path]
+    seen = 0
+    # shortcut: reads the worker's last 5 tasks, so a backend that streams no rate_limit_event costs 5 tail reads.
+    for key, path in sorted(streams, reverse=True):
+        if seen >= 5:
+            break
+        worker = _stream_cached(_stream_workers, path, key, lambda: read_meta(os.path.dirname(path)).get("worker"))
+        if worker != name:
+            continue
+        seen += 1
+        try:
+            snapshot = _stream_cached(_stream_snapshots, path, key, lambda: stream_quota(path))
+        except OSError:
+            continue
+        if snapshot:
+            current = time.time() if now_ts is None else now_ts
+            return snapshot if snapshot["resets_at"] > current else None
+    return None
 
 
 def parse_codex_usage(body, now_ts=None):
@@ -2025,7 +2042,8 @@ def compact_stream(path):
             if not any(_is_thinking_tick(line) for line in src):
                 return 0
             src.seek(0)
-            mode = stat.S_IMODE(os.fstat(src.fileno()).st_mode)
+            st = os.fstat(src.fileno())
+            mode = stat.S_IMODE(st.st_mode)
             fd, tmp = tempfile.mkstemp(prefix=".stream-compact-", dir=os.path.dirname(os.path.abspath(path)))
             saved = 0
             with os.fdopen(fd, "wb") as dst:
@@ -2034,6 +2052,8 @@ def compact_stream(path):
                         saved += len(line)
                         continue
                     dst.write(line)
+        # Dropping progress lines is not a new write: the quota reader takes the newest stream by mtime.
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
         try:
             os.chmod(tmp, mode)
         except OSError:
@@ -5497,6 +5517,10 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
 def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready,
                   goal_id=None):
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    # A rerun in this task dir: the previous run's stream would pass for the new run's (its quota reading, on
+    # another worker maybe) until the new worker writes its own.
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(task, "stream.jsonl"))
     # `worker` and `type` are written when the task starts; until then `workers` lists where it may go.
     with open(os.path.join(task, "meta"), "w") as f:
         f.write(f"workers={','.join(names)}\ncwd={cwd}\nsession={session}\n"
@@ -5567,13 +5591,21 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 waiting, resets = [], []
                 records = quota_records(runs)
                 healed = []
-                quotas = {n: worker_quota(cfg["workers"][n], records.get(n, {}), cache=cache, runs=runs, name=n)
-                          for n in names}
+                quotas = {}
+
+                def quota(n):
+                    if n not in quotas:
+                        quotas[n] = worker_quota(cfg["workers"][n], records.get(n, {}), cache=cache, runs=runs, name=n)
+                    return quotas[n]
+
                 floor = cfg.get("minQuota", 0)
-                # Below minQuota a worker goes last, not out: it still takes the task when no other worker can.
-                for n in sorted(names, key=lambda n: bool(quotas[n][0]) and quotas[n][0]["left_percent"] < floor):
+                order = names
+                if floor and deps == "ready":
+                    # Below minQuota a worker goes last, not out: it still takes the task when no other worker can.
+                    order = sorted(names, key=lambda n: bool(quota(n)[0]) and quota(n)[0]["left_percent"] < floor)
+                for n in order:
                     rec = records.get(n, {})
-                    snap, until = quotas[n]
+                    snap, until = quota(n)
                     if rec and not until and _record_healed(rec, snap):
                         healed.append(n)
                     if until:

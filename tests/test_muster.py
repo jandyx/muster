@@ -286,8 +286,11 @@ class Run(unittest.TestCase):
             original = init_line + tick1 + assistant_line + tick2 + user_line + bad_line + result_line
             expected = init_line + assistant_line + user_line + bad_line + result_line
             stream.write_bytes(original)
+            os.utime(stream, ns=(1_000_000_000_000, 2_000_000_000_000))
 
             saved = M.compact_stream(str(stream))
+            # Dropping progress lines is not a new write: the quota reader orders streams by mtime.
+            self.assertEqual(stream.stat().st_mtime_ns, 2_000_000_000_000)
             self.assertEqual(saved, len(original) - len(expected))
             self.assertEqual(saved, len(original) - stream.stat().st_size)
             self.assertEqual(stream.read_bytes(), expected)
@@ -1261,6 +1264,34 @@ class CodexQuota(unittest.TestCase):
         self.assertTrue(result.stdout.splitlines()[0].split("\t")[-1].startswith("OUT until "))
         self.assertEqual(self.run_workers("a,b"), 0)
         self.assertEqual((self.root / "invoked").read_text().strip(), self.cfg["workers"]["b"]["codexHome"])
+
+    def test_a_task_that_has_not_streamed_a_reading_yet_does_not_hide_the_last_one(self):
+        self.claude_stream("old", "c", 0.9, 0.5, stamp=1000)
+        started = self.claude_stream("new", "c", 0.1, 0.1, stamp=2000)
+        (started / "stream.jsonl").write_text(json.dumps({"type": "system", "subtype": "init"}))
+        os.utime(started / "stream.jsonl", (2000, 2000))
+        self.assertEqual(M.claude_stream_quota(str(self.root), "c")["left_percent"], 10)
+
+    def test_a_task_dir_rerun_on_another_worker_moves_its_reading(self):
+        self.claude_stream("t", "a", 0.9, 0.5, stamp=1000)
+        self.assertEqual(M.claude_stream_quota(str(self.root), "a")["left_percent"], 10)
+        self.claude_stream("t", "b", 0.2, 0.25, stamp=2000)
+        self.assertIsNone(M.claude_stream_quota(str(self.root), "a"))
+        self.assertEqual(M.claude_stream_quota(str(self.root), "b")["left_percent"], 75)
+
+    def test_a_rerun_removes_the_previous_runs_stream(self):
+        # The previous run streamed a's spent quota; the rerun goes to b before any new stream exists.
+        (self.task / "meta").write_text("worker=a\ntype=claude\n")
+        (self.task / "stream.jsonl").write_text(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "unifiedWindows": {"five_hour": {
+                "utilization": 1.0, "resetsAt": self.until, "status": "rejected"}}}}))
+        self.assertEqual(self.run_workers("b"), 0)
+        self.assertFalse((self.task / "stream.jsonl").exists())
+
+    def test_a_spent_claude_quota_is_recorded_until_its_streamed_reset(self):
+        self.claude_stream("t", "c", 1.0, 0.4, status="rejected")
+        M.record_quota(str(self.root), "c", {"type": "claude"}, "You hit your usage limit.")
+        self.assertEqual(json.loads(self.quota.read_text())["c"]["until"], self.until)
 
     def test_a_rejected_window_sets_the_reset_even_when_another_has_less_left(self):
         task = self.claude_stream("t", "c", 0.9, 0.95)
