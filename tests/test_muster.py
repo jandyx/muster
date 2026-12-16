@@ -1327,6 +1327,63 @@ class CodexQuota(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIn("minQuota:", "\n".join(M.doctor({"workers": {}, "minQuota": bad})))
         self.assertFalse([p for p in M.doctor({"workers": {}, "minQuota": 15}) if p.startswith("minQuota")])
+
+    def invoked(self):
+        return (self.root / "invoked").read_text().strip()
+
+    def test_min_quota_uses_a_low_worker_when_the_other_is_out(self):
+        self.rollout.write_text(self.event(90, self.until))
+        self.quota.write_text(json.dumps({"b": {"until": self.until, "reason": "rate limit",
+                                                "recorded_at": time.time(), "brief": True}}))
+        self.cfg["minQuota"] = 15
+        self.assertEqual(self.run_workers("a,b"), 0)
+        self.assertEqual(self.invoked(), str(self.home))
+
+    def test_min_quota_equal_to_what_is_left_keeps_the_worker(self):
+        self.rollout.write_text(self.event(85, self.until))
+        self.cfg["minQuota"] = 15
+        self.assertEqual(self.run_workers("a,b"), 0)
+        self.assertEqual(self.invoked(), str(self.home))
+
+    def test_min_quota_keeps_the_order_when_every_worker_is_below_it(self):
+        self.rollout.write_text(self.event(90, self.until))
+        other = self.root / "other-home/sessions/2026/11"
+        other.mkdir(parents=True)
+        (other / "rollout-b.jsonl").write_text(self.event(95, self.until))
+        self.cfg["minQuota"] = 15
+        self.assertEqual(self.run_workers("a,b"), 0)
+        self.assertEqual(self.invoked(), str(self.home))
+
+    def test_min_quota_applies_after_a_tiers_prefer(self):
+        self.rollout.write_text(self.event(90, self.until))
+        self.cfg.update(minQuota=15, tiers={"high": {"prefer": ["a"]}})
+        self.assertEqual(M.run(self.cfg, "a,b", str(self.task), str(self.root), tier="high"), 0)
+        self.assertEqual(self.invoked(), self.cfg["workers"]["b"]["codexHome"])
+
+    def test_min_quota_sort_heals_a_worker_the_loop_never_reaches(self):
+        self.rollout.write_text(self.event(90, self.until))
+        self.quota.write_text(json.dumps({"a": {"until": self.until, "reason": "usage limit",
+                                                "recorded_at": self.rollout.stat().st_mtime - 60, "brief": False}}))
+        self.cfg["minQuota"] = 15
+        self.assertEqual(self.run_workers("a,b"), 0)
+        self.assertEqual(self.invoked(), self.cfg["workers"]["b"]["codexHome"])
+        self.assertNotIn("a", json.loads(self.quota.read_text()))
+
+    def test_run_refuses_a_bad_min_quota_before_writing_anything(self):
+        self.cfg["minQuota"] = "15"
+        with self.assertRaises(SystemExit):
+            self.run_workers("a")
+        self.assertFalse((self.task / "meta").exists())
+
+    def test_run_refuses_a_task_dir_whose_runner_still_runs(self):
+        meta = f"worker=a\ntype=claude\npid={os.getpid()}\n"
+        (self.task / "meta").write_text(meta)
+        (self.task / "status").write_text("running\n")
+        (self.task / "stream.jsonl").write_text("{}\n")
+        with self.assertRaises(SystemExit):
+            self.run_workers("b")
+        self.assertEqual(((self.task / "meta").read_text(), (self.task / "stream.jsonl").exists()), (meta, True))
+
     def rewrite_event(self, task, change):
         event = json.loads((task / "stream.jsonl").read_text().splitlines()[1])
         change(event["rate_limit_info"])

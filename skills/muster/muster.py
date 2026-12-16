@@ -1811,9 +1811,8 @@ def doctor(cfg):
     if "minFreeGB" in cfg and (isinstance(cfg["minFreeGB"], bool) or not isinstance(cfg["minFreeGB"], (int, float))
                                or cfg["minFreeGB"] < 0):
         probs.append(f"minFreeGB: {cfg['minFreeGB']!r}, expected a number of at least 0 (0 turns the check off)")
-    if "minQuota" in cfg and (isinstance(cfg["minQuota"], bool) or not isinstance(cfg["minQuota"], (int, float))
-                              or not 0 <= cfg["minQuota"] < 100):
-        probs.append(f"minQuota: {cfg['minQuota']!r}, expected a percent from 0 to below 100 (0 turns the check off)")
+    if min_quota_problem(cfg):
+        probs.append(min_quota_problem(cfg))
     if "slots" in cfg:
         v = cfg["slots"]
         if not isinstance(v, int) or isinstance(v, bool) or v < 1:
@@ -5374,6 +5373,13 @@ def wait_task(task, grace=0, *, _from_run=False):
         delay = min(delay * 2, poll)
 
 
+def min_quota_problem(cfg):
+    q = cfg.get("minQuota", 0)
+    if isinstance(q, bool) or not isinstance(q, (int, float)) or not 0 <= q < 100:
+        return f"minQuota: {q!r}, expected a percent from 0 to below 100 (0 turns the check off)"
+    return None
+
+
 def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, tier=None, goal_id=None):
     # `names`: one worker or several ("a,b"); the task waits for whichever frees a slot first.
     names = [n for n in (names.split(",") if isinstance(names, str) else names) if n]
@@ -5384,6 +5390,8 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         if kind not in TYPES:
             sys.exit(f"muster: worker {name!r} has unknown type {kind!r} ({', '.join(TYPES)})")
     t = tier_config(cfg, tier) if tier else None  # before anything is written
+    if min_quota_problem(cfg):  # the detached runner would hit it only once a quota is read
+        sys.exit(f"muster: {min_quota_problem(cfg)}")
     prompt = os.path.join(task, "prompt.md")
     if not os.path.isfile(prompt) or not os.path.isdir(cwd):
         sys.exit(f"muster: need {prompt} and an existing cwd {cwd}")
@@ -5452,10 +5460,14 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         prefer = t.get("prefer") or []
         names = sorted(names, key=lambda n: n not in prefer)
     try:
-        if read_text(os.path.join(task, "status")).startswith("canceled"):
-            return 0  # canceled before its runner started
+        status = read_text(os.path.join(task, "status")).strip()
     except OSError:
-        pass
+        status = ""
+    if status.startswith("canceled"):
+        return 0  # canceled before its runner started
+    if live(read_meta(task), status):
+        # Its runner and worker still use the dir: a second run would rewrite meta and delete the stream it writes.
+        sys.exit(f"muster: {task} is still {status.split(',')[0]}; cancel it or rerun in a new task dir")
     os.makedirs(runs, exist_ok=True)
     # Double-fork into a new session so killing the launching process or its process group does not stop the task.
     sys.stdout.flush()
