@@ -2572,6 +2572,7 @@ class TaskTier(unittest.TestCase):
             self.assertEqual(pathlib.Path(d, "args").read_text().split(),
                              ["-p", "--output-format", "stream-json", "--verbose", "--model", "x",
                               "--effort", "high"])
+            self.assertEqual(M.read_meta(str(task))["effort"], "high")
 
             cx = fake_cli(d, "cx", f'cat >/dev/null\necho "$@" > "{d}/cx-args"\n')
             home = pathlib.Path(d, "codex-home")

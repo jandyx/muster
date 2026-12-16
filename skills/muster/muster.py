@@ -5406,6 +5406,11 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
     extra = [expand(a) for a in worker.get("args", [])] + [expand(a) for a in tier_args(t, name, kind)]
     started_model = next((b for a, b in reversed(list(zip(extra, extra[1:])))
                           if a == "--model" or (kind == "codex" and a == "-m")), None)
+    started_effort = next((a.split("=", 1)[1] if "=" in a else extra[i + 1]
+                           for i, a in reversed(list(enumerate(extra)))
+                           if a.startswith("--effort=") or (a == "--effort" and i + 1 < len(extra))), None)
+    if started_effort:  # claude streams never print their effort; the launch flag is the source
+        append_meta(task, effort=started_effort)
     log_event(task, "started", cfg=cfg, worker=name, type=kind, model=started_model, pid=os.getpid())
     try:
         mark_start(task, cwd)
