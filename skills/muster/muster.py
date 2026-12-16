@@ -400,32 +400,38 @@ CLAUDE_WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
 
 
 def _claude_snapshot(info, observed):
-    spans = info.get("unifiedWindows") if isinstance(info, dict) else None
-    if not isinstance(spans, dict):
+    if not isinstance(info, dict):
         return None
+    overage = info.get("overageStatus") == "allowed"
+    spans = info.get("unifiedWindows")
+    if not isinstance(spans, dict) or not spans:
+        spans = {info.get("rateLimitType"): info}  # no windows: the event's own top-level limit is the one window
     windows = []
     for key, w in spans.items():
-        if not (isinstance(w, dict) and type(w.get("utilization")) in (int, float)
-                and type(w.get("resetsAt")) in (int, float)):
+        if not isinstance(w, dict) or type(w.get("resetsAt")) not in (int, float):
             continue
+        rejected, used = w.get("status") == "rejected", w.get("utilization")
+        if type(used) not in (int, float) or not 0 <= used <= sys.float_info.max:
+            if not rejected:
+                continue
+            used = 1  # refused without a utilization: spent
         try:
             datetime.datetime.fromtimestamp(w["resetsAt"])
         except (ValueError, OverflowError, OSError):
             continue
-        used = _clean_percent(w["utilization"] * 100)
-        windows.append({"label": CLAUDE_WINDOWS.get(key, key), "left_percent": _clean_percent(100 - used),
-                        "used_percent": used, "resets_at": w["resetsAt"], "rejected": w.get("status") == "rejected"})
+        windows.append({"label": CLAUDE_WINDOWS.get(key) or re.sub(r"\W", "", str(key or ""))[:16],
+                        "left_percent": _clean_percent(100 - used * 100), "used_percent": _clean_percent(used * 100),
+                        "resets_at": w["resetsAt"], "blocks": rejected or (used >= 1 and not overage)})
     if not windows:
         return None
-    # A rejected window is the one that blocks, so its reset is when the worker is back.
-    window = next((w for w in windows if w["rejected"]), None) or _pick_bottleneck(windows)
-    overage = info.get("overageStatus") == "allowed"
-    rejected = info.get("status") == "rejected" or window["rejected"]
+    # A blocking window's reset is when the worker is back; with several, the last of them to reset.
+    blocking = [w for w in windows if w["blocks"]]
+    window = max(blocking, key=lambda w: w["resets_at"]) if blocking else _pick_bottleneck(windows)
     return {
         "left_percent": window["left_percent"],
         "used_percent": window["used_percent"],
         "resets_at": window["resets_at"],
-        "reached": rejected or (window["left_percent"] <= 0 and not overage),
+        "reached": info.get("status") == "rejected" or bool(blocking),
         "plan": None,
         "observed": observed,
         "source": "stream",
@@ -437,7 +443,8 @@ def _claude_snapshot(info, observed):
 
 @functools.lru_cache(maxsize=64)
 def stream_quota(path, mtime_ns, size):
-    """The last rate_limit_event in a claude task's stream.jsonl, as a quota snapshot."""
+    """The last rate_limit_event in the final 512 KiB of a claude task's stream.jsonl, as a quota snapshot; None
+    when there is none there, or the last one is unreadable (an older one may no longer hold)."""
     limit = 512 * 1024
     with open(path, "rb") as f:
         f.seek(max(0, size - limit))
@@ -448,13 +455,12 @@ def stream_quota(path, mtime_ns, size):
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
-            continue
+            continue  # a line still being written
         if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
             continue
-        observed = _parse_iso_utc(event.get("written_at")) or mtime_ns / 1_000_000_000
-        snap = _claude_snapshot(event.get("rate_limit_info"), observed)
-        if snap:
-            return snap
+        # Without written_at the reading has no time of its own (the file's mtime moves with every later line),
+        # so it is never taken as newer than a quota record.
+        return _claude_snapshot(event.get("rate_limit_info"), _parse_iso_utc(event.get("written_at")))
     return None
 
 
@@ -470,8 +476,9 @@ def _task_worker(stream_path):
     return _stream_worker[stream_path]
 
 
-def claude_stream_quota(runs, name, now_ts=None):
-    """The quota a claude worker's newest task streamed; Claude Code reports it on every call, so no request is made."""
+def claude_stream_quotas(runs, now_ts=None):
+    """{worker: quota its newest task streamed} for every claude worker, from one scan of runsDir; Claude Code
+    reports it on every call, so no request is made."""
     # shortcut: keyed by worker name, so two workers on one account each read only their own tasks; key by account if that matters.
     streams = []
     for path in glob.iglob(os.path.join(glob.escape(runs), "*", "*", "stream.jsonl")):
@@ -480,13 +487,16 @@ def claude_stream_quota(runs, name, now_ts=None):
         except OSError:
             continue
         streams.append((stat.st_mtime_ns, stat.st_size, path))
-    newest = next((s for s in sorted(streams, reverse=True) if _task_worker(s[2]) == name), None)
-    try:
-        snapshot = stream_quota(newest[2], newest[0], newest[1]) if newest else None
-    except OSError:
-        return None
+    found = {}
+    for mtime_ns, size, path in sorted(streams, reverse=True):
+        worker = _task_worker(path)
+        if worker and worker not in found:
+            try:
+                found[worker] = stream_quota(path, mtime_ns, size)
+            except OSError:
+                found[worker] = None
     current = time.time() if now_ts is None else now_ts
-    return snapshot if snapshot and snapshot["resets_at"] > current else None
+    return {w: s for w, s in found.items() if s and s["resets_at"] > current}
 
 
 def parse_codex_usage(body, now_ts=None):
@@ -1515,15 +1525,17 @@ def _write_quota_records(runs, records):
     os.replace(path + ".tmp", path)
 
 
-def clear_quota_records(runs, names):
-    if not names or not os.path.exists(os.path.join(runs, ".quota.json")):
+def clear_quota_records(runs, healed):
+    """`healed`: worker name -> the snapshot that showed its record stale. Checked again under the lock: another
+    runner may have written a newer record since."""
+    if not healed or not os.path.exists(os.path.join(runs, ".quota.json")):
         return
     with open(os.path.join(runs, ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         records = quota_records(runs)
         changed = False
-        for name in names:
-            if name in records:
+        for name, snapshot in healed.items():
+            if _record_healed(records.get(name), snapshot):
                 del records[name]
                 changed = True
         if changed:
@@ -1563,10 +1575,10 @@ def _record_healed(record, snapshot):
     return False
 
 
-def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=None):
+def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=None, streamed=None):
     """(Quota snapshot or None, epoch until which the worker is out of quota or 0). Any worker type can carry a
     record from a failed run; Codex and agy also supply live snapshots, and a claude worker the one its last task
-    streamed (needs `runs` and the worker's `name`)."""
+    streamed (needs `runs` and the worker's `name`; `streamed`, from claude_stream_quotas, saves a scan per worker)."""
     current = time.time() if now_ts is None else now_ts
     kind = worker.get("type")
     snapshot = None
@@ -1579,7 +1591,7 @@ def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=Non
         entry = (cache or {}).get("agy", {}).get(cmd) if cmd else None
         snapshot = agy_quota(worker, cache_entry=entry, now_ts=current)
     elif kind == "claude" and runs and name:
-        snapshot = claude_stream_quota(runs, name, now_ts=current)
+        snapshot = (claude_stream_quotas(runs, current) if streamed is None else streamed).get(name)
     until = record.get("until", 0) if record else 0
     if until > current and _record_healed(record, snapshot):
         until = 0
@@ -5441,9 +5453,12 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 waiting, resets = [], []
                 records = quota_records(runs)
                 healed = []
+                streamed = claude_stream_quotas(runs) if any(
+                    cfg["workers"][n].get("type") == "claude" for n in names) else {}
                 for n in names:
                     rec = records.get(n, {})
-                    snap, until = worker_quota(cfg["workers"][n], rec, cache=cache, runs=runs, name=n)
+                    snap, until = worker_quota(cfg["workers"][n], rec, cache=cache, runs=runs, name=n,
+                                               streamed=streamed)
                     if rec and not until and _record_healed(rec, snap):
                         healed.append(n)
                     if until:
@@ -5724,19 +5739,20 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
                                 codex_fetcher=codex_fetcher, agy_fetcher=agy_fetcher,
                                 balance_fetcher=balance_fetcher)
     records = quota_records(runs)
-    healed = []
+    healed = {}
     items = []
     live_stamps = []
+    streamed = claude_stream_quotas(runs, current)
     for name, w in cfg["workers"].items():
         rec = records.get(name, {})
-        snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current, runs=runs, name=name)
+        snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current, runs=runs, name=name, streamed=streamed)
         balance, bal_observed = _balance_entry(w, cache)
         if snapshot and snapshot.get("source") == "live" and snapshot.get("observed"):
             live_stamps.append(snapshot["observed"])
         if balance and bal_observed:
             live_stamps.append(bal_observed)
         if rec and not until and _record_healed(rec, snapshot):
-            healed.append(name)
+            healed[name] = snapshot
         items.append({
             "name": name,
             "type": w["type"],

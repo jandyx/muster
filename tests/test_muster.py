@@ -1178,21 +1178,21 @@ class CodexQuota(unittest.TestCase):
         self.claude_stream("new", "c", 0.34, 0.875, stamp=2000)
         self.claude_stream("other", "d", 0.99, 0.99, stamp=3000)
         written = M._parse_iso_utc("2026-12-01T10:00:00Z")
-        self.assertEqual(M.claude_stream_quota(str(self.root), "c"), {
+        self.assertEqual(M.claude_stream_quotas(str(self.root)).get("c"), {
             "left_percent": 12.5, "used_percent": 87.5, "resets_at": self.until + 3600, "reached": False,
             "plan": None, "observed": written, "source": "stream", "credits": False,
             "windows": [{"label": "5h", "left_percent": 66, "resets_at": self.until},
                         {"label": "7d", "left_percent": 12.5, "resets_at": self.until + 3600}]})
-        self.assertIsNone(M.claude_stream_quota(str(self.root), "nobody"))
+        self.assertIsNone(M.claude_stream_quotas(str(self.root)).get("nobody"))
         # Without runs and name a claude worker still has no snapshot, as before.
         self.assertEqual(M.worker_quota({"type": "claude"}, {}), (None, 0))
 
     def test_claude_stream_with_elapsed_reset_or_no_event_is_ignored(self):
         task = self.claude_stream("t", "c", 0.5, 0.5)
-        self.assertIsNotNone(M.claude_stream_quota(str(self.root), "c"))
-        self.assertIsNone(M.claude_stream_quota(str(self.root), "c", now_ts=self.until + 7200))
+        self.assertIsNotNone(M.claude_stream_quotas(str(self.root)).get("c"))
+        self.assertIsNone(M.claude_stream_quotas(str(self.root), now_ts=self.until + 7200).get("c"))
         (task / "stream.jsonl").write_text(json.dumps({"type": "result"}))
-        self.assertIsNone(M.claude_stream_quota(str(self.root), "c"))
+        self.assertIsNone(M.claude_stream_quotas(str(self.root)).get("c"))
 
     def test_rejected_claude_stream_marks_the_worker_out_and_dispatch_skips_it(self):
         self.cfg["workers"]["a"] = {"type": "claude", "command": fake_cli(self.root, "claude-fail", "exit 9\n")}
@@ -1208,8 +1208,61 @@ class CodexQuota(unittest.TestCase):
         event = json.loads((task / "stream.jsonl").read_text().splitlines()[1])
         event["rate_limit_info"]["unifiedWindows"]["five_hour"]["status"] = "rejected"
         (task / "stream.jsonl").write_text(json.dumps(event))
-        snap = M.claude_stream_quota(str(self.root), "c")
+        snap = M.claude_stream_quotas(str(self.root)).get("c")
         self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until))
+
+    def rewrite_event(self, task, change):
+        event = json.loads((task / "stream.jsonl").read_text().splitlines()[1])
+        change(event["rate_limit_info"])
+        (task / "stream.jsonl").write_text(json.dumps(event))
+
+    def test_several_rejected_windows_block_until_the_last_of_them_resets(self):
+        task = self.claude_stream("t", "c", 1.0, 0.5, status="rejected")
+        self.rewrite_event(task, lambda info: info["unifiedWindows"]["seven_day"].update(status="rejected"))
+        snap = M.claude_stream_quotas(str(self.root), now_ts=self.until + 10).get("c")
+        self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until + 3600))
+
+    def test_a_rejection_without_windows_is_read_from_the_top_level_and_beats_an_older_event(self):
+        task = self.claude_stream("t", "c", 0.1, 0.1)
+        newest = {"type": "rate_limit_event", "written_at": "2026-12-01T11:00:00Z", "rate_limit_info": {
+            "status": "rejected", "resetsAt": self.until + 60, "rateLimitType": "five_hour"}}
+        with (task / "stream.jsonl").open("a") as f:
+            f.write("\n" + json.dumps(newest))
+        snap = M.claude_stream_quotas(str(self.root)).get("c")
+        self.assertEqual((snap["reached"], snap["resets_at"], snap["windows"][0]["label"]), (True, self.until + 60, "5h"))
+        # An unreadable newest event is unknown, not the older reading it replaced.
+        with (task / "stream.jsonl").open("a") as f:
+            f.write("\n" + json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}}))
+        self.assertIsNone(M.claude_stream_quotas(str(self.root)).get("c"))
+
+    def test_a_nearly_spent_window_is_not_out_and_odd_windows_are_cleaned(self):
+        task = self.claude_stream("t", "c", 0.9999, 10 ** 400)
+        self.rewrite_event(task, lambda info: info["unifiedWindows"].update(
+            {"new\nkind": {"utilization": 0.5, "resetsAt": self.until, "status": "allowed"}}))
+        snap = M.claude_stream_quotas(str(self.root)).get("c")
+        self.assertFalse(snap["reached"])
+        self.assertEqual([w["label"] for w in snap["windows"]], ["5h", "newkind"])
+
+    def test_a_reading_without_written_at_never_heals_a_record(self):
+        self.cfg["workers"]["a"] = {"type": "claude", "command": "claude"}
+        self.claude_stream("t", "a", 0.1, 0.2, written=None)
+        self.quota.write_text(json.dumps({"a": {"until": self.until, "reason": "usage limit",
+                                                "recorded_at": 1000, "brief": False}}))
+        _, items = M.workers_view(self.cfg)
+        self.assertEqual((items[0]["left_percent"], items[0]["out_until"]), (80, self.until))
+        self.assertIn("a", json.loads(self.quota.read_text()))
+
+    def test_clearing_a_healed_record_checks_the_current_record_again(self):
+        healed = {"a": {"reached": False, "source": "stream", "observed": 2000}}
+        for recorded, kept in ((3000, True), (1000, False)):
+            self.quota.write_text(json.dumps({"a": {"until": self.until, "recorded_at": recorded, "brief": False}}))
+            M.clear_quota_records(str(self.root), healed)
+            self.assertEqual("a" in json.loads(self.quota.read_text()), kept)
+
+    def test_a_given_stream_scan_is_used_instead_of_a_new_one(self):
+        snap = {"reached": False, "resets_at": self.until}
+        self.assertIs(M.worker_quota({"type": "claude"}, {}, runs=str(self.root / "missing"), name="c",
+                                     streamed={"c": snap})[0], snap)
 
     def test_newer_claude_stream_heals_a_spent_quota_record(self):
         self.cfg["workers"]["a"] = {"type": "claude", "command": "claude"}
