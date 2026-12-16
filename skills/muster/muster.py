@@ -1606,11 +1606,10 @@ def _record_healed(record, snapshot):
     return False
 
 
-def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=None, floor=0):
+def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=None):
     """(Quota snapshot or None, epoch until which the worker is out of quota or 0). Any worker type can carry a
     record from a failed run; Codex, agy and OpenCode Go also supply live snapshots, and any other claude worker the
-    one its last task streamed (needs `runs` and the worker's `name`). Below `floor` percent left counts as out until
-    the reset."""
+    one its last task streamed (needs `runs` and the worker's `name`)."""
     current = time.time() if now_ts is None else now_ts
     kind = worker.get("type")
     snapshot = None
@@ -1632,7 +1631,7 @@ def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=Non
     until = record.get("until", 0) if record else 0
     if until > current and _record_healed(record, snapshot):
         until = 0
-    if snapshot and (snapshot["reached"] or snapshot["left_percent"] < floor):
+    if snapshot and snapshot["reached"]:
         until = max(until, snapshot.get("resets_at") or (current + QUOTA_SKIP_S))
     return snapshot, until if until > current else 0
 
@@ -5568,10 +5567,13 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 waiting, resets = [], []
                 records = quota_records(runs)
                 healed = []
-                for n in names:
+                quotas = {n: worker_quota(cfg["workers"][n], records.get(n, {}), cache=cache, runs=runs, name=n)
+                          for n in names}
+                floor = cfg.get("minQuota", 0)
+                # Below minQuota a worker goes last, not out: it still takes the task when no other worker can.
+                for n in sorted(names, key=lambda n: bool(quotas[n][0]) and quotas[n][0]["left_percent"] < floor):
                     rec = records.get(n, {})
-                    snap, until = worker_quota(cfg["workers"][n], rec, cache=cache, runs=runs, name=n,
-                                               floor=cfg.get("minQuota", 0))
+                    snap, until = quotas[n]
                     if rec and not until and _record_healed(rec, snap):
                         healed.append(n)
                     if until:
@@ -5862,8 +5864,7 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
     live_stamps = []
     for name, w in cfg["workers"].items():
         rec = records.get(name, {})
-        snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current, runs=runs, name=name,
-                                       floor=cfg.get("minQuota", 0))
+        snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current, runs=runs, name=name)
         balance, bal_observed = _balance_entry(w, cache)
         if snapshot and snapshot.get("source") == "live" and snapshot.get("observed"):
             live_stamps.append(snapshot["observed"])
