@@ -5478,8 +5478,11 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         # `prefer` moves listed workers to the front, after the fence; a stable sort adds nothing and keeps order.
         prefer = t.get("prefer") or []
         names = sorted(names, key=lambda n: n not in prefer)
-    if state.startswith("canceled"):
-        return 0  # canceled before its runner started
+    try:
+        if read_text(os.path.join(task, "status")).startswith("canceled"):
+            return 0  # canceled before its runner started
+    except OSError:
+        pass
     os.makedirs(runs, exist_ok=True)
     # Double-fork into a new session so killing the launching process or its process group does not stop the task.
     sys.stdout.flush()
