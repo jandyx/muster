@@ -1652,7 +1652,7 @@ export const register: Register = on => {
           {!isWorkersFolded &&
             workers.items.map(w => {
               const go = w.balance_provider === 'opencode-go'
-              const provider = go ? 'OpenCode Go · ' : w.balance_provider === 'deepseek' ? 'DeepSeek · ' : ''
+              const provider = go ? ' · OpenCode Go' : w.balance_provider === 'deepseek' ? ' · DeepSeek' : ''
               const isOut = w.out_until * 1000 > now
               if (isOut) {
                 return (
@@ -1662,8 +1662,8 @@ export const register: Register = on => {
                     {'  '}
                     <Text dimColor>{'─'.repeat(QUOTA_BAR)}</Text>
                     {'  '}
-                    {provider}
                     <Text color="error">OUT until {fmtShortDate(w.out_until)}</Text>
+                    <Text dimColor>{provider}</Text>
                   </Text>
                 )
               }
@@ -1671,8 +1671,8 @@ export const register: Register = on => {
                 const barColor = w.left_percent <= 0 && !w.credits ? 'error' : w.left_percent <= LOW_QUOTA ? 'warning' : 'success'
                 const bar = quotaBarParts(w.left_percent)
                 const main = bottleneckWindow(w.windows)
-                const others = main ? w.windows.filter(win => win !== main && win.label) : []
-                const extra = others.length > 0 ? ` (${others.map(win => `${win.label} ${win.left_percent}%`).join(', ')})` : ''
+                const details = w.windows.filter(win => win !== main && win.label).map(win => `${win.label} ${win.left_percent}%`)
+                if (go && main) details.unshift(main.label)
                 const creditNote = w.left_percent <= 0 && w.credits ? ' (credits)' : ''
                 const reset = w.resets_at ? ` · resets ${fmtShortDate(w.resets_at)}` : ''
                 return (
@@ -1683,22 +1683,11 @@ export const register: Register = on => {
                     {bar.fill && <Text color={barColor}>{bar.fill}</Text>}
                     {bar.rest && <Text dimColor>{bar.rest}</Text>}
                     {'  '}
-                    {provider}
-                    {go && main && `${main.label} `}
-                    <Text color={barColor}>{go ? w.left_percent : String(w.left_percent).padStart(3)}% left</Text>
-                    {extra}
+                    <Text color={barColor}>{String(w.left_percent).padStart(3)}% left</Text>
+                    {details.length > 0 && ` (${details.join(', ')})`}
                     {creditNote}
                     {reset}
-                  </Text>
-                )
-              }
-              if (w.billing === 'metered' && w.balance) {
-                return (
-                  <Text dimColor>
-                    {'  '}
-                    <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
-                    {'  '}
-                    {provider}metered · <Text color={balanceColor(w.balance)}>{fmtBalance(w.balance)}</Text> left
+                    {provider}
                   </Text>
                 )
               }
@@ -1707,9 +1696,12 @@ export const register: Register = on => {
                 <Text dimColor>
                   {'  '}
                   <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
-                  {'  '}
-                  {provider}
-                  {w.billing === 'metered' && !provider ? 'metered' : <Text color={w.error ? 'warning' : undefined}>{note}</Text>}
+                  {' '.repeat(QUOTA_BAR + 4)}
+                  {w.billing === 'metered' && w.balance ? (
+                    <Text><Text color={balanceColor(w.balance)}>{fmtBalance(w.balance)}</Text> left{provider} · metered</Text>
+                  ) : (
+                    <Text color={w.error ? 'warning' : undefined}>{w.billing === 'metered' && !provider ? 'metered' : note}{provider}</Text>
+                  )}
                 </Text>
               )
             })}
