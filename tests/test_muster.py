@@ -1170,6 +1170,9 @@ def make_task(root, title="t", run="run"):
     return task
 
 
+CLAUDE_WORKERS = {"a", "b", "c", "d"}
+
+
 class CodexQuota(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1240,21 +1243,24 @@ class CodexQuota(unittest.TestCase):
         self.claude_stream("new", "c", 0.34, 0.875, stamp=2000)
         self.claude_stream("other", "d", 0.99, 0.99, stamp=3000)
         written = M._parse_iso_utc("2026-12-01T10:00:00Z")
-        self.assertEqual(M.claude_stream_quotas(str(self.root)).get("c"), {
+        self.assertEqual(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c"), {
             "left_percent": 12.5, "used_percent": 87.5, "resets_at": self.until + 3600, "reached": False,
             "plan": None, "observed": written, "source": "stream", "credits": False,
             "windows": [{"label": "5h", "left_percent": 66, "resets_at": self.until},
                         {"label": "7d", "left_percent": 12.5, "resets_at": self.until + 3600}]})
-        self.assertIsNone(M.claude_stream_quotas(str(self.root)).get("nobody"))
+        self.assertNotIn("nobody", M.claude_stream_quotas(str(self.root), {"nobody"}))
+        # Only the workers asked for are read.
+        self.assertEqual(set(M.claude_stream_quotas(str(self.root), {"d"})), {"d"})
+        self.assertEqual(M.claude_stream_quotas(str(self.root), set()), {})
         # Without runs and name a claude worker still has no snapshot, as before.
         self.assertEqual(M.worker_quota({"type": "claude"}, {}), (None, 0))
 
     def test_claude_stream_with_elapsed_reset_or_no_event_is_ignored(self):
         task = self.claude_stream("t", "c", 0.5, 0.5)
-        self.assertIsNotNone(M.claude_stream_quotas(str(self.root)).get("c"))
-        self.assertIsNone(M.claude_stream_quotas(str(self.root), now_ts=self.until + 7200).get("c"))
+        self.assertIsNotNone(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c"))
+        self.assertIsNone(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS, now_ts=self.until + 7200).get("c"))
         (task / "stream.jsonl").write_text(json.dumps({"type": "result"}))
-        self.assertIsNone(M.claude_stream_quotas(str(self.root)).get("c"))
+        self.assertIsNone(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c"))
 
     def test_rejected_claude_stream_marks_the_worker_out_and_dispatch_skips_it(self):
         self.cfg["workers"]["a"] = {"type": "claude", "command": fake_cli(self.root, "claude-fail", "exit 9\n")}
@@ -1270,14 +1276,14 @@ class CodexQuota(unittest.TestCase):
         started = self.claude_stream("new", "c", 0.1, 0.1, stamp=2000)
         (started / "stream.jsonl").write_text(json.dumps({"type": "system", "subtype": "init"}))
         os.utime(started / "stream.jsonl", (2000, 2000))
-        self.assertEqual(M.claude_stream_quotas(str(self.root)).get("c")["left_percent"], 10)
+        self.assertEqual(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c")["left_percent"], 10)
 
     def test_a_task_dir_rerun_on_another_worker_moves_its_reading(self):
         self.claude_stream("t", "a", 0.9, 0.5, stamp=1000)
-        self.assertEqual(M.claude_stream_quotas(str(self.root)).get("a")["left_percent"], 10)
+        self.assertEqual(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("a")["left_percent"], 10)
         self.claude_stream("t", "b", 0.2, 0.25, stamp=2000)
-        self.assertIsNone(M.claude_stream_quotas(str(self.root)).get("a"))
-        self.assertEqual(M.claude_stream_quotas(str(self.root)).get("b")["left_percent"], 75)
+        self.assertIsNone(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("a"))
+        self.assertEqual(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("b")["left_percent"], 75)
 
     def test_a_rerun_removes_the_previous_runs_stream(self):
         # The previous run streamed a's spent quota; the rerun goes to b before any new stream exists.
@@ -1298,7 +1304,7 @@ class CodexQuota(unittest.TestCase):
         event = json.loads((task / "stream.jsonl").read_text().splitlines()[1])
         event["rate_limit_info"]["unifiedWindows"]["five_hour"]["status"] = "rejected"
         (task / "stream.jsonl").write_text(json.dumps(event))
-        snap = M.claude_stream_quotas(str(self.root)).get("c")
+        snap = M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c")
         self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until))
 
     def test_min_quota_tries_a_worker_below_it_last(self):
@@ -1380,9 +1386,11 @@ class CodexQuota(unittest.TestCase):
         (self.task / "meta").write_text(meta)
         (self.task / "status").write_text("running\n")
         (self.task / "stream.jsonl").write_text("{}\n")
+        self.cfg["only"] = {"b": ["/nowhere/*"]}  # a refusal must not write into the live dir either
         with self.assertRaises(SystemExit):
             self.run_workers("b")
-        self.assertEqual(((self.task / "meta").read_text(), (self.task / "stream.jsonl").exists()), (meta, True))
+        self.assertEqual(((self.task / "meta").read_text(), (self.task / "status").read_text(),
+                          (self.task / "stream.jsonl").exists()), (meta, "running\n", True))
 
     def rewrite_event(self, task, change):
         event = json.loads((task / "stream.jsonl").read_text().splitlines()[1])
@@ -1392,7 +1400,7 @@ class CodexQuota(unittest.TestCase):
     def test_several_rejected_windows_block_until_the_last_of_them_resets(self):
         task = self.claude_stream("t", "c", 1.0, 0.5, status="rejected")
         self.rewrite_event(task, lambda info: info["unifiedWindows"]["seven_day"].update(status="rejected"))
-        snap = M.claude_stream_quotas(str(self.root), now_ts=self.until + 10).get("c")
+        snap = M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS, now_ts=self.until + 10).get("c")
         self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until + 3600))
 
     def test_a_rejection_without_windows_is_read_from_the_top_level_and_beats_an_older_event(self):
@@ -1401,20 +1409,48 @@ class CodexQuota(unittest.TestCase):
             "status": "rejected", "resetsAt": self.until + 60, "rateLimitType": "five_hour"}}
         with (task / "stream.jsonl").open("a") as f:
             f.write("\n" + json.dumps(newest))
-        snap = M.claude_stream_quotas(str(self.root)).get("c")
+        snap = M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c")
         self.assertEqual((snap["reached"], snap["resets_at"], snap["windows"][0]["label"]), (True, self.until + 60, "5h"))
         # An unreadable newest event is unknown, not the older reading it replaced.
         with (task / "stream.jsonl").open("a") as f:
             f.write("\n" + json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}}))
-        self.assertIsNone(M.claude_stream_quotas(str(self.root)).get("c"))
+        self.assertIsNone(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c"))
 
     def test_a_nearly_spent_window_is_not_out_and_odd_windows_are_cleaned(self):
-        task = self.claude_stream("t", "c", 0.9999, 10 ** 400)
+        task = self.claude_stream("t", "c", 0.9999, 0.5)
         self.rewrite_event(task, lambda info: info["unifiedWindows"].update(
             {"new\nkind": {"utilization": 0.5, "resetsAt": self.until, "status": "allowed"}}))
-        snap = M.claude_stream_quotas(str(self.root)).get("c")
+        snap = M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c")
         self.assertFalse(snap["reached"])
-        self.assertEqual([w["label"] for w in snap["windows"]], ["5h", "newkind"])
+        self.assertEqual([w["label"] for w in snap["windows"]], ["5h", "7d", "newkind"])
+
+    def test_an_oversized_utilization_reads_as_spent(self):
+        self.claude_stream("t", "c", 0.5, 10 ** 307)  # x100 is past what float() takes
+        snap = M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c")
+        self.assertEqual((snap["reached"], snap["left_percent"], snap["resets_at"]), (True, 0, self.until + 3600))
+
+    def test_a_top_level_rejection_of_a_limit_without_a_window_sets_the_reset(self):
+        task = self.claude_stream("t", "c", 0.2, 0.2)
+        self.rewrite_event(task, lambda info: info.update(status="rejected", rateLimitType="seven_day_opus",
+                                                          resetsAt=self.until + 600))
+        snap = M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c")
+        self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until + 600))
+
+    def test_agy_streams_are_not_read_for_claude_quota(self):
+        task = self.claude_stream("t", "c", 0.2, 0.2)
+        (task / "meta").write_text("worker=c\ntype=agy\n")
+        self.assertEqual(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS), {})
+
+    def test_a_long_newest_stream_without_an_event_in_its_tail_hides_older_readings(self):
+        self.claude_stream("old", "c", 1.0, 0.4, status="rejected", stamp=1000)
+        new = self.claude_stream("new", "c", 0.1, 0.1, stamp=2000)
+        (new / "stream.jsonl").write_text((new / "stream.jsonl").read_text() + "\n" + "x" * (512 * 1024))
+        os.utime(new / "stream.jsonl", (2000, 2000))
+        self.assertNotIn("c", M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS))
+        # A short newest stream with no event is a task that made no call yet: the older reading still counts.
+        (new / "stream.jsonl").write_text("{}")
+        os.utime(new / "stream.jsonl", (2000, 2000))
+        self.assertTrue(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS)["c"]["reached"])
 
     def test_a_reading_without_written_at_never_heals_a_record(self):
         self.cfg["workers"]["a"] = {"type": "claude", "command": "claude"}

@@ -407,15 +407,14 @@ def _claude_snapshot(info, observed):
     if not isinstance(info, dict):
         return None
     overage = info.get("overageStatus") == "allowed"
-    spans = info.get("unifiedWindows")
-    if not isinstance(spans, dict) or not spans:
-        spans = {info.get("rateLimitType"): info}  # no windows: the event's own top-level limit is the one window
+    spans = dict(info["unifiedWindows"]) if isinstance(info.get("unifiedWindows"), dict) else {}
+    spans.setdefault(info.get("rateLimitType"), info)  # the limit the event names at its top level is a window too
     windows = []
     for key, w in spans.items():
         if not isinstance(w, dict) or type(w.get("resetsAt")) not in (int, float):
             continue
         rejected, used = w.get("status") == "rejected", w.get("utilization")
-        if type(used) not in (int, float) or not 0 <= used <= sys.float_info.max:
+        if type(used) not in (int, float) or not used >= 0:
             if not rejected:
                 continue
             used = 1  # refused without a utilization: spent
@@ -423,9 +422,10 @@ def _claude_snapshot(info, observed):
             datetime.datetime.fromtimestamp(w["resetsAt"])
         except (ValueError, OverflowError, OSError):
             continue
+        blocks, used = rejected or (used >= 1 and not overage), min(used, 1)
         windows.append({"label": CLAUDE_WINDOWS.get(key) or re.sub(r"\W", "", str(key or ""))[:16],
                         "left_percent": _clean_percent(100 - used * 100), "used_percent": _clean_percent(used * 100),
-                        "resets_at": w["resetsAt"], "blocks": rejected or (used >= 1 and not overage)})
+                        "resets_at": w["resetsAt"], "blocks": blocks})
     if not windows:
         return None
     # A blocking window's reset is when the worker is back; with several, the last of them to reset.
@@ -482,11 +482,19 @@ def stream_quota(path):
     return False if st.st_size <= limit else None
 
 
-def claude_stream_quotas(runs, now_ts=None):
-    """{worker: quota its newest task streamed} for every claude worker, from one scan of runsDir; Claude Code
-    reports it as it runs, so no request is made. A task that has made no call yet has no reading, so the newest of
+def _claude_task_worker(task):
+    m = read_meta(task)
+    return m.get("worker") if m.get("type") == "claude" else None  # agy streams carry no rate_limit_event
+
+
+def claude_stream_quotas(runs, names, now_ts=None):
+    """{worker: quota its newest task streamed} for the claude workers in `names`, from one scan of runsDir; Claude
+    Code reports it as it runs, so no request is made. A task that has made no call yet has no reading, so the newest of
     the worker's last few that has one counts. A task dir holds only its current run's stream: a rerun removes it."""
     # shortcut: keyed by worker name, so two workers on one account each read only their own tasks; key by account if that matters.
+    names = set(names)
+    if not names:
+        return {}
     streams = []
     for path in glob.iglob(os.path.join(glob.escape(runs), "*", "*", "stream.jsonl")):
         try:
@@ -501,8 +509,10 @@ def claude_stream_quotas(runs, now_ts=None):
     found, seen = {}, {}
     # shortcut: reads a worker's last 5 tasks, so a backend that streams no rate_limit_event costs 5 tail reads.
     for key, path in sorted(streams, reverse=True):
-        worker = _stream_cached(_stream_workers, path, key, lambda: read_meta(os.path.dirname(path)).get("worker"))
-        if not worker or worker in found or seen.get(worker, 0) >= 5:
+        if all(w in found or seen.get(w, 0) >= 5 for w in names):
+            break
+        worker = _stream_cached(_stream_workers, path, key, lambda: _claude_task_worker(os.path.dirname(path)))
+        if worker not in names or worker in found or seen.get(worker, 0) >= 5:
             continue
         seen[worker] = seen.get(worker, 0) + 1
         try:
@@ -513,6 +523,7 @@ def claude_stream_quotas(runs, now_ts=None):
             found[worker] = snapshot
     current = time.time() if now_ts is None else now_ts
     return {w: s for w, s in found.items() if s and s["resets_at"] > current}
+
 
 def parse_codex_usage(body, now_ts=None):
     if not isinstance(body, dict):
@@ -1651,7 +1662,7 @@ def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=Non
         if _live_snapshot_valid(live, current):
             snapshot = live
     elif kind == "claude" and runs and name:
-        snapshot = (claude_stream_quotas(runs, current) if streamed is None else streamed).get(name)
+        snapshot = (claude_stream_quotas(runs, {name}, current) if streamed is None else streamed).get(name)
     until = record.get("until", 0) if record else 0
     if until > current and _record_healed(record, snapshot):
         until = 0
@@ -1811,8 +1822,8 @@ def doctor(cfg):
     if "minFreeGB" in cfg and (isinstance(cfg["minFreeGB"], bool) or not isinstance(cfg["minFreeGB"], (int, float))
                                or cfg["minFreeGB"] < 0):
         probs.append(f"minFreeGB: {cfg['minFreeGB']!r}, expected a number of at least 0 (0 turns the check off)")
-    if min_quota_problem(cfg):
-        probs.append(min_quota_problem(cfg))
+    if problem := min_quota_problem(cfg):
+        probs.append(problem)
     if "slots" in cfg:
         v = cfg["slots"]
         if not isinstance(v, int) or isinstance(v, bool) or v < 1:
@@ -5390,8 +5401,8 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         if kind not in TYPES:
             sys.exit(f"muster: worker {name!r} has unknown type {kind!r} ({', '.join(TYPES)})")
     t = tier_config(cfg, tier) if tier else None  # before anything is written
-    if min_quota_problem(cfg):  # the detached runner would hit it only once a quota is read
-        sys.exit(f"muster: {min_quota_problem(cfg)}")
+    if problem := min_quota_problem(cfg):  # the detached runner would hit it only once a quota is read
+        sys.exit(f"muster: {problem}")
     prompt = os.path.join(task, "prompt.md")
     if not os.path.isfile(prompt) or not os.path.isdir(cwd):
         sys.exit(f"muster: need {prompt} and an existing cwd {cwd}")
@@ -5409,6 +5420,14 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
     for dep in after:
         if not os.path.isdir(os.path.join(os.path.dirname(task), dep)):
             sys.exit(f"muster: --after {dep}: no task {dep} next to {task}")
+    try:
+        state = read_text(os.path.join(task, "status")).strip()
+    except OSError:
+        state = ""
+    if live(read_meta(task), state):
+        # Before any refusal writes status or meta: its runner and worker still use the dir, and a rerun would also
+        # delete the stream the worker writes.
+        sys.exit(f"muster: {task} is still {state.split(',')[0]}; cancel it or rerun in a new task dir")
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     # Auto binding check: an active goal requires --goal-id; any launch naming a terminal/invalid goal is refused forever.
     if goal_id is not None:
@@ -5459,15 +5478,8 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
         # `prefer` moves listed workers to the front, after the fence; a stable sort adds nothing and keeps order.
         prefer = t.get("prefer") or []
         names = sorted(names, key=lambda n: n not in prefer)
-    try:
-        status = read_text(os.path.join(task, "status")).strip()
-    except OSError:
-        status = ""
-    if status.startswith("canceled"):
+    if state.startswith("canceled"):
         return 0  # canceled before its runner started
-    if live(read_meta(task), status):
-        # Its runner and worker still use the dir: a second run would rewrite meta and delete the stream it writes.
-        sys.exit(f"muster: {task} is still {status.split(',')[0]}; cancel it or rerun in a new task dir")
     os.makedirs(runs, exist_ok=True)
     # Double-fork into a new session so killing the launching process or its process group does not stop the task.
     sys.stdout.flush()
@@ -5610,8 +5622,7 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 waiting, resets = [], []
                 records = quota_records(runs)
                 healed = []
-                streamed = claude_stream_quotas(runs) if any(
-                    cfg["workers"][n].get("type") == "claude" for n in names) else {}
+                streamed = claude_stream_quotas(runs, [n for n in names if cfg["workers"][n].get("type") == "claude"])
                 quotas = {}
 
                 def quota(n):
@@ -5918,7 +5929,7 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
     healed = {}
     items = []
     live_stamps = []
-    streamed = claude_stream_quotas(runs, current)
+    streamed = claude_stream_quotas(runs, [n for n, w in cfg["workers"].items() if w.get("type") == "claude"], current)
     for name, w in cfg["workers"].items():
         rec = records.get(name, {})
         snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current, runs=runs, name=name, streamed=streamed)
