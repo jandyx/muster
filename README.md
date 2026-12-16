@@ -145,6 +145,7 @@ Install and configure Muster (https://github.com/jandyx/muster) for me:
   "caps":  { "codex": 3, "claude": 5, "agy": 3 },     // tasks at once per worker (by type or by name)
   "slots": 3,                                          // reusable worktree slots per repo (default 3)
   "minFreeGB": 10,                                     // hold tasks queued while the cwd's disk has less free (0: off)
+  "minQuota": 15,                                      // skip a worker with less than this % of quota left (0: off)
   "tiers": {                                         // optional: one setting per task, cheapest that suffices
     "low":      { "prefer": ["deepseek"], "args": { "codex": ["-c", "model_reasoning_effort=\"medium\""] } },
     "standard": { "args": { "codex": ["-c", "model_reasoning_effort=\"high\""] } },
@@ -202,6 +203,7 @@ Claude picks each task's tier; the runner applies `prefer` and `args`. `stats` s
 | `role` | puts a worker whose role fits the task first in that task's list; a fallback-only worker last | only its shape (`doctor`) |
 | `only` | never plans a fenced worker elsewhere | refuses a task that lists it outside its globs (exit 3) |
 | `caps` | passes each task its whole worker list | queues while every listed worker is full, starts on the first to free a slot (priority, then launch order); counts live processes only |
+| `minQuota` | nothing | treats a worker whose quota snapshot shows less than this percent left as out of quota until that window resets, so a task does not start on an account about to run out (default 0, off); a worker with no snapshot is not held back |
 | `minFreeGB` | nothing | keeps a task queued (`waiting for disk`) while the volume holding its cwd has less free space than this (default 10, 0 turns it off); starts it once space frees. The pane's worktree line always shows the free space: yellow under twice the limit, red with `new tasks held` under it |
 | `slots` | runs `muster.py worktree <repo> <task-id> [--check CMD]` for new parallel writers, passing the planned done check when known and single-line. Falls back to a one-off worktree on exit 4 | uses the hint only to rank eligible free slots. Never runs or stores it and never waits for a busy slot. Prefers a free slot with build output whose last completed check passed that exact command, then any free slot with output, then any existing free slot, then a new slot (up to `slots`, default 3). Breaks ties by slot number. Without a usable hint, picks the lowest free slot. Switches `<repo>-muster-<n>` to `muster/<task-id>` keeping ignored build output, and writes a 30-minute lease under `<runsDir>/.slots/` |
 | `tiers` | picks each task's tier by its `when` (the matching `routing` entry's first) or the skill's default rule, and passes `--tier` | moves `prefer` workers to the front of the task's list (after the `only` and `routing` checks), so they win when several have a free slot; appends the tier's `args` after the worker's own |

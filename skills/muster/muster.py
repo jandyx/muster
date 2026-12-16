@@ -1606,10 +1606,11 @@ def _record_healed(record, snapshot):
     return False
 
 
-def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=None):
+def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=None, floor=0):
     """(Quota snapshot or None, epoch until which the worker is out of quota or 0). Any worker type can carry a
     record from a failed run; Codex, agy and OpenCode Go also supply live snapshots, and any other claude worker the
-    one its last task streamed (needs `runs` and the worker's `name`)."""
+    one its last task streamed (needs `runs` and the worker's `name`). Below `floor` percent left counts as out until
+    the reset."""
     current = time.time() if now_ts is None else now_ts
     kind = worker.get("type")
     snapshot = None
@@ -1631,7 +1632,7 @@ def worker_quota(worker, record, *, cache=None, now_ts=None, runs=None, name=Non
     until = record.get("until", 0) if record else 0
     if until > current and _record_healed(record, snapshot):
         until = 0
-    if snapshot and snapshot["reached"]:
+    if snapshot and (snapshot["reached"] or snapshot["left_percent"] < floor):
         until = max(until, snapshot.get("resets_at") or (current + QUOTA_SKIP_S))
     return snapshot, until if until > current else 0
 
@@ -1756,7 +1757,7 @@ def detect():
             "config_exists": os.path.isfile(CONFIG)}
 
 
-KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "workers", "routing", "only", "caps", "tiers", "preamble"},
+KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "minQuota", "workers", "routing", "only", "caps", "tiers", "preamble"},
         "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile", "balanceProvider", "contextWindow"},
         "route": {"match", "workers", "preamble", "tiers"}}
 
@@ -1787,6 +1788,9 @@ def doctor(cfg):
     if "minFreeGB" in cfg and (isinstance(cfg["minFreeGB"], bool) or not isinstance(cfg["minFreeGB"], (int, float))
                                or cfg["minFreeGB"] < 0):
         probs.append(f"minFreeGB: {cfg['minFreeGB']!r}, expected a number of at least 0 (0 turns the check off)")
+    if "minQuota" in cfg and (isinstance(cfg["minQuota"], bool) or not isinstance(cfg["minQuota"], (int, float))
+                              or not 0 <= cfg["minQuota"] < 100):
+        probs.append(f"minQuota: {cfg['minQuota']!r}, expected a percent from 0 to below 100 (0 turns the check off)")
     if "slots" in cfg:
         v = cfg["slots"]
         if not isinstance(v, int) or isinstance(v, bool) or v < 1:
@@ -5566,7 +5570,8 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 healed = []
                 for n in names:
                     rec = records.get(n, {})
-                    snap, until = worker_quota(cfg["workers"][n], rec, cache=cache, runs=runs, name=n)
+                    snap, until = worker_quota(cfg["workers"][n], rec, cache=cache, runs=runs, name=n,
+                                               floor=cfg.get("minQuota", 0))
                     if rec and not until and _record_healed(rec, snap):
                         healed.append(n)
                     if until:
@@ -5857,7 +5862,8 @@ def workers_view(cfg, *, refresh=False, now_ts=None,
     live_stamps = []
     for name, w in cfg["workers"].items():
         rec = records.get(name, {})
-        snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current, runs=runs, name=name)
+        snapshot, until = worker_quota(w, rec, cache=cache, now_ts=current, runs=runs, name=name,
+                                       floor=cfg.get("minQuota", 0))
         balance, bal_observed = _balance_entry(w, cache)
         if snapshot and snapshot.get("source") == "live" and snapshot.get("observed"):
             live_stamps.append(snapshot["observed"])

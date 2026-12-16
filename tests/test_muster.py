@@ -1270,6 +1270,27 @@ class CodexQuota(unittest.TestCase):
         snap = M.claude_stream_quota(str(self.root), "c")
         self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until))
 
+    def test_min_quota_skips_a_worker_below_it_until_its_reset(self):
+        self.rollout.write_text(self.event(90, self.until))
+        self.cfg["minQuota"] = 15
+        result = Cli.run_cli(self.cfg, "workers")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.splitlines()[0].split("\t")[-1].startswith("OUT until "))
+        self.assertEqual(self.run_workers("a,b"), 0)
+        self.assertEqual((self.root / "invoked").read_text().strip(), self.cfg["workers"]["b"]["codexHome"])
+
+    def test_min_quota_below_what_is_left_keeps_the_worker(self):
+        self.rollout.write_text(self.event(90, self.until))
+        self.cfg["minQuota"] = 5
+        self.assertEqual(self.run_workers("a,b"), 0)
+        self.assertEqual((self.root / "invoked").read_text().strip(), str(self.home))
+
+    def test_doctor_checks_min_quota(self):
+        for bad in (-1, 100, True, "15"):
+            with self.subTest(bad=bad):
+                self.assertIn("minQuota:", "\n".join(M.doctor({"workers": {}, "minQuota": bad})))
+        self.assertFalse([p for p in M.doctor({"workers": {}, "minQuota": 15}) if p.startswith("minQuota")])
+
     def test_newer_claude_stream_heals_a_spent_quota_record(self):
         self.cfg["workers"]["a"] = {"type": "claude", "command": "claude"}
         self.claude_stream("t", "a", 0.1, 0.2, written="2026-12-01T10:00:00Z")
