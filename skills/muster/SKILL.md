@@ -19,7 +19,7 @@ Read `~/.muster/config.json` (or `MUSTER_CONFIG`) at the start of every run. Bef
 - `only.<worker>`: the only globs that worker may work in; never route elsewhere, not even as a quota fallback. The runner refuses a task that lists it outside them (exit 3); it does not drop it for you.
 - `caps.<worker>` or `caps.<type>`: tasks at once per worker (default codex 3, claude 5, agy 3). The runner queues over the cap.
 - `slots`: reusable worktree slots per repo (default 3) for `muster.py worktree`.
-- `minQuota` (default 0, off): the runner skips a worker whose remaining quota is below this percent until its window resets, as if it were out of quota.
+- `minQuota` (default 0, off): the runner tries a worker whose remaining quota is below this percent last; it still takes the task when no other listed worker can.
 - `minFreeGB` (default 10): the runner holds a task queued, status `queued, waiting for disk: …`, while the cwd's disk has less free. Never lower it to get a task going: free space as step 5 says.
 - `tiers.<low|standard|high>`: optional. `prefer` lists workers moved to the front of a task's worker list (after the `only` and `routing` checks), so they win when several have a free slot; a busy preferred worker does not hold the task back; `args` maps a worker name or type to extra CLI arguments, passed after the worker's own `args`, with a worker name winning over its type; `when` describes which tasks get the tier. A `routing` entry may set `tiers.<name>.when` for its repos. Give a task one with `--tier`.
 - `preamble` and the matching `routing` entry's `preamble`: lines added to every prompt's rules block.

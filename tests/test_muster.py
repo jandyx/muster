@@ -1270,14 +1270,20 @@ class CodexQuota(unittest.TestCase):
         snap = M.claude_stream_quota(str(self.root), "c")
         self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until))
 
-    def test_min_quota_skips_a_worker_below_it_until_its_reset(self):
+    def test_min_quota_tries_a_worker_below_it_last(self):
         self.rollout.write_text(self.event(90, self.until))
         self.cfg["minQuota"] = 15
-        result = Cli.run_cli(self.cfg, "workers")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(result.stdout.splitlines()[0].split("\t")[-1].startswith("OUT until "))
         self.assertEqual(self.run_workers("a,b"), 0)
         self.assertEqual((self.root / "invoked").read_text().strip(), self.cfg["workers"]["b"]["codexHome"])
+        # Not a hard limit: the workers list keeps showing what is left, not OUT.
+        _, items = M.workers_view(self.cfg)
+        self.assertEqual((items[0]["left_percent"], items[0]["out_until"]), (10, 0))
+
+    def test_min_quota_still_uses_a_low_worker_when_no_other_can(self):
+        self.rollout.write_text(self.event(90, self.until))
+        self.cfg["minQuota"] = 15
+        self.assertEqual(self.run_workers("a"), 0)
+        self.assertEqual((self.root / "invoked").read_text().strip(), str(self.home))
 
     def test_min_quota_below_what_is_left_keeps_the_worker(self):
         self.rollout.write_text(self.event(90, self.until))
