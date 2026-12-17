@@ -671,6 +671,8 @@ const bottleneckWindow = (windows: WorkerWindow[]) =>
     null,
   )
 
+const windowOrder = (label: string) => label === '5h' ? 0 : label === '7d' ? 1 : 2
+
 const fmtBalance = (balance: WorkerBalance) => {
   const prefix = balance.currency === 'CNY' ? '¥' : balance.currency === 'USD' ? '$' : `${balance.currency} `
   const amount = Math.abs(balance.total).toFixed(2)
@@ -1651,30 +1653,19 @@ export const register: Register = on => {
           </Button>
           {!isWorkersFolded &&
             workers.items.map(w => {
-              const go = w.balance_provider === 'opencode-go'
-              const provider = go ? ' · OpenCode Go' : w.balance_provider === 'deepseek' ? ' · DeepSeek' : ''
               const isOut = w.out_until * 1000 > now
-              if (isOut) {
-                return (
-                  <Text>
-                    {'  '}
-                    <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
-                    {'  '}
-                    <Text dimColor>{'─'.repeat(QUOTA_BAR)}</Text>
-                    {'  '}
-                    <Text color="error">OUT until {fmtShortDate(w.out_until)}</Text>
-                    <Text dimColor>{provider}</Text>
-                  </Text>
-                )
-              }
-              if (w.left_percent !== null) {
-                const barColor = w.left_percent <= 0 && !w.credits ? 'error' : w.left_percent <= LOW_QUOTA ? 'warning' : 'success'
-                const bar = quotaBarParts(w.left_percent)
-                const main = bottleneckWindow(w.windows)
-                const details = w.windows.filter(win => win !== main && win.label).map(win => `${win.label} ${win.left_percent}%`)
-                if (go && main) details.unshift(main.label)
-                const creditNote = w.left_percent <= 0 && w.credits ? ' (credits)' : ''
-                const reset = w.resets_at ? ` · resets ${fmtShortDate(w.resets_at)}` : ''
+              if (isOut || w.left_percent !== null) {
+                const left = w.left_percent ?? 0
+                const barColor = isOut || (left <= 0 && !w.credits) ? 'error' : left <= LOW_QUOTA ? 'warning' : 'success'
+                const bar = quotaBarParts(isOut ? 0 : left)
+                const windows = w.windows ?? []
+                const main = bottleneckWindow(windows)
+                const visible = windows
+                  .filter(win => win === main || (win.label && win.label !== 'month'))
+                  .sort((a, b) => windowOrder(a.label) - windowOrder(b.label))
+                const resetLabel = main?.label ? main.label + ' ' : ''
+                const creditNote = left <= 0 && w.credits ? ' (credits)' : ''
+                const reset = w.resets_at ? ` · ${resetLabel}resets ${fmtShortDate(w.resets_at)}` : ''
                 return (
                   <Text dimColor>
                     {'  '}
@@ -1683,24 +1674,28 @@ export const register: Register = on => {
                     {bar.fill && <Text color={barColor}>{bar.fill}</Text>}
                     {bar.rest && <Text dimColor>{bar.rest}</Text>}
                     {'  '}
-                    <Text color={barColor}>{String(w.left_percent).padStart(3)}% left</Text>
-                    {details.length > 0 && ` (${details.join(', ')})`}
-                    {creditNote}
-                    {reset}
-                    {provider}
+                    {visible.map((win, i) => <Text>
+                      {i > 0 && ' · '}
+                      <Text color={win === main ? barColor : undefined}>{win.label && win.label + ' '}{win.left_percent}%</Text>
+                    </Text>)}
+                    {!main && !isOut && <Text color={barColor}>{left}% left</Text>}
+                    {isOut ? (
+                      <Text>{main && ' · '}<Text color="error">OUT until {fmtShortDate(w.out_until)}</Text></Text>
+                    ) : creditNote + reset}
                   </Text>
                 )
               }
-              const note = w.error ? `no quota data · ${w.error}` : 'no quota data'
+              const untracked = w.billing === 'metered' && !w.balance_provider
+              const note = w.error ? `UNKNOWN · ${w.error}` : untracked ? 'metered' : 'UNKNOWN'
               return (
                 <Text dimColor>
                   {'  '}
                   <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
                   {' '.repeat(QUOTA_BAR + 4)}
                   {w.billing === 'metered' && w.balance ? (
-                    <Text><Text color={balanceColor(w.balance)}>{fmtBalance(w.balance)}</Text> left{provider} · metered</Text>
+                    <Text>Balance <Text color={balanceColor(w.balance)}>{fmtBalance(w.balance)}</Text> · metered</Text>
                   ) : (
-                    <Text color={w.error ? 'warning' : undefined}>{w.billing === 'metered' && !provider ? 'metered' : note}{provider}</Text>
+                    <Text color={w.error ? 'warning' : undefined}>{note}</Text>
                   )}
                 </Text>
               )

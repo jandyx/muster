@@ -271,13 +271,13 @@ Run `/muster-panel` to open the pane and give it keyboard focus, even with no ta
 Press `r` to refresh all workers. The pane also refreshes every five minutes. These two rows show different units:
 
 ```text
-go        ━━━━──────   42% left (7d, 5h 80%, month 90%) · resets 11-23 08:00 · OpenCode Go
-deepseek              ¥86.40 left · DeepSeek · metered
+go        ━━━━──────  5h 80% · 7d 42% · 7d resets 11-23 08:00
+deepseek              Balance ¥86.40 · metered
 ```
 
-- **OpenCode Go:** the weekly window has the least remaining (42%), so the bar and reset time refer to that window. The other two percentages are also [remaining allowance](https://opencode.ai/docs/console/go/#usage), not usage or cash.
+- **Subscriptions:** percentages show remaining allowance, not usage. The pane lists `5h` before `7d` when available. The bar, highlight and reset time follow the window with the least remaining (here, `7d` at 42%). The [OpenCode Go monthly allowance](https://opencode.ai/docs/console/go/#usage) appears only when it limits the worker.
 - **DeepSeek:** the amount is the direct account balance. There is no percentage bar because the balance has no fixed maximum.
-- **No reading:** `metered` alone means no balance lookup is configured. `no quota data` includes the last fetch error when available.
+- **Status:** `OUT until` shows when Muster will retry the worker. `UNKNOWN` means no reading is available and includes the last fetch error if known. `metered` alone means no balance lookup is configured.
 
 To refresh just one worker, run either command from the plugin directory. The name after `--worker` is the key under `workers` in your config.
 
