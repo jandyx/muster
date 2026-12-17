@@ -416,7 +416,7 @@ const readAgyPct = (stream: string): { pct: number; text: string; step: string }
   }
   let textPct: { idx: number; measure: { pct: number; text: string; step: string } } | null = null
   for (const [idx, text] of [...byStep.entries()].reverse()) {
-    const m = readPct(text)
+    const m = readPct(text.split('\n').slice(-400))
     if (m) {
       textPct = { idx, measure: m }
       break
@@ -426,30 +426,37 @@ const readAgyPct = (stream: string): { pct: number; text: string; step: string }
   return checklist?.measure ?? textPct?.measure ?? null
 }
 
-// Live progress of a running claude-type task, from its stream-json events: last assistant text and last tool call.
-const parseStream = (stream: string) => {
-  if (stream.includes('"step_update"')) return parseAgy(stream)
+// Tool calls and thinking events can put thousands of lines between progress reports.
+const parseClaude = (stream: string) => {
   let progress = ''
   let lastCmd = ''
+  let measure: ReturnType<typeof readPct> = null
   const lines = stream.split('\n')
-  for (let i = lines.length - 1; i >= 0 && (progress === '' || lastCmd === ''); i--) {
-    if (!/^\{\s*"type"\s*:\s*"assistant"/.test(lines[i]!)) continue
-    let ev: { message?: { content?: { type: string; text?: string; name?: string; input?: Record<string, unknown> }[] } }
+  for (let i = lines.length - 1; i >= 0 && (!measure || !lastCmd); i--) {
+    const line = lines[i]!
+    if (!/"type"\s*:\s*"assistant"/.test(line)) continue
+    let ev: { type?: string; message?: { content?: { type: string; text?: string; name?: string; input?: Record<string, unknown> }[] } }
     try {
-      ev = JSON.parse(lines[i]!)
+      ev = JSON.parse(line)
     } catch {
       continue
     }
-    for (const c of [...(ev.message?.content ?? [])].reverse()) {
-      if (progress === '' && c.type === 'text' && c.text) progress = c.text
-      if (lastCmd === '' && c.type === 'tool_use') {
+    if (ev.type !== 'assistant' || !Array.isArray(ev.message?.content)) continue
+    for (const c of [...ev.message.content].reverse()) {
+      if (!measure && c?.type === 'text' && typeof c.text === 'string') {
+        const parts = c.text.split('\n')
+        measure = readPct(parts)
+        // The latest note may follow the declaration in the same text block.
+        if (!progress) progress = (measure ? parts.slice(measure.line + 1).join(' ') : c.text).trim()
+      }
+      if (lastCmd === '' && c?.type === 'tool_use') {
         const input = c.input ?? {}
         const arg = input.command ?? input.file_path ?? input.pattern ?? input.description ?? input.prompt ?? ''
         lastCmd = c.name === 'Bash' ? String(arg) : `${c.name} ${String(arg)}`.trim()
       }
     }
   }
-  return { progress: progress.replace(/[`*#]/g, '').replace(/\s+/g, ' ').slice(0, 300), lastCmd: lastCmd.replace(/\s+/g, ' ').slice(0, 200) }
+  return { measure, progress: progress.replace(/[`*#]/g, '').replace(/\s+/g, ' ').slice(0, 300), lastCmd: lastCmd.replace(/\s+/g, ' ').slice(0, 200) }
 }
 
 // The latest tool call of a subagent as the pane shows it: a Bash command alone, anything else with its tool
@@ -461,31 +468,18 @@ const callText = (e: Record<string, unknown>) => {
   return text.replace(/\s+/g, ' ').trim().slice(0, 200)
 }
 
-// What a claude-type worker itself wrote, one text block after another. Tool results stay out: a file or command
-// output that says "Progress: 99%" is not the worker's progress.
-const streamText = (text: string) =>
-  text.includes('"step_update"') ? agyTexts(agySteps(text)).join('\n') : text.split('\n').slice(-400).flatMap(line => {
-    try {
-      const event = JSON.parse(line) as { type?: string; message?: { content?: { type?: string; text?: string }[] } }
-      return event.type === 'assistant' ? (event.message?.content ?? []).filter(c => c.type === 'text' && c.text).map(c => c.text!) : []
-    } catch {
-      return []
-    }
-  }).join('\n')
-
 // Progress the worker declared on its own line: "Progress: 45%" or "Progress: 12/40", optionally followed by the step
 // it starts now ("Progress: 4/5 run the iOS tests"). Any other number in a log belongs to a command's output (`df`
 // printed 1% for a task half done), so it is not read as the task's progress.
-const readPct = (text: string): { pct: number; text: string; step: string } | null => {
-  const lines = text.split('\n').slice(-400)
+const readPct = (lines: string[]) => {
   for (let i = lines.length - 1; i >= 0; i--) {
     const at = /^\s*progress:\s*(?:(\d{1,3})%|(\d{1,6})\s*\/\s*(\d{1,6}))(?:\s*[·:\-–—]?\s+(.*?))?\s*$/i.exec(lines[i]!)
     if (!at) continue
     const step = (at[4] ?? '').replace(/[`*]/g, '').slice(0, 120)
-    if (at[1] !== undefined && Number(at[1]) <= 100) return { pct: Number(at[1]), text: `${Number(at[1])}%`, step }
+    if (at[1] !== undefined && Number(at[1]) <= 100) return { pct: Number(at[1]), text: `${Number(at[1])}%`, step, line: i }
     const [done, total] = [Number(at[2]), Number(at[3])]
     // 0/N counts only with a step: it names the first one.
-    if ((done > 0 || step !== '') && total > 0 && done <= total) return { pct: Math.round((done / total) * 100), text: `${done}/${total} (${Math.round((done / total) * 100)}%)`, step }
+    if ((done > 0 || step !== '') && total > 0 && done <= total) return { pct: Math.round((done / total) * 100), text: `${done}/${total} (${Math.round((done / total) * 100)}%)`, step, line: i }
   }
   return null
 }
@@ -909,15 +903,13 @@ export const register: Register = on => {
           const liveFile = `${dir}/${isStream ? 'stream.jsonl' : 'log.txt'}`
           const liveText = isLive ? await readText(liveFile) : ''
           const live = !isLive
-            ? { progress: '', lastCmd: '' }
-            : isStream
-              ? parseStream(liveText)
-              : parseProgress(liveText)
-          const measure = !isLive
-            ? null
-            : isStream && liveText.includes('"step_update"')
-              ? readAgyPct(liveText)
-              : readPct(isStream ? streamText(liveText) : liveText)
+            ? { progress: '', lastCmd: '', measure: null }
+            : kv.type === 'claude'
+              ? parseClaude(liveText)
+              : kv.type === 'agy'
+                ? { ...parseAgy(liveText), measure: readAgyPct(liveText) }
+                : { ...parseProgress(liveText), measure: readPct(liveText.split('\n').slice(-400)) }
+          const { measure } = live
           const etaMs = measure === null ? 0 : etaOf(`${name}/${id}`, measure.pct, Date.now())
           const logMs = isLive ? ((await $.fs.stat(liveFile).catch(() => undefined))?.mtimeMs ?? 0) : 0
           // muster.py records why in meta (`last_error`); older runs: result.md says why, or the log's error line.
@@ -965,7 +957,7 @@ export const register: Register = on => {
             usage,
             usageUnreadable: !!kv.goal_id && !usage && (!!usageText || await $.fs.exists(`${dir}/usage`)),
             ctx,
-            progress: live.progress,
+            progress: kv.type !== 'claude' && measure?.step ? '' : live.progress,
             lastCmd: live.lastCmd,
             pct: measure?.pct ?? null,
             pctText: measure?.text ?? '',
@@ -2073,7 +2065,6 @@ export const register: Register = on => {
                     )
                   })()}
                   {isRunning(t) &&
-                    t.step === '' &&
                     t.progress !== '' &&
                     wrapCells(t.progress, detailWidth, MAX_LINES.progress).map((line, i) => (
                       <Text>

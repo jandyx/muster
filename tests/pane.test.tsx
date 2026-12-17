@@ -328,6 +328,29 @@ test('a claude worker\'s progress comes from its own text, on any line, and neve
   await ui.unmount()
 })
 
+test('a claude worker keeps its step through long tool runs and shows only newer notes', async ($, on) => {
+  const clock = mock.clock(on, { now: new Date('2026-11-05T11:32:00').getTime() })
+  const meta = 'worker=w1\ntype=claude\nsession=S1\nstarted=2026-11-05 11:00:00\npid=0\n'
+  const t = tree(R, { '20261105-1000-x': { A: { status: 'running\n', meta, title: 'research' } } })
+  const path = R + '/20261105-1000-x/A/stream.jsonl'
+  const text = (text: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text }] } }) + '\n'
+  t[path] = text('Progress: 1/9 check sources') + text('Trying another source.') +
+    '{"type":"system","subtype":"thinking_tokens"}\n'.repeat(450) +
+    '{"type":"user","message":{"content":[{"type":"tool_result","content":"Progress: 99%"}]}}\n' +
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"pwd"}}]}}\n'
+  await mountWith($, on, t, { clock: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /▰ 1\/9 \(11%\) check sources/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /↻ Trying another source/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /\$ pwd/ })).toBeDefined()
+  t[path] += text('Progress: 8/9 write report')
+  await clock.advance(5000)
+  expect(await ui.find({ type: 'Text', text: /▰ 8\/9 \(89%\) write report/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /↻|check sources/ })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('an agy worker shows its joined text deltas and last tool call', async ($, on) => {
   const meta = 'worker=g1\ntype=agy\nsession=S1\nstarted=2026-11-05 11:00:00\npid=0\n'
   const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: { status: 'running\n', meta, title: 'agy worker' } } })
