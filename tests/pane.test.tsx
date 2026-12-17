@@ -814,7 +814,7 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
       {
         name: 'cxd-a', type: 'codex', billing: 'subscription', left_percent: 0, resets_at: outUntil,
         out_until: outUntil, plan: 'prolite', source: 'live', credits: false, observed: Math.floor(start / 1000),
-        windows: [{ label: '7d', left_percent: 0, resets_at: outUntil }],
+        windows: [{ label: '5h', left_percent: 0, resets_at: outUntil }, { label: '7d', left_percent: 49, resets_at: resetAt }],
         balance: null,
       },
       {
@@ -841,17 +841,17 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
   await clock.advance(120_000)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Button', text: /▾ Quota/ }))?.text).toContain('next in 3m')
-  expect((await ui.find({ type: 'Text', text: /77% left \(5h 94%\)/ }))).toBeDefined()
-  expect((await ui.find({ type: 'Text', text: /OUT until / }))).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /5h 94% · 7d 77% · 7d resets 11-05 14:32/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /5h 0% · 7d 49% · OUT until 11-05 13:32/ })).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /metered/ }))).toBeDefined()
-  expect((await ui.find({ type: 'Text', text: /no quota data · HTTP Error 401: Unauthorized/ }))).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /UNKNOWN · HTTP Error 401: Unauthorized/ })).toBeDefined()
   // Manual refresh runs with --refresh; a rapid second press inside the 15s cooldown is ignored.
   pct = 75
   await ui.press({ key: 'refresh-quota' })
   await clock.settle()
   expect(calls).toHaveLength(2)
   expect(calls[1]).toEqual(['python3', '/plugin/skills/muster/muster.py', 'workers', '--json', '--refresh'])
-  expect((await ui.find({ type: 'Text', text: /75% left \(5h 94%\)/ }))).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /5h 94% · 7d 75%/ })).toBeDefined()
   await ui.press({ key: 'refresh-quota' })
   await clock.settle()
   expect(calls).toHaveLength(2)
@@ -863,7 +863,7 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
   // Folding the Quota header hides the worker rows.
   await ui.press({ key: 'workers' })
   expect((await ui.find({ type: 'Button', text: /▸ Quota/ }))).toBeDefined()
-  expect((await ui.find({ type: 'Text', text: /75% left/ }))).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /7d 75%/ })).toBeUndefined()
   // Automatic refresh fires on the 5-minute interval without --refresh.
   await clock.advance(5 * 60_000)
   await clock.settle()
@@ -872,7 +872,7 @@ test('the pane shows worker remaining quota, refreshes every 5 minutes and on r 
   await ui.unmount()
 })
 
-test('Quota labels providers and Go windows, and colors metered balances by threshold', async ($, on) => {
+test('Quota aligns readings, shows month only when limiting, and colors metered balances by threshold', async ($, on) => {
   const start = new Date('2026-11-05T11:32:00').getTime()
   const clock = mock.clock(on, { now: start })
   const t = tree('/h/.muster/runs', { '20261105-1000-x': { A: task('done') } })
@@ -893,6 +893,15 @@ test('Quota labels providers and Go windows, and colors metered balances by thre
           { label: '5h', left_percent: 80, resets_at: start / 1000 + 3600 },
           { label: '7d', left_percent: 42, resets_at: start / 1000 + 7200 },
           { label: 'month', left_percent: 90, resets_at: start / 1000 + 10800 },
+        ],
+      },
+      {
+        name: 'go-month', type: 'claude', billing: 'subscription', balance_provider: 'opencode-go',
+        out_until: 0, left_percent: 8, resets_at: start / 1000 + 10800,
+        windows: [
+          { label: 'month', left_percent: 8, resets_at: start / 1000 + 10800 },
+          { label: '7d', left_percent: 42, resets_at: start / 1000 + 7200 },
+          { label: '5h', left_percent: 80, resets_at: start / 1000 + 3600 },
         ],
       },
       {
@@ -931,20 +940,26 @@ test('Quota labels providers and Go windows, and colors metered balances by thre
   })
   await clock.settle()
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const go = await ui.find({ type: 'Text', text: /go +[━╸─]{10}   42% left \(7d, 5h 80%, month 90%\) · resets .* · OpenCode Go/ })
-  const cash = await ui.find({ type: 'Text', text: /dsd +¥103\.20 left · DeepSeek · metered/ })
+  const go = await ui.find({ type: 'Text', text: /go +[━╸─]{10}  5h 80% · 7d 42% · 7d resets 11-05 13:32$/ })
+  const cash = await ui.find({ type: 'Text', text: /dsd +Balance ¥103\.20 · metered/ })
+  const out = await ui.find({ type: 'Text', text: /go-out +─{10}  OUT until 11-05 12:32$/ })
+  const error = await ui.find({ type: 'Text', text: /ds-error +UNKNOWN · HTTP Error 401: Unauthorized/ })
   expect(go).toBeDefined()
-  expect(cash?.text.indexOf('¥')).toBe(go?.text.indexOf(' 42%'))
-  expect(await ui.find({ type: 'Text', text: /OUT until .* · OpenCode Go/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /no quota data · HTTP Error 401: Unauthorized · DeepSeek/ })).toBeDefined()
+  const column = go?.text.indexOf('5h')
+  expect(cash?.text.indexOf('Balance')).toBe(column)
+  expect(out?.text.indexOf('OUT')).toBe(column)
+  expect(error?.text.indexOf('UNKNOWN')).toBe(column)
+  expect(await ui.find({ type: 'Text', text: /5h 80% · 7d 42% · month 8% · month resets 11-05 14:32$/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /^month 8%$/ }))?.props.color).toBe('warning')
   expect((await ui.find({ type: 'Text', text: /^¥103\.20$/ }))?.props.color).toBe('success')
-  expect((await ui.find({ type: 'Text', text: /\$4\.50 left · metered/ }))).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Balance \$4\.50 · metered/ })).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /^\$4\.50$/ }))?.props.color).toBe('warning')
-  expect((await ui.find({ type: 'Text', text: /-¥1\.25 left · metered/ }))).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Balance -¥1\.25 · metered/ })).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /^-¥1\.25$/ }))?.props.color).toBe('error')
-  expect((await ui.find({ type: 'Text', text: /¥0\.00 left · metered/ }))).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Balance ¥0\.00 · metered/ })).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /^¥0\.00$/ }))?.props.color).toBe('error')
   const plainRow = (await ui.findAll({ type: 'Text', text: /plain/ })).find(n => n.text.includes('metered'))
+  expect(plainRow?.text.indexOf('metered')).toBe(column)
   expect(plainRow?.text).not.toContain('left')
   await ui.unmount()
 })
