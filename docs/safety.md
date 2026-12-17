@@ -18,11 +18,24 @@ Live responses are cached for 5 minutes in `<runsDir>/.quota-cache.json`; transi
 
 ## Optional watch advisor
 
-Gemini Decision 2 is an advisor for `watch`. The pilot compares its scores with a local rule to see whether repeated failures indicate a loop or progress between attempts. It adds no SDK or other dependency.
+Gemini Decision 2 scores possible decisions for later evaluation. The watcher checks for repeated failures. The coordinator can also request separate checks with `muster.py advise` at planning, monitoring, review and auto cycle boundaries. The pilot adds no SDK or other dependency.
 
 ### Consent and credentials
 
-Only the top-level [`decision` setting](../README.md#optional-watch-advisor) in your user config (`~/.muster/config.json` or the file named by `MUSTER_CONFIG`) can enable the pilot. `muster.py doctor` validates the setting. It requires `enabled: true`, provider `opencode-go`, check `watch` and an exact match in `repositories` for the canonical main checkout. Verified linked worktrees inherit that match. Wildcards, repository files, environment variables and Gemini workers cannot grant consent.
+To enable only `watch`, add this top-level setting to your user config (`~/.muster/config.json` or the file named by `MUSTER_CONFIG`). Replace the example path with the exact path to your main checkout. Run `muster.py doctor` to validate the setting.
+
+```json
+{
+  "decision": {
+    "provider": "opencode-go",
+    "enabled": true,
+    "repositories": ["~/src/example"],
+    "checks": ["watch"]
+  }
+}
+```
+
+Verified linked worktrees inherit the main checkout's permission. Each name you add to `checks` authorizes a separate question and its [data](#what-goes-to-opencode-go) for **every** listed repository. Remove a name to disable that check. Wildcards, repository files, environment variables and Gemini workers cannot grant consent.
 
 Missing, disabled, invalid or ambiguous settings leave the advisor off. Outside the approved repositories it stays off too. When off, there is no extra setup step, credential read, input collection or network request for advice. Existing commands and output stay unchanged.
 
@@ -32,11 +45,26 @@ Use a dedicated Go key in `~/.muster/decision.key` outside all repositories, wit
 
 After opt-in, `watch` pairs structured tool calls with explicit outcomes locally. A sequence qualifies for scoring when the same operation fails at least three times among the last eight completed calls. The sequence includes intervening edits. For incomplete windows or unsupported streams such as free-form Codex logs, `watch` skips scoring and continues normal monitoring. Silence never counts as failure.
 
-If a sequence qualifies and the quota check passes, the advisor sends `POST https://opencode.ai/inference/go/systemone/v1/systemone` with the dedicated key as a bearer token. The System One request body contains only three fields.
+If a check qualifies and the quota check passes, the advisor sends `POST https://opencode.ai/inference/go/systemone/v1/systemone` with the dedicated key as a bearer token. The System One request body contains only three fields.
 
 - `model` is `gemini-decision-2`.
-- `questions` contains one fixed `noul` question, "Does this sequence show repeated failure without progress?"
-- `state` is a serialized list of up to eight ordered records, for example `{"operation": 1, "kind": "check", "outcome": "failed"}`. Each window assigns numbers 1 through 8 in order of first appearance, reusing a number for the same operation within that window. The only kinds are `check`, `edit` and `other`. The only outcomes are `succeeded` and `failed`.
+- `questions` contains a fixed `noul` question per eligible check. For `watch` it asks only "Does this sequence show repeated failure without progress?"
+- `state` contains the serialized evidence. For `watch` this is up to eight ordered records, for example `{"operation": 1, "kind": "check", "outcome": "failed"}`. Each window assigns numbers 1 through 8 in order of first appearance, reusing a number for the same operation within that window. The only kinds are `check`, `edit` and `other`. The only outcomes are `succeeded` and `failed`.
+
+For `advise`, one request groups the enabled, eligible checks at that step. Each check sends only these categories or flags:
+
+| Check | What it asks | Evidence sent |
+|---|---|---|
+| `routing` | Is the proposed tier too low? | Proposed tier, scope and complexity |
+| `split` | Is the task too large? | Scope and complexity |
+| `parallel` | Could sibling tasks interfere? | Scope and overlap with siblings in the same repository |
+| `stall` | Is the worker stuck? | Silence duration band (under 20, 20–40 or 40+ minutes) and open tool category or none |
+| `context` | Is there too little context left to finish? | Context used (80–90%, 90–100% or full) and open tool category or none |
+| `completion`, `review` | Is evidence of success weak? Is independent review warranted? | Done check outcome, diff size or availability, and flags for changed tests, a shared checkout and a worker report |
+| `failure`, `retry`, `escalation` | Is the cause external? Would a retry fail again? Does the user need to decide? | Failure class, done check outcome, retry flag, tier and high context flag |
+| `progress` | Is the goal making headway? | Cycle kind, acceptance status and counts of no-progress cycles, repeated blockers and attempts, each capped at three |
+
+Before launch, the coordinator supplies fixed labels for routing, splitting and parallel work, not excerpts from briefs. Monitor checks follow a current watch report; result checks use task evidence after exit or a matching `Needs fixes` review. Progress checks skip waits and require an active goal with at least one task. All its tasks must belong to the same approved repository.
 
 The advisor skips the whole request if any record has an extra field or invalid value. It never sends raw activity, commands, paths, prompts, source, diffs, tool output, event IDs, hashes, account identifiers or timestamps.
 
@@ -48,11 +76,13 @@ Go shares one allowance across models, so advice consumes worker quota. **Confir
 
 Before scoring, the advisor checks usage for its own Go key via `GET https://opencode.ai/inference/go/v1/usage`, reusing a cached snapshot up to five minutes old. It skips scoring if a fresh snapshot is unavailable, the account is rate-limited or **20% or less** remains in any of the 5-hour, weekly or monthly windows. Concurrent workers can spend quota after the check.
 
-Each distinct candidate sequence gets at most one scoring attempt. Watchers reserve attempts locally before sending and share a limit of three per task across concurrent watches and restarts. Scoring runs outside the watch loop with a two-second timeout. There are no retries or fallbacks to a paid balance, another key or Google. If a response reports billing outside Go, Muster suspends scoring and records the reason locally. Suspension cannot undo the first charge.
+Each distinct candidate gets at most one scoring attempt. `watch` and `advise` reserve attempts locally before sending and share a limit of three per task across checks, concurrent calls and restarts. `progress` has a separate limit of three per auto goal. Scoring runs outside the watch loop with a two-second timeout. There are no retries or fallbacks to a paid balance, another key or Google. If a response reports billing outside Go, Muster suspends scoring and records the reason locally. Suspension cannot undo the first charge.
 
 ### Evaluation and rollback
 
-Scores stay local outside repositories for evaluation after opted-in shadow runs. Muster stores no raw advisor requests or responses. Failed, invalid or stale replies have no effect. The pilot triggers no live alerts or worker actions and leaves wake-ups, exit behavior, task status, routing, review and auto authority unchanged. Live alerts or additional data use require a separate proposal.
+Scores stay local outside repositories in `<task-dir>/.decision-advisor.json` or, for progress, `<runsDir>/.auto-<session>/.advisor-<goal_id>/.decision-advisor.json`. Muster stores no raw advisor requests or responses. Failed, invalid or stale replies have no effect. The pilot triggers no live alerts or worker actions and leaves wake-ups, exit behavior, task status, routing, review and auto authority unchanged. Live alerts or additional data use require a separate proposal.
+
+[Advisor statistics and labels](stats.md#decision-advisor) work offline even after opt-out. A completion prediction can keep the local diff digest for matching a later review. Stats may compare two local briefs for equality to rule out a changed retry; neither the briefs nor their hashes are included in the report. Manual labels record only the observed answer in the existing evaluation file. Reporting and labeling require no provider key and never send evaluation data.
 
 Remove `decision` or set `enabled` to `false`. Even a running watch stops making new advisor calls and ignores outstanding replies. No data migration, worker reconfiguration or subscription change is needed. A run-level suspension flag also stops scoring until cleared.
 

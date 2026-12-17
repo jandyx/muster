@@ -47,7 +47,7 @@ Muster turns that into a habit Claude already knows and a screen you can glance 
 - **[Worker quotas](#reading-quota).** Check subscription limits and reset times or a direct DeepSeek balance, even before starting a task.
 - **[Tokens and cost](#tokens-and-cost).** Compare metered API costs (`$`) with the estimated API equivalent of subscription work (`≈$`).
 - **Session-bound.** A session sees only the runs it started; `claude --resume` brings them back.
-- **Stall reports.** `muster.py watch <run-dir>` wakes Claude when a running worker has been silent for 10 minutes (`--stall-min N`), once per silence, naming any open tool call (or noting that none is open). Claude decides whether to wait, cancel or relaunch. The [optional advisor](#optional-watch-advisor) leaves these reports unchanged.
+- **Stall reports.** `muster.py watch <run-dir>` wakes Claude when a running worker has been silent for 10 minutes (`--stall-min N`), once per silence, naming any open tool call (or noting that none is open). Claude decides whether to wait, cancel or relaunch.
 - **Rechecking a fixed failure.** `muster.py recheck <task-dir> [--check CMD]` reruns a check-failed task's done check (defaulting to the saved `check_cmd`) and marks the task `done` only when the check passes.
 - **A clean-up list.** `muster.py clean` lists old runs, task worktrees and `muster/*` branches, merged or not, with the command for each; it deletes nothing.
 - **No dependencies.** The runner is one Python file on the standard library.
@@ -167,29 +167,6 @@ The example uses two Claude Code wrappers that can run the same DeepSeek model. 
 Use a separate key file for each provider. Set `balanceKeyFile` to its path, never the key itself. A key file without a provider defaults to direct DeepSeek for compatibility. Omit both fields to disable the lookup.
 
 **Balance only:** keep the worker in `workers`, but exclude it from every route, including a final `"match": "*"` route. Muster can still check its balance. The catch-all matters: if no route matches a directory, the runner does not restrict workers there.
-
-### Optional watch advisor
-
-Gemini Decision 2 is **off by default**. The pilot tests whether it can tell a loop from useful edits between failures. Scores stay local for evaluation and trigger no alerts or worker actions.
-
-After the same operation fails three times in the last eight completed tool calls, `watch` can send OpenCode Go up to eight ordered records with only temporary operation numbers, tool categories and outcomes, plus a fixed model and question. Commands, paths, prompts, code and output stay out of the request. Start with synthetic examples and read the [data and billing rules](docs/safety.md#optional-watch-advisor) before opting in.
-
-Go shares its allowance across models, so scoring uses worker quota. Confirm **Use balance** is off to avoid paid overages. Scoring stops at 20% or less remaining in any 5-hour, weekly or monthly window. Store a dedicated Go key outside repositories in `~/.muster/decision.key` (`chmod 600 ~/.muster/decision.key`).
-
-Add this top-level setting to `~/.muster/config.json` (or the file named by `MUSTER_CONFIG`). List each exact main checkout. Its verified linked worktrees are covered too.
-
-```json
-{
-  "decision": {
-    "provider": "opencode-go",
-    "enabled": true,
-    "repositories": ["~/src/example"],
-    "checks": ["watch"]
-  }
-}
-```
-
-Remove `decision` or set `enabled` to `false` to stop new calls, even during a running watch.
 
 ### Tiers and worker settings
 
@@ -409,7 +386,7 @@ Auto tasks record `goal_id` in `meta`. The ledger's `pieces` schema goes from 2 
 - **Diffs without touching your work.** `changes.diff` comes from a throwaway copy of the index; your index, branches and files are untouched. It does write unreferenced objects into `.git` (removed by `git gc` after about two weeks; Git LFS copies need `git lfs prune`).
 - **Deletes are narrow, not zero.** `muster.py clean` only lists. `clean --apply`, which Claude can run on a single worktree after merging it, removes large unread run files, merged clean task worktrees (with their ignored files, such as build output or a local `.env`) and merged `muster/*` branches. Auto forbids global cleanup and branch deletion. It may remove only its own merged, clean non-slot worktrees after checking ignored files for loss. Reusing a slot worktree runs `git clean -fd` there. Run folders, unmerged or dirty work, other branches and the main checkout are never removed.
 - **Network.** Workers send prompts and whatever they read to their model providers. Muster itself reads Codex quota with a GET to `chatgpt.com` using that account's token and runs `agy usage`. For Claude wrappers with `balanceKeyFile`, it sends a read-only GET with that key to `opencode.ai/inference/go/v1/usage` for `opencode-go` or `api.deepseek.com/user/balance` for `deepseek` (default). The first `muster:` or `/muster` of a session checks GitHub for a newer release.
-- **Optional watch advisor.** Only for repositories you enable, `watch` uses a dedicated Go key to check quota and [send a short sequence of tool outcomes to OpenCode Go](docs/safety.md#optional-watch-advisor).
+- **Gemini Decision 2 is off by default.** For checks and repositories you enable, Muster sends tool outcomes or task categories to OpenCode Go. Scores never trigger actions. Scoring uses worker quota; turn off **Use balance** to avoid overages. See [setup, data policy and opt-out](docs/safety.md#optional-watch-advisor) and [accuracy and replay results](docs/stats.md#decision-advisor).
 - **Local readers.** An `agy` worker gets its prompt as a command-line argument, visible in the process list. Run folders, logs and `~/.muster` use your umask, so on a shared machine `chmod 700` them.
 - **What is kept.** The goal card (including your request), state, decisions and summary stay in `.auto-<session>/`. In `~/.muster/ledger.db`, `auto_goals` keeps numeric snapshots and `pieces` records `goal_id`. Run folders keep each prompt, diff and review until you delete them. `~/.muster/events.jsonl` records task events and, on failure, one error line from the worker or check output with known secret patterns masked; it is never trimmed.
 

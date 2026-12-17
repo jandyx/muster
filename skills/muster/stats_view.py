@@ -1,8 +1,9 @@
 """Build the JSON stats view that /muster-stats draws in Claude Code."""
+import collections
 import datetime
 import statistics
 
-from muster import auto_summary, stats_groups, stats_summary
+from muster import advisor_prediction, auto_summary, stats_groups, stats_summary
 
 TABS = ("Overview", "Repos", "Workers", "Models")
 RANGES = ("All time", "Last 7 days", "Last 30 days")
@@ -53,7 +54,69 @@ def comparison(summary):
     return f"Workers {verb} {compact(value)} of the ~{compact(size)} {unit} in {title}."
 
 
-def range_view(name, records, counts, span, today, goals):
+def advisor_metrics(advisor):
+    """One trial per question. Only labelled, decisive scores can be right or wrong."""
+    counts = collections.defaultdict(collections.Counter)
+    for row in advisor:
+        c = counts[row["check"]]
+        c["total"] += 1
+        if row["outcome"] != "scored":
+            c[row["outcome"]] += 1
+            continue
+        c["valid"] += 1
+        prediction = advisor_prediction(row["score"])
+        if prediction is None:
+            c["uncertain"] += 1
+            continue
+        c["decisive"] += 1
+        actual = row["actual"]
+        if actual is None:
+            c["pending"] += 1
+            continue
+        c["verified"] += 1
+        c[row["source"]] += 1
+        c["positive" if actual else "negative"] += 1
+        if prediction == actual:
+            c["correct"] += 1
+        else:
+            c["fn" if actual else "fp"] += 1
+
+    if not counts:
+        return []
+
+    def rate(n, total):
+        return f"{100 * n / total:.1f}%" if total else "-"
+
+    c = collections.Counter()
+    for group in counts.values():
+        c.update(group)
+    unavailable = c["total"] - c["valid"]
+    metrics = [
+        ["Decision Advisor", "1 evaluation" if c["total"] == 1 else f"{c['total']} evaluations"],
+        ["Valid scores", str(c["valid"])],
+        ["Decisive", str(c["decisive"])],
+        ["Coverage", rate(c["decisive"], c["valid"])],
+        ["Uncertain", str(c["uncertain"])],
+        ["Unavailable", f"{unavailable} ({rate(unavailable, c['total'])})"],
+        ["Skipped / invalid / discarded", f"{c['skipped']} / {c['invalid']} / {c['discarded']}"],
+        ["Pending verification", str(c["pending"])],
+        ["Verified", str(c["verified"])],
+        ["Auto / manual", f"{c['auto']} / {c['manual']}"],
+        ["Correct / incorrect", f"{c['correct']} / {c['fp'] + c['fn']}"],
+        ["Accuracy", rate(c["correct"], c["verified"])],
+        ["False positive rate", rate(c["fp"], c["negative"])],
+        ["False negative rate", rate(c["fn"], c["positive"])],
+    ]
+    for check, c in sorted(counts.items()):
+        metrics.append([f"Advisor: {check}",
+                        f"{rate(c['correct'], c['verified'])} accuracy ({c['verified']} verified), "
+                        f"{c['uncertain']} uncertain, {c['pending']} pending, "
+                        f"{c['total'] - c['valid']} unavailable, FPR {rate(c['fp'], c['negative'])}, "
+                        f"FNR {rate(c['fn'], c['positive'])}"])
+    return metrics
+
+
+def range_view(name, records, counts, span, today, goals, advisor=()):
     hotkey = RANGE_KEYS[RANGES.index(name)]
     g = stats_summary(records)
     longest = current = streak = 0
@@ -98,6 +161,7 @@ def range_view(name, records, counts, span, today, goals):
             ["Auto task success rate", auto["task_success"]],
             ["Auto decisions", str(auto["decisions"])],
         ])
+    metrics.extend(advisor_metrics(advisor))
     usage = f"Input {compact(g['tokens_in'])} · Output {compact(g['tokens_out'])} · Cost {cost(g)}"
     changed = f"Lines +{compact(g['lines_added'])} -{compact(g['lines_removed'])}"
     # Name the rate once so the type comparison reads as a single sentence.
@@ -191,7 +255,7 @@ def models_table(records):
     return table_view([(s, ["  " + k[0]], g) for s, k, g in groups], ["Model"], SPEED, MATCHUP_NOTE)
 
 
-def view(records, legacy, today, goals=()):
+def view(records, legacy, today, goals=(), advisor=()):
     counts = {}
     for record in records:
         if record["started"]:
@@ -211,13 +275,14 @@ def view(records, legacy, today, goals=()):
                       "starts_month": start.day == 1 or start.month != end.month,
                       "first_label": (end + 7 * DAY).month == end.month})
     span = (today - min(counts)).days + 1 if counts else 0
-    ranges = [range_view(RANGES[0], records, counts, span, today, goals)]
+    ranges = [range_view(RANGES[0], records, counts, span, today, goals, advisor)]
     for name, span in zip(RANGES[1:], (7, 30)):
         since = today - span * DAY
         recent = [r for r in records if r["started"] and since < r["started"].date() <= today]
         recent_goals = [g for g in goals if since < g["started"].date() <= today]
+        recent_advisor = [a for a in advisor if since < a["started"].date() <= today]
         ranges.append(range_view(name, recent, {day: n for day, n in counts.items() if day > since},
-                                 span, today, recent_goals))
+                                 span, today, recent_goals, recent_advisor))
     labels = {"tabs": list(TABS), "weekdays": ["Mon", "", "Wed", "", "Fri", "", ""],
               "less": "Less", "more": "More", "shades": SHADES,
               "pane_hint": "the keys shown or tab select · ↑/↓ scroll · esc to prompt"}

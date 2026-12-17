@@ -28,6 +28,19 @@ Pass each task the whole worker list for its cwd (`run codex-a,codex-b …`), mi
 
 Metered workers on a peak-priced model (`prices.json`; DeepSeek costs double weekdays 01:00–04:00 and 06:00–10:00 UTC): if a large, non-urgent batch would run at peak, say so in the plan and offer to run it later.
 
+### Optional advisor
+
+Skip this section unless the user's `decision.enabled` is true and the main checkout is in `decision.repositories`. Only run a command when at least one named check is in `decision.checks`. The existing `watch` check needs no extra command. Run these yourself, never in a worker brief or done check. They record private evaluation scores without printing advice. Do not retry a skipped or failed call, read scores to make a decision, or change any step below because of them.
+
+| When | Checks | Command |
+|---|---|---|
+| After preparing the task directory, before launch | `routing`, `split`, `parallel` | `python3 $MUSTER advise plan <task-dir> <repo> <tier> <scope> <complexity> <overlap>` |
+| When `watch` reports silence or context pressure, once per affected task | `stall`, `context` | `python3 $MUSTER advise monitor <task-dir>` |
+| After exit, and again if the review records `Needs fixes` | `completion`, `review`, `failure`, `retry`, `escalation` | `python3 $MUSTER advise result <task-dir>` |
+| After a successful `auto cycle` other than `verified_wait`, with tasks only in one approved repository | `progress` | `python3 $MUSTER advise progress <session>` |
+
+For `plan`, pass the task's checkout and fixed labels only: tier `low`, `standard` or `high` (use `standard` for advice only if tiers are off); scope `single`, `module` or `cross_module`; complexity `routine`, `complex` or `uncertain`; overlap with same-repository siblings `none`, `read_only`, `shared_write`, `depends` or `unknown`. Never pass free text or compare tasks across repositories.
+
 ## Staying on
 
 For an active goal, [Auto](#auto) takes precedence over Config, the ordinary loop and reporting below. Ordinary muster never activates auto.

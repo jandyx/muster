@@ -1477,11 +1477,13 @@ test('muster-stats opens with a loading line before Python returns, then fills t
   }
   expect(await ui.find({ type: 'Text', text: 'Loading stats…' })).toBeDefined()
 
-  finishPython({ value: processReport(JSON.stringify(statsView)) })
+  const ranges = statsView.ranges.map(r => ({ ...r, metrics: [...r.metrics, ['Decision Advisor', '12 evaluations']] }))
+  finishPython({ value: processReport(JSON.stringify({ ...statsView, ranges })) })
   const result = await running
   expect(result.text).toContain('Pieces of work: 4 (4 settled/0 open)')
   expect(await ui.find({ type: 'Text', text: 'Loading stats…' })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /4 \(4 settled\/0 open\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /12 evaluations/ })).toBeDefined()
   expect(opened).toEqual(['muster-stats'])
   await ui.unmount()
 })

@@ -62,3 +62,95 @@ The `pieces` record schema moves from 2 to 3, adding `goal_id` (null for manual 
 `stats`, `stats --json`, `--by` with `repo` and `clean` backfill recoverable missing terminal rows before reporting or listing. With only `state.json` left for a goal, Muster reconstructs its missing snapshot from live pieces. Live state wins for the same id, except an active row can never replace a terminal one. Ledger errors print a warning and the command continues. Saved history survives deletion of the runs or state directory.
 
 Goal rows contain only ids, timestamps, status codes and numbers. Goal text, acceptance items, decisions, free-text end reasons, prompts, diffs and command output stay out of the ledger. Read the goal and its decisions in `<runsDir>/.auto-<session>/`.
+
+## Decision Advisor
+
+When there is evidence in the selected period, `stats` and the Overview in
+`/muster-stats` report overall and per-check results. A trial is **one
+question**, not a network request, worker or goal. Three questions answered
+together count as three trials. Dates use the local evaluation time, not task
+start or review time. All time, Last 7 days and Last 30 days use the same
+rules. Stats reads the task and goal evaluation files, including earlier auto
+goals, without contacting a provider. Deleting these files removes the
+corresponding history. It is not copied into the ledger.
+
+| Metric | Definition |
+|---|---|
+| Valid scores | Finite probabilities from 0 to 1. Unavailable includes skipped, invalid and discarded results. Known pending requests left behind for over one minute count as invalid until a result appears. |
+| Decisive / coverage | At most 0.30 predicts no; at least 0.70 predicts yes. Coverage is decisive divided by valid. Intermediate scores are uncertain, not errors. |
+| Pending verification | Decisive but no comparable outcome or human answer yet. |
+| Verified / accuracy | Only decisive predictions with an observed yes or no count. Accuracy is correct divided by verified. Auto and manual counts show the source of those answers. |
+| False positive rate (FPR) | Predicted yes among verified no outcomes. |
+| False negative rate (FNR) | Predicted no among verified yes outcomes. |
+
+A dash means there is no denominator. Small or selectively verified samples
+are not representative. These thresholds are for evaluation, not dispatch.
+Watch sees only windows that passed its local filter; the rates do not measure
+loops missed by that filter.
+
+### Completion replay
+
+**Keep `completion` in evaluation mode.** In a historical replay, ranking by
+changed file count, then by lines added and removed, caught more work that
+needed fixes than ranking by the current score at the same review budget.
+The question asks whether the evidence is sufficient; a later request for
+fixes is only a proxy for that. Neither ranking replaces review.
+
+- **Check the task's intent first.** A read-only investigation can deliver
+  a complete report without edits or a done check. Treating an empty diff as
+  suspicious produced many false alarms. An empty diff alone does not prove
+  the task was read-only either.
+- **Keep the baseline simple.** Even after excluding empty diffs, change
+  size and worker duration ranked rework risk better than the score. The
+  current input groups many different changes into the same few categories:
+  a passing check and a large diff can describe both clean work and work
+  that needs fixes. Changing the score threshold cannot separate identical inputs.
+- **Measure the extra value of advice.** Compare local rules, scores alone
+  and rules plus scores on later tasks. At a fixed review budget, count
+  rework caught, false alarms and missed cases, including those left
+  uncertain. Do not adopt a universal file-count cutoff from one replay.
+
+The replay scored a grid of synthetic input combinations in a batch and
+matched historical tasks to those scores locally. It used only evidence
+available before review for ranking, kept runs and retry chains together
+across the time split, and used matching reviews and linked fixes for
+outcomes. It did not run independent live inference for every task. The
+conclusion applies to completion risk, not the other advisor checks.
+
+### What can be checked automatically
+
+- **Completion:** a later review of the diff recorded at scoring time says
+  `Needs fixes` (yes, insufficient evidence) or `Approved` without a recorded
+  fix (no). A user override, missing digest or stale review is not proof. A read-only
+  review finding defects in someone else's work is not a failed completion.
+- **Context:** an explicit context-limit failure is yes. A finished, successful
+  task with a recorded peak below the window is no. Cancellation alone does
+  not answer the question.
+- **Retry:** only one later, explicitly linked retry with the same worker,
+  model, tier, effort, repository, working directory, base tree, session, goal, check and identical
+  brief can qualify. A failed check or matching rejection is yes. A passed
+  check and matching approval without fixes is no. Changing approach, a
+  provider outage or a missing outcome does not settle the prediction.
+
+These are operational proxies, not proof of causality. Stats recomputes them
+from the available evidence. Other questions, including whether a different
+tier would have helped or intervention was necessary, need independent review.
+
+### Score-blind labeling
+
+Run these commands locally, with `$MUSTER` pointing to `skills/muster/muster.py`:
+
+```sh
+python3 "$MUSTER" advise pending
+python3 "$MUSTER" advise label <ref> <candidate> <check> yes
+python3 "$MUSTER" stats --days 30
+```
+
+Replace the placeholders with the first three tab-separated fields from one
+pending row. The last two fields are evaluation time and the exact question.
+Examine the relevant evidence without looking at the score. Supply the answer
+to the **question**, not whether you think the model was correct. For example,
+if the question is whether an unchanged retry will fail and it succeeded,
+label it `no`. If it was never tried, leave it pending. Use `yes`, `no` or
+`clear` to set, correct or remove that one override. Clear restores automatic
+evaluation where possible. No other scores, limits or task decisions change.

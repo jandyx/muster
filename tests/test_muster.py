@@ -2262,6 +2262,437 @@ class DecisionAdvisor(unittest.TestCase):
             yield
         self.assertNotIn(str(self.key), [str(call.args[0]) for call in opened.call_args_list])
 
+    def enable_checks(self, *checks):
+        cfg = {"runsDir": str(self.runs), "decision": dict(self.decision, checks=list(checks))}
+        self.config.write_text(json.dumps(cfg))
+        return cfg
+
+    def advise(self, *args, opener=None):
+        output = io.StringIO()
+        with unittest.mock.patch.object(sys, "argv", ["muster.py", "advise", *map(str, args)]), \
+                unittest.mock.patch.object(M.urllib.request, "urlopen", opener or self.open), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            self.assertIsNone(M.main())
+        self.assertEqual(output.getvalue(), "")
+
+    def expect_advice(self, directory, expected, *args):
+        scores = {name: i / 10 for i, name in enumerate(expected, 1)}
+        self.reply["answers"] = {name: {"type": "noul", "noul": score} for name, score in scores.items()}
+        self.calls.clear()
+        self.advise(*args)
+        self.advise(*args)
+        posts = [req for req, _ in self.calls if req.get_method() == "POST"]
+        self.assertEqual(len(posts), 1)
+        body = json.loads(posts[0].data)
+        self.assertEqual(set(body), {"model", "questions", "state"})
+        self.assertEqual(body["model"], "gemini-decision-2")
+        self.assertEqual(json.loads(body["state"]), expected)
+        self.assertEqual(body["questions"], {
+            name: {"type": "noul", "instructions": M.ADVISOR_QUESTIONS[name]} for name in expected})
+        state = json.loads((directory / M.ADVISOR_FILE).read_text())
+        self.assertEqual(state["eval"][-1]["score"], scores)
+        self.assertNotIn("private", json.dumps(state))
+
+    def local_evaluation(self, task, scores, *, at=None, candidate="a", **fields):
+        row = dict(candidate=candidate * 64, at=at or time.time() - 60, score=scores, outcome="scored", **fields)
+        if isinstance(scores, dict):
+            row["checks"] = list(scores)
+        path = task / M.ADVISOR_FILE
+        state = M.load_json(path, {"version": 1, "attempts": 0, "candidates": {}, "eval": []})
+        state["eval"].append(row)
+        state["candidates"][row["candidate"]] = {"score": scores, "state": "scored"}
+        state["attempts"] += 1
+        M._atomic_write_json(path, state)
+        return row["candidate"]
+
+    def recorded(self):
+        return list(M.advisor_records(self.runs, M.stats_attempts(self.runs)))
+
+    def test_pending_labels_are_blind_local_reversible_and_question_specific(self):
+        cfg = self.enable_checks("watch")
+        candidate = self.local_evaluation(self.task, {"routing": 0.951, "split": 0.3, "parallel": 0.5})
+        self.local_evaluation(self.task, 0.1, candidate="b")
+        ref = M.task_ref(self.task)
+        path = self.task / M.ADVISOR_FILE
+        original = json.loads(path.read_text())
+        output = io.StringIO()
+        with self.no_key_read(), unittest.mock.patch.object(M.urllib.request, "urlopen", side_effect=AssertionError), \
+                contextlib.redirect_stdout(output):
+            M.advise(["pending"])
+            self.assertEqual(len(output.getvalue().splitlines()), 3)
+            self.assertIn(f"{ref}\t{candidate}\trouting\t", output.getvalue())
+            self.assertIn("watch", output.getvalue())
+            self.assertNotIn("0.951", output.getvalue())
+            self.assertNotIn("private", output.getvalue())
+            self.assertNotIn("parallel", output.getvalue())
+            for name, value in (("routing", "yes"), ("split", "yes")):
+                M.advise(["label", ref, candidate, name, value])
+            self.assertIn("Accuracy: 50.0%", M.stats(cfg))
+            M.advise(["label", ref, candidate, "split", "no"])
+            self.assertIn("Accuracy: 100.0%", M.stats(cfg))
+            M.advise(["label", ref, candidate, "routing", "clear"])
+        updated = json.loads(path.read_text())
+        self.assertEqual(updated["eval"][0].pop("labels"), {"split": False})
+        self.assertEqual(updated, original)
+        self.assertFalse((self.task / "decision.md").exists())
+        self.assertEqual(dict(stats_view.advisor_metrics(self.recorded()))["Pending verification"], "2")
+
+    def test_abandoned_reservations_are_unavailable_not_pending_labels(self):
+        now = time.time()
+        state = {"version": 1, "eval": [], "attempts": 2, "candidates": {
+            "a"*64: {"state": "pending", "reserved_at": now-90, "checks": ["review", "completion"]},
+            "b"*64: {"state": "pending", "reserved_at": now, "checks": ["watch"]}}}
+        path = self.task / M.ADVISOR_FILE
+        M._atomic_write_json(path, state)
+        self.assertEqual([(r["check"], r["outcome"]) for r in self.recorded()],
+                         [("review", "invalid"), ("completion", "invalid")])
+        self.assertEqual(json.loads(path.read_text()), state)
+
+    def test_label_rejects_bad_targets_and_does_not_reset_reservations(self):
+        self.enable_checks("watch")
+        candidate = self.local_evaluation(self.task, {"stall": 0.5, "context": 0.8})
+        path = self.task / M.ADVISOR_FILE
+        original = path.read_bytes()
+        alias = self.run_dir / "alias"
+        alias.symlink_to(self.task)
+        ref = M.task_ref(self.task)
+        for target, key, name in ((ref, candidate, "stall"), (ref, candidate, "retry"), (ref, "f"*64, "context"),
+                                  ("../worker", candidate, "context"), (M.task_ref(alias), candidate, "context")):
+            with self.assertRaises(SystemExit):
+                M.advise(["label", target, key, name, "no"])
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_stats_joins_auto_goals_and_watch_by_evaluation_time_without_exposing_ids(self):
+        cfg = self.enable_checks("progress")
+        cfg["workers"] = {"w": {"type": "claude", "command": sys.executable}}
+        self.config.write_text(json.dumps(cfg))
+        directory = self.runs / ".auto-private" / ".advisor-goal"
+        directory.mkdir(parents=True)
+        at = datetime.datetime(2025, 2, 1, 10).timestamp()
+        key = self.local_evaluation(directory, {"progress": 0.7}, at=at)
+        self.local_evaluation(self.task, 0.1, at=at-1)
+        self.local_evaluation(self.task, True, at=at, candidate="b")
+        self.local_evaluation(self.task, {"context": 0.9}, at=at+86400, candidate="c")
+        M.advise(["label", M.task_ref(directory), key, "progress", "yes"])
+        out = io.StringIO()
+        with unittest.mock.patch.object(M, "CONFIG", str(self.config)), \
+                contextlib.redirect_stdout(out), unittest.mock.patch.object(sys, "argv", [
+                "muster.py", "stats", "--json", "--since", "2025-02-01 10:00", "--until", "2025-02-02 10:00"]):
+            M.main()
+        metrics = dict(json.loads(out.getvalue())["ranges"][0]["metrics"])
+        self.assertEqual(metrics["Decision Advisor"], "2 evaluations")
+        self.assertEqual(metrics["Accuracy"], "100.0%")
+        self.assertEqual(metrics["Skipped / invalid / discarded"], "0 / 1 / 0")
+        self.assertIn("Advisor: progress", metrics)
+        self.assertNotIn("Advisor: context", metrics)
+        self.assertNotIn(key, out.getvalue())
+        self.assertNotIn(".auto-private", out.getvalue())
+
+    def test_completion_uses_only_later_matching_reviews_with_manual_override(self):
+        self.enable_checks("completion")
+        digest = "f" * 64
+        M.append_meta(self.task, changes_sha256=digest)
+        M.write_status(self.task, "done")
+        self.reply["answers"] = {"completion": {"type": "noul", "noul": 0.9}}
+        self.advise("result", self.task)
+        entry = json.loads((self.task / M.ADVISOR_FILE).read_text())["eval"][0]
+        self.assertEqual(entry["diff"], digest)
+        review = self.task / "review.md"
+        self.assertIsNone(self.recorded()[0]["actual"])
+        for verdict, sha, expected in (("Needs fixes", "old", None), ("User override", digest, None),
+                                       ("Approved\nFixed in: later", digest, None),
+                                       ("Approved", digest, False), ("Needs fixes", digest, True)):
+            review.write_text(f"Verdict: {verdict}\nchanges-sha256: {sha}\n")
+            os.utime(review, (entry["at"]+1,)*2)
+            self.assertIs(self.recorded()[0]["actual"], expected)
+        args = ["label", M.task_ref(self.task), entry["candidate"], "completion"]
+        M.advise([*args, "no"])
+        self.assertIs(self.recorded()[0]["actual"], False)
+        M.advise([*args, "clear"])
+        self.assertIs(self.recorded()[0]["actual"], True)
+        os.utime(review, (entry["at"]-1,)*2)
+        self.assertIsNone(self.recorded()[0]["actual"])
+        review.write_text(f"Verdict: Approved\nchanges-sha256: {digest}\nVerdict: Needs fixes\n")
+        os.utime(review, (entry["at"]+1,)*2)
+        self.assertIsNone(self.recorded()[0]["actual"])
+        review.write_text(f"Verdict: Needs fixes\nchanges-sha256: {digest}\n")
+        os.utime(review, (entry["at"]+1,)*2)
+        M.append_meta(self.task, changes="0 files +0 -0")
+        self.assertIsNone(self.recorded()[0]["actual"])
+
+    def test_context_uses_terminal_evidence_and_never_treats_cancellation_as_failure(self):
+        self.local_evaluation(self.task, {"context": 0.9})
+        M.append_meta(self.task, finished=M.now(), failure="infra", last_error="context_length_exceeded")
+        M.write_ctx(self.task, 88, 90, 100)
+        for status, actual in (("canceled: user", None), ("done", False), ("failed: context", True)):
+            M.write_status(self.task, status)
+            self.assertIs(self.recorded()[0]["actual"], actual)
+        M.append_meta(self.task, failure="task", last_error="done check failed: test context_length_exceeded")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        M.append_meta(self.task, failure="provider", last_error="provider outage")
+        self.assertIsNone(self.recorded()[0]["actual"])
+
+    def test_retry_requires_a_later_single_comparable_attempt(self):
+        self.local_evaluation(self.task, {"retry": 0.8})
+        M.write_status(self.task, "failed: check")
+        child = self.make_task("retry")
+        for task in (self.task, child):
+            M.append_meta(task, base="tree", cwd=self.repo, check_cmd="check", tier="low", finished=M.now(),
+                          check="fail (exit 1)")
+            (task / "usage").write_text('{"model":"fixture"}')
+            (task / "prompt.md").write_text("private brief")
+        M.append_meta(child, retry_of=M.task_ref(self.task), started=M.now())
+        M.write_status(child, "failed: check")
+        self.assertIs(self.recorded()[0]["actual"], True)
+        M.write_status(child, "done")
+        M.append_meta(child, changes_sha256="current", check="pass")
+        (child / "review.md").write_text("Verdict: Approved\nchanges-sha256: current")
+        self.assertIs(self.recorded()[0]["actual"], False)
+        M.append_meta(child, changes="0 files +0 -0")
+        (child / "review.md").write_text("Verdict: Needs fixes\nchanges-sha256: current")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        M.append_meta(child, changes="1 files +1 -1")
+        self.assertIs(self.recorded()[0]["actual"], True)
+        (child / "prompt.md").write_text("different approach")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        (child / "prompt.md").write_text("private brief")
+        M.append_meta(child, tier="high")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        M.append_meta(child, tier="low", cwd=self.repo / "another-module")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        M.append_meta(child, cwd=self.repo)
+        M.append_meta(self.make_task("second"), retry_of=M.task_ref(self.task))
+        self.assertIsNone(self.recorded()[0]["actual"])
+
+    def test_each_check_is_a_valid_independent_opt_in(self):
+        checks = ("watch", "routing", "split", "parallel", "stall", "context", "completion", "review",
+                  "failure", "retry", "escalation", "progress")
+        workers = {"w": {"type": "claude", "command": sys.executable}}
+        for names in [[name] for name in checks] + [list(checks)]:
+            with self.subTest(checks=names):
+                self.assertEqual(M.doctor({"workers": workers, "decision": dict(self.decision, checks=names)}), [])
+
+    def test_plan_questions_are_individually_opted_in_and_grouped(self):
+        plan = self.run_dir / "plan"
+        plan.mkdir()
+        (plan / "prompt.md").write_text("private plan")
+        args = ("plan", plan, self.repo, "low", "cross_module", "complex", "shared_write")
+        expected = {"routing": {"tier": "low", "scope": "cross_module", "complexity": "complex"},
+                    "split": {"scope": "cross_module", "complexity": "complex"},
+                    "parallel": {"scope": "cross_module", "overlap": "shared_write"}}
+        with self.no_key_read():
+            self.advise(*args)  # Watch consent is not plan consent.
+            self.enable_checks(*expected)
+            for index in range(2, len(args)):
+                self.advise(*args[:index], "private", *args[index+1:])
+            self.advise("plan", self.task, *args[2:])
+            self.advise("plan", self.repo, *args[2:])
+            self.assertIsNone(self.check())  # Plan consent is not watch consent.
+        self.assertEqual(self.calls, [])
+        self.expect_advice(plan, expected, *args)
+        for name in expected:
+            with self.subTest(check=name):
+                single = self.run_dir / name
+                single.mkdir()
+                (single / "prompt.md").write_text("private plan")
+                self.enable_checks(name)
+                self.expect_advice(single, {name: expected[name]}, "plan", single, *args[2:])
+        self.assertFalse((plan / "meta").exists())
+        self.assertFalse((plan / "status").exists())
+
+    def test_monitor_and_result_wire_contract_and_shared_watch_budget(self):
+        checks = ["watch", "stall", "context", "completion", "review", "failure", "retry", "escalation"]
+        self.enable_checks(*checks)
+        self.check()
+        log = self.task / "stream.jsonl"
+        os.utime(log, (time.time() - 1500,) * 2)
+        M.append_meta(self.task, stall_reported=log.stat().st_mtime, ctx_reported=1)
+        M.write_ctx(self.task, 90, 90, 100)
+        self.expect_advice(self.task, {"stall": {"silence": "20_to_40m", "open_tool": "none"},
+                                       "context": {"pressure": "90_to_100", "open_tool": "none"}},
+                           "monitor", self.task)
+        M.write_status(self.task, "done")
+        M.append_meta(self.task, check="pass", changes_sha256="current")
+        before = (self.task / "meta").read_bytes()
+        done = {"check": "pass", "diff": "unavailable", "tests_touched": False, "shared": False,
+                "report_present": False}
+        self.expect_advice(self.task, {"completion": done, "review": done}, "result", self.task)
+        (self.task / "review.md").write_text("Verdict: Needs fixes\nchanges-sha256: current\n")
+        self.advise("result", self.task)
+        state = json.loads((self.task / M.ADVISOR_FILE).read_text())
+        self.assertEqual(state["attempts"], 3)
+        self.assertEqual(state["eval"][-1]["reason"], "attempt limit")
+        self.assertEqual((self.task / "meta").read_bytes(), before)
+        self.assertEqual((self.task / "status").read_text().strip(), "done")
+
+    def test_failure_retry_and_escalation_wire_contract(self):
+        self.enable_checks("failure", "retry", "escalation", "review")
+        M.write_status(self.task, "failed: private reason")
+        M.append_meta(self.task, check="fail (exit 1)", failure="task", tier="high", retry_of="private")
+        failure = {"check": "fail", "failure": "task", "tier": "high", "retry": True, "high_context": False}
+        self.expect_advice(self.task, dict.fromkeys(("failure", "retry", "escalation"), failure),
+                           "result", self.task)
+        self.assertEqual((self.task / "status").read_text().strip(), "failed: private reason")
+        self.assertFalse((self.task / "decision.md").exists())
+
+    def test_provider_exhaustion_before_launch_verifies_the_checkout_from_cwd(self):
+        self.enable_checks("failure")
+        M.write_status(self.task, "failed: every worker is out of quota")
+        (self.task / "meta").write_text(f"cwd={self.root}\nfailure=provider\n")
+        with self.no_key_read():
+            self.advise("result", self.task)
+        self.assertEqual(self.calls, [])
+        subdir = self.repo / "subdir"
+        subdir.mkdir()
+        M.append_meta(self.task, cwd=subdir)
+        self.expect_advice(self.task, {"failure": {"failure": "provider", "check": "unknown", "tier": "unknown",
+                                                   "retry": False, "high_context": False}}, "result", self.task)
+
+    def test_lifecycle_rechecks_consent_and_evidence_and_rejects_incomplete_scores(self):
+        self.enable_checks("completion", "review")
+        for change in ("opt-out", "advanced", "missing", "invalid"):
+            task = self.make_task(change)
+            M.write_status(task, "done")
+            self.reply["answers"] = {name: {"type": "noul", "noul": 0.75} for name in ("completion", "review")}
+
+            def respond(req, *, timeout):
+                if req.get_method() == "POST":
+                    if change == "opt-out":
+                        self.enable_checks("review")
+                    elif change == "advanced":
+                        M.append_meta(task, changes_sha256="new")
+                    elif change == "missing":
+                        del self.reply["answers"]["review"]
+                    else:
+                        self.reply["answers"]["review"]["noul"] = True
+                return self.open(req, timeout=timeout)
+
+            self.advise("result", task, opener=respond)
+            row = json.loads((task / M.ADVISOR_FILE).read_text())["eval"][0]
+            self.assertEqual(row["outcome"], "discarded" if change in ("opt-out", "advanced") else "invalid")
+            self.assertIsNone(row["score"])
+            self.enable_checks("completion", "review")
+
+    def test_progress_requires_active_single_repo_non_wait_cycle_and_caps_per_goal(self):
+        cfg = self.enable_checks("progress")
+        card = self.root / "goal.md"
+        card.write_text("private goal")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(M.auto_start(cfg, "s", card, acceptance_total=5), 0)
+            self.assertEqual(M.auto_cycle(cfg, "s", "progress", acceptance=1), 0)
+        path = pathlib.Path(M.auto_state_path(self.runs, "s"))
+        state = json.loads(path.read_text())
+        directory = path.parent / (".advisor-" + state["id"])
+        with self.no_key_read():
+            self.advise("progress", "s")  # No bound tasks.
+            M.append_meta(self.task, goal_id=state["id"], session="s")
+            state.update(attempts_started=1, tasks_started=1)
+            for override in ({"status": "stopped"}, {"last_cycle_kind": "verified_wait"}, {"deadline_at": 1}):
+                path.write_text(json.dumps(dict(state, **override)))
+                self.advise("progress", "s")
+            path.write_text(json.dumps(state))
+            other = self.root / "other"
+            other.mkdir()
+            self.git("init", "-q", cwd=other)
+            second = self.make_task("other", other)
+            M.append_meta(second, goal_id=state["id"], main_repo=other, session="s")
+            state.update(attempts_started=2, tasks_started=2)
+            path.write_text(json.dumps(state))
+            self.advise("progress", "s")
+            self.decision["repositories"].append(str(other))
+            self.enable_checks("progress")
+            self.advise("progress", "s")  # Even two approved repositories must not mix.
+            M.append_meta(second, repo=self.repo, main_repo=self.repo, session="wrong")
+            self.advise("progress", "s")
+            (second / "meta").unlink()
+            self.advise("progress", "s")  # A missing attempt must not hide the second repository.
+        self.assertEqual(self.calls, [])
+        self.assertFalse(directory.exists())
+        for i in range(3):
+            M.append_meta(self.make_task(f"same-{i}"), goal_id=state["id"], session="s")
+        state.update(attempts_started=4, tasks_started=4, blocker_key="private blocker", blocker_streak=7)
+        for i in range(4):
+            state.update(no_progress=i, last_cycle_kind="no_progress" if i else "progress")
+            path.write_text(json.dumps(state))
+            if i < 3:
+                self.expect_advice(directory, {"progress": {
+                    "cycle": state["last_cycle_kind"], "acceptance": "partial", "no_progress": i,
+                    "repeated_blocker": 3, "attempts": 3}}, "progress", "s")
+            else:
+                self.advise("progress", "s")
+            self.assertEqual(json.loads(path.read_text()), state)
+        saved = json.loads((directory / M.ADVISOR_FILE).read_text())
+        self.assertEqual(saved["attempts"], 3)
+        self.assertEqual(saved["eval"][-1]["reason"], "attempt limit")
+
+    def test_monitor_evidence_requires_a_current_report_and_never_sends_the_call(self):
+        checks = ["stall", "context"]
+        log = self.task / "stream.jsonl"
+        log.write_text(self.stream.splitlines()[0] + "\n")
+        os.utime(log, (time.time() - 1500,) * 2)
+        M.write_ctx(self.task, 80, 80, 100)
+
+        def evidence():
+            return M.advisor_task_evidence(self.task, "monitor", checks)
+
+        self.assertEqual(evidence(), {})
+        M.append_meta(self.task, stall_reported=log.stat().st_mtime, ctx_reported=1)
+        self.assertEqual(evidence(), {"stall": {"silence": "20_to_40m", "open_tool": "check"},
+                                      "context": {"pressure": "80_to_90", "open_tool": "check"}})
+        log.write_text(self.stream)
+        M.write_ctx(self.task, 90, 90, 100)
+        self.assertEqual(evidence(), {"context": {"pressure": "90_to_100", "open_tool": "none"}})
+        M.write_ctx(self.task, 79, 90, 100)
+        self.assertEqual(evidence(), {})
+        M.write_ctx(self.task, 100, 100, 100)
+        self.assertEqual(evidence()["context"]["pressure"], "full")
+        M.append_meta(self.task, worker_exited="yes")
+        self.assertEqual(evidence(), {})
+
+    def test_result_completion_and_review_only_send_bounded_runner_signals(self):
+        checks = ["completion", "review"]
+        M.append_meta(self.task, changes="2 files +300 -1", tests_touched="private/test", shared_with="private",
+                      check="pass (exit 0)")
+        (self.task / "changes.diff").write_text("private code")
+        (self.task / "result.md").write_text("private claim")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+        M.write_status(self.task, "done")
+        expected = {"check": "pass", "diff": "large", "tests_touched": True, "shared": True, "report_present": True}
+        for name in checks:
+            self.assertEqual(M.advisor_task_evidence(self.task, "result", [name]), {name: expected})
+        for changes, size in (("0 files +0 -0", "empty"), ("8 files +300 -0", "small"),
+                              ("1 files +1 -0 (cut)", "incomplete"), ("private", "unavailable")):
+            M.append_meta(self.task, changes=changes)
+            self.assertEqual(M.advisor_task_evidence(self.task, "result", checks)["review"]["diff"], size)
+        M.write_status(self.task, "failed: private")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+
+    def test_result_failure_retry_and_escalation_require_failure_or_current_review(self):
+        checks = ["failure", "retry", "escalation"]
+        M.write_status(self.task, "failed: private")
+        M.append_meta(self.task, failure="blocked", tier="low", retry_of="private", check="fail (exit 1)")
+        M.write_ctx(self.task, 81, 90, 100)
+        expected = {"failure": "blocked", "check": "fail", "tier": "low", "retry": True, "high_context": True}
+        for name in checks:
+            self.assertEqual(M.advisor_task_evidence(self.task, "result", [name]), {name: expected})
+        M.append_meta(self.task, failure="private", tier="private", check="private", changes_sha256="current")
+        expected.update(failure="unknown", tier="unknown", check="unknown")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), dict.fromkeys(checks, expected))
+        M.write_status(self.task, "done")
+        review = self.task / "review.md"
+        for text in ("Verdict: Needs fixes\nchanges-sha256: stale\nFindings: current",
+                     "Verdict: Needs fixes\nchanges-sha256: current\nchanges-sha256: stale",
+                     "Verdict: Needs fixes\nVerdict: Approved\nchanges-sha256: current"):
+            review.write_text(text)
+            self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+        review.write_text("Verdict: Needs fixes\nchanges-sha256: current\nFindings: private")
+        expected.update(failure="review")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks + ["review"]), dict.fromkeys(checks, expected))
+        M.append_meta(self.task, changes_sha256="")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+        M.write_status(self.task, "canceled: private")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+
     def test_doctor_and_explicit_consent_before_any_collection(self):
         cfg = {"workers": {"w": {"type": "claude", "command": sys.executable}}}
         self.assertEqual(M.doctor(cfg), [])
@@ -2269,7 +2700,7 @@ class DecisionAdvisor(unittest.TestCase):
             self.assertEqual(M.doctor(dict(cfg, decision=dict(self.decision, enabled=enabled, _note="ok"))), [])
         bad = [None, [], {}, dict(self.decision, typo=True), dict(self.decision, provider="other"),
                dict(self.decision, enabled=1), dict(self.decision, enabled="true")]
-        bad += [dict(self.decision, checks=v) for v in ([], "watch", ["route"], ["watch", "review"])]
+        bad += [dict(self.decision, checks=v) for v in ([], "watch", ["route"], ["watch", "invalid"], ["watch", "watch"], [{}])]
         bad += [dict(self.decision, repositories=v) for v in
                 ([], "~/repo", [""], [False], ["~/rep*"], ["~/rep?"], ["~/rep[o]"])]
         for d in bad:
