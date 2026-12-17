@@ -26,6 +26,8 @@ Read `~/.muster/config.json` (or `MUSTER_CONFIG`) at the start of every run. Bef
 
 Pass each task the whole worker list for its cwd (`run codex-a,codex-b …`), minus workers marked `OUT` or ruled out by the user, and launch every task at once: the runner starts each on the first listed worker with quota and a free slot. A task failed on quota or rate limit (`last_error` says so): rerun it without that worker.
 
+**Independent reviews only:** Check the implementation task's `meta` for the actual `worker` and `model`, not the first candidate in `workers`. Among equally suitable reviewers, put a different model family first (e.g. DeepSeek or Gemini for a Codex change, and vice versa). A different account alone does not count. Use known model and config details, not CLI type alone. If the author's family is unknown, keep the usual order. Respect user choices, fallback-only roles and tier `prefer`. Keep same-family workers on the list for a fresh-context review if alternatives are unavailable. Do not reorder implementation or fix tasks.
+
 Metered workers on a peak-priced model (`prices.json`; DeepSeek costs double weekdays 01:00–04:00 and 06:00–10:00 UTC): if a large, non-urgent batch would run at peak, say so in the plan and offer to run it later.
 
 ## Staying on

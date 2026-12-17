@@ -225,6 +225,7 @@ Your words in the conversation win over the config ("run this on deepseek", "mak
 |---|---|---|
 | Config file | `MUSTER_CONFIG` if set, else `~/.muster/config.json` | both |
 | Candidate workers | the **first** `routing` entry whose `match` fits the cwd, so put narrow globs (`~/work/app-ios*`) above broad ones (`~/work/app-*`) and `*` last; to use another worker there, add it to that entry | Claude |
+| Independent review | among equally suitable reviewers, prefer a different model family from the one that wrote the change, not just another account. Keep same-family workers as fallbacks in a fresh context. Your choice and the tier's `prefer` still take precedence | Claude |
 | Fences | a listed worker outside the matching `routing` entry, or fenced away from the cwd by `only`, refuses the whole task (exit 3), even when you named it; no `routing` entry matching means no route check | runner |
 | Tier | the tier you name; otherwise the matching `routing` entry's `tiers.<name>.when`, then `tiers.<name>.when`, then the skill's default rule | Claude |
 | Order | the tier's `prefer` moves listed workers to the front; it never adds a worker | runner |
