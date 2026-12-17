@@ -65,6 +65,7 @@ Config: ~/.muster/config.json (MUSTER_CONFIG overrides). Prices: prices.json at 
 root, overridden key by key by ~/.muster/prices.json. Events: ~/.muster/events.jsonl
 (config `events`, append-only). Standard library only.
 """
+import collections
 import concurrent.futures
 import contextlib
 import datetime
@@ -74,6 +75,7 @@ import fnmatch
 import functools
 import glob
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -194,7 +196,7 @@ def _optional_config():
         with open(cfg_file, encoding="utf-8") as f:
             text = f.read()
         cfg = json.loads(JSON_COMMENT.sub(lambda m: m[0] if m[0][0] == '"' else "", text))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return cfg if isinstance(cfg, dict) else {}
 
@@ -1659,9 +1661,28 @@ def detect():
             "config_exists": os.path.isfile(CONFIG)}
 
 
-KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "workers", "routing", "only", "caps", "tiers", "preamble"},
+KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "workers", "routing", "only", "caps", "tiers", "preamble", "decision"},
+        "decision": {"provider", "enabled", "repositories", "checks"},
         "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile", "balanceProvider", "contextWindow"},
         "route": {"match", "workers", "preamble", "tiers"}}
+
+
+def decision_problems(d):
+    if not isinstance(d, dict):
+        return ["decision: expected an object"]
+    probs = [f"decision.{k}: unknown key" for k in d if k not in KEYS["decision"] and not k.startswith("_")]
+    if d.get("provider") != "opencode-go":
+        probs.append("decision.provider: expected 'opencode-go'")
+    if type(d.get("enabled")) is not bool:
+        probs.append("decision.enabled: expected a boolean")
+    repos = d.get("repositories")
+    if not isinstance(repos, list) or not repos or not all(
+            isinstance(p, str) and p.strip() and not glob.has_magic(p) for p in repos):
+        probs.append("decision.repositories: expected a non-empty list of paths without globs")
+    checks = d.get("checks")
+    if not isinstance(checks, list) or not checks or any(c != "watch" for c in checks):
+        probs.append("decision.checks: expected a non-empty list containing only 'watch'")
+    return probs
 
 
 def doctor(cfg):
@@ -1678,6 +1699,8 @@ def doctor(cfg):
                 probs.append(f"{where}{k}: unknown key (expected one of {', '.join(sorted(KEYS[kind]))})")
 
     unknown("", cfg, "")
+    if "decision" in cfg:
+        probs.extend(decision_problems(cfg["decision"]))
     runs_ok = isinstance(cfg.get("runsDir", ""), str)
     if not runs_ok:
         probs.append("runsDir: expected a path string")
@@ -4981,6 +5004,352 @@ def open_call(task, m):
     return short(desc) or None if desc else None
 
 
+ADVISOR_URL = "https://opencode.ai/inference/go/systemone/v1/systemone"
+ADVISOR_MODEL = "gemini-decision-2"
+ADVISOR_KEY = "~/.muster/decision.key"
+ADVISOR_TIMEOUT_S = 2
+ADVISOR_FILE = ".decision-advisor.json"
+
+
+def advisor_target(task):
+    """Return the authorized checkout and stream, rechecking user consent on every call."""
+    decision = _optional_config().get("decision")
+    if decision_problems(decision) or decision["enabled"] is not True:
+        return None
+    meta = read_meta(task)
+    repo, kind = meta.get("repo"), meta.get("type")
+    if kind not in STREAM_TYPES or "worker_exited" in meta:
+        return None
+    if not repo or not os.path.isabs(repo) or not os.path.isdir(repo):
+        return None
+    try:
+        status = read_text(os.path.join(task, "status")).strip()
+    except OSError:
+        return None
+    if status != "running":
+        return None
+
+    allowed = set()
+    for entry in decision["repositories"]:
+        path = expand(entry)
+        if not os.path.isabs(path) or glob.has_magic(path) or not os.path.isdir(path):
+            return None
+        path = os.path.realpath(path)
+        checkout = main_checkout(path)
+        if path in allowed or not checkout or os.path.realpath(checkout) != path:
+            return None
+        allowed.add(path)
+    main = meta.get("main_repo") if "main_repo" in meta else main_checkout(repo)
+    if not main or not os.path.isabs(main) or os.path.realpath(main) not in allowed:
+        return None
+    main, repo = os.path.realpath(main), os.path.realpath(repo)
+    if repo != main:
+        checkout = main_checkout(repo)
+        if not checkout or os.path.realpath(checkout) != main:
+            return None
+        # A .git file pointing at another checkout is not a registered worktree.
+        roots = [os.path.realpath(b["worktree"]) for b in worktree_blocks(main) if "worktree" in b]
+        if not any(root != main and os.path.commonpath([root, repo]) == root for root in roots):
+            return None
+        allowed.update(roots)
+    for path in (task, expand(os.environ.get("MUSTER_CONFIG", "~/.muster/config.json")), expand(ADVISOR_KEY)):
+        path = os.path.realpath(path)
+        if any(os.path.commonpath([root, path]) == root for root in allowed):
+            return None
+    return main, kind
+
+
+def advisor_kind(kind, name):
+    if kind == "claude":
+        if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            return "edit"
+        if name == "Bash":
+            return "check"
+    elif kind == "agy":
+        if "edit" in name or "write" in name or name in ("replace_file_content", "create_file"):
+            return "edit"
+        if "command" in name or name in ("shell", "bash"):
+            return "check"
+    return "other"
+
+
+def advisor_events(task, kind):
+    """Compare inputs locally. Only completed calls in the final window get numbers."""
+    if kind not in STREAM_TYPES:
+        return None
+    pending = {}
+    window = collections.deque(maxlen=8)
+    for line in tail_lines(os.path.join(task, "stream.jsonl"), 262144):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if kind == "claude":
+            message = event.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if event.get("type") == "assistant" and block.get("type") == "tool_use":
+                    cid, name = block.get("id"), block.get("name")
+                    if isinstance(cid, str) and cid and isinstance(name, str) and name and "input" in block:
+                        pending[cid] = (name, block["input"])
+                elif event.get("type") == "user" and block.get("type") == "tool_result":
+                    cid = block.get("tool_use_id")
+                    if not isinstance(cid, str) or cid not in pending:
+                        return None
+                    window.append((*pending.pop(cid), block.get("is_error") is True))
+        elif event.get("event") == "step_update":
+            step = event.get("step_update")
+            if not isinstance(step, dict) or step.get("step_type") != "tool":
+                continue
+            idx, state = step.get("step_index"), step.get("state")
+            info = step.get("tool_info")
+            if not isinstance(info, dict):
+                info = {}
+            name = step.get("tool_name") or info.get("name")
+            if type(idx) is not int or not isinstance(name, str) or not name:
+                continue
+            if state == "ACTIVE":
+                pending[idx] = (name, info.get("parameters"))
+            elif state in ("DONE", "ERROR"):
+                if idx not in pending:
+                    return None
+                window.append((*pending.pop(idx), state == "ERROR"))
+
+    numbers, failures, events = {}, collections.Counter(), []
+    for name, inputs, failed in window:
+        identity = (name, json.dumps(inputs, sort_keys=True))
+        number = numbers.setdefault(identity, len(numbers) + 1)
+        if failed:
+            failures[number] += 1
+        events.append({"operation": number, "kind": advisor_kind(kind, name),
+                       "outcome": "failed" if failed else "succeeded"})
+    return events if max(failures.values(), default=0) >= 3 else None
+
+
+def advisor_payload(events):
+    if not isinstance(events, list) or not 1 <= len(events) <= 8:
+        return None
+    for e in events:
+        if not isinstance(e, dict) or set(e) != {"operation", "kind", "outcome"}:
+            return None
+        if type(e["operation"]) is not int or not 1 <= e["operation"] <= 8:
+            return None
+        if e["kind"] not in ("edit", "check", "other") or e["outcome"] not in ("failed", "succeeded"):
+            return None
+    return json.dumps(events, separators=(",", ":"))
+
+
+def _advisor_windows(snapshot):
+    windows = snapshot.get("windows") if isinstance(snapshot, dict) else None
+    if not isinstance(windows, list) or len(windows) != 3:
+        return None
+    left = {}
+    for window in windows:
+        if not isinstance(window, dict) or window.get("label") not in ("5h", "7d", "month"):
+            return None
+        value = window.get("left_percent")
+        if type(value) is not int or not 0 <= value <= 100:
+            return None
+        left[window["label"]] = value
+    return min(left.values()) if len(left) == 3 else None
+
+
+def _advisor_quota(runs, path, opener):
+    """Only a current, complete snapshot for the dedicated key can authorize scoring."""
+    entry = quota_cache(runs)["opencode-go"].get(path)
+    if not isinstance(entry, dict):
+        entry = {}
+    now_ts = time.time()
+    until = entry.get("hard_wait_until")
+    if type(until) in (int, float) and until > now_ts:
+        return "rate limited"
+    snapshot = entry.get("snapshot")
+    left = _advisor_windows(snapshot)
+    fetched = entry.get("fetched_at")
+    if left is not None and "error" not in entry and all(
+            type(ts) in (int, float) and 0 <= now_ts - ts <= QUOTA_CACHE_TTL
+            for ts in (fetched, entry.get("observed", fetched), snapshot.get("observed", fetched))):
+        return "quota reserve" if left <= 20 else None
+    try:
+        snapshot = fetch_opencode_go_usage(path, timeout=ADVISOR_TIMEOUT_S, opener=opener)
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        return "quota unavailable"
+    left = _advisor_windows(snapshot)
+    if left is None:
+        return "quota unavailable"
+    with _runs_lock(runs):
+        cache = quota_cache(runs)
+        cache["opencode-go"][path] = {"fetched_at": now_ts, "observed": now_ts, "snapshot": snapshot}
+        _atomic_write_json(os.path.join(runs, ".quota-cache.json"), cache)
+    return "quota reserve" if left <= 20 else None
+
+
+def _advisor_request(path, checked, payload):
+    with open(path) as f:
+        # A quota refresh can take seconds. Never use a replacement or newly exposed key.
+        current = os.fstat(f.fileno())
+        if (not os.path.samestat(checked, current) or current.st_mtime_ns != checked.st_mtime_ns
+                or current.st_mode != checked.st_mode):
+            return None
+        key = next((line.strip() for line in f if line.strip()), "")
+    if not key:
+        return None
+    body = {"model": ADVISOR_MODEL, "state": payload, "questions": {"loop": {
+        "type": "noul", "instructions": "Does this sequence show repeated failure without progress?"}}}
+    req = urllib.request.Request(ADVISOR_URL, data=json.dumps(body, separators=(",", ":")).encode(),
+                                 headers={"Content-Type": "application/json", "Accept": "application/json",
+                                          "User-Agent": "Muster/1.0"})
+    req.add_unredirected_header("Authorization", f"Bearer {key}")
+    return req
+
+
+def advisor_score(reply):
+    if not isinstance(reply, dict) or reply.get("model") != ADVISOR_MODEL:
+        return None
+    answers = reply.get("answers")
+    answer = answers.get("loop") if isinstance(answers, dict) else None
+    if not isinstance(answer, dict) or answer.get("type") != "noul":
+        return None
+    score = answer.get("noul")
+    if type(score) in (int, float) and 0 <= score <= 1 and math.isfinite(score):
+        return float(score)
+
+
+@contextlib.contextmanager
+def _advisor_state(task):
+    with open(os.path.join(task, ".decision-advisor.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = os.path.join(task, ADVISOR_FILE)
+        try:
+            with open(path) as f:
+                state = json.load(f)
+        except FileNotFoundError:
+            state = {"version": 1, "attempts": 0, "candidates": {}, "eval": []}
+        # Never reset the cap if another version or a damaged file owns the reservations.
+        if (not isinstance(state, dict) or state.get("version") != 1
+                or not isinstance(state.get("candidates"), dict) or not isinstance(state.get("eval"), list)
+                or any(not isinstance(e, dict) or "candidate" not in e for e in state["eval"])
+                or type(state.get("attempts")) is not int or state["attempts"] != len(state["candidates"])):
+            raise ValueError("invalid advisor state")
+        yield state
+
+
+def _advisor_reply(runs, reply, request):
+    usage = reply.get("usage") if isinstance(reply, dict) else None
+    provider = usage.get("opencode") if isinstance(usage, dict) else None
+    if isinstance(provider, dict) and provider.get("billing_source", "go") != "go":
+        source = provider["billing_source"]
+        key = request.get_header("Authorization").removeprefix("Bearer ")
+        if not isinstance(source, str) or key in source or not re.fullmatch(r"[a-zA-Z0-9_.-]+", source):
+            source = "unknown"
+        with _runs_lock(runs):
+            path = os.path.join(runs, ADVISOR_FILE)
+            if not os.path.exists(path):
+                _atomic_write_json(path, {"version": 1, "suspended": True, "at": time.time(),
+                                          "reason": "billing_source=" + short(source, 40)})
+        return None
+    return advisor_score(reply)
+
+
+def _advisor_check(task, runs, opener):
+    target = advisor_target(task)
+    suspension = os.path.join(runs, ADVISOR_FILE)
+    if not target or os.path.exists(suspension):
+        return
+    payload = advisor_payload(advisor_events(task, target[1]))
+    if not payload:
+        return
+    candidate = hashlib.sha256(payload.encode()).hexdigest()
+    sidecar = os.path.join(task, ADVISOR_FILE)
+    path = expand(ADVISOR_KEY)
+
+    def current(check_window=False):
+        try:
+            if advisor_target(task) != target or os.path.exists(suspension):
+                return False
+            return not check_window or advisor_payload(advisor_events(task, target[1])) == payload
+        except (OSError, ValueError, RecursionError):
+            return False
+
+    def send(req, *, timeout):
+        if not current():
+            raise ValueError("advisor disabled")
+        try:
+            return opener(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise
+
+    def prepare():
+        if not current():
+            return None, "disabled"
+        checked = os.stat(path)
+        mode = checked.st_mode
+        if (not stat.S_ISREG(mode) or stat.S_IMODE(mode) & 0o077
+                or not mode & stat.S_IRUSR or not os.access(path, os.R_OK)):
+            return None, "key unavailable"
+        reason = _advisor_quota(runs, path, send)
+        if reason or not current(check_window=True):
+            return None, reason or "no longer eligible"
+        return _advisor_request(path, checked, payload), "key unavailable"
+
+    with _advisor_state(task) as state:
+        if candidate in state["candidates"] or any(e["candidate"] == candidate for e in state["eval"]):
+            return
+        evaluation = {"candidate": candidate, "score": None, "latency_ms": None}
+        if state["attempts"] >= 3:
+            request, reason = None, "attempt limit"
+        else:
+            try:
+                request, reason = prepare()
+            except (OSError, ValueError):
+                request, reason = None, "key unavailable"
+        if request is None:
+            state["eval"].append(dict(evaluation, at=time.time(), outcome="skipped", reason=reason))
+            _atomic_write_json(sidecar, state)
+            return
+        state["attempts"] += 1
+        state["candidates"][candidate] = {"reserved_at": time.time(), "state": "pending", "score": None}
+        _atomic_write_json(sidecar, state)
+
+    start = time.monotonic()
+    score = None
+    try:
+        with send(request, timeout=ADVISOR_TIMEOUT_S) as response:
+            reply = json.load(response)
+        score = _advisor_reply(runs, reply, request)
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        pass  # Record only an invalid result, never provider or credential details.
+    elapsed = int((time.monotonic() - start) * 1000)
+    with _advisor_state(task) as state:
+        eligible = current(check_window=True)
+        with _runs_lock(runs):
+            outcome = "invalid" if score is None else "scored"
+            if not eligible or os.path.exists(suspension):
+                score, outcome = None, "discarded"
+            state["candidates"][candidate].update(state="unknown" if score is None else "scored", score=score)
+            state["eval"].append(dict(evaluation, at=time.time(), outcome=outcome, score=score, latency_ms=elapsed))
+            _atomic_write_json(sidecar, state)
+
+
+def dispatch_advisor(task, runs):
+    def check():
+        try:
+            _advisor_check(task, runs, urllib.request.urlopen)
+        except (OSError, ValueError, RecursionError, OverflowError):
+            pass  # Unavailable local state cannot change watcher behavior.
+
+    thread = threading.Thread(target=check, daemon=True)
+    thread.start()
+    return thread
+
+
 def high_ctx(task, m):
     """(now, window) when this running task's context reaches 80% of its known window and has not been reported yet."""
     if "worker_exited" in m or m.get("ctx_reported"):
@@ -5002,8 +5371,11 @@ def watch(run_dir, stall_min=10):
     if not os.path.isdir(run_dir):
         sys.exit(f"muster: no run folder {run_dir}")
     grace = time.time() + WATCH_GRACE_S
+    runs = os.path.dirname(os.path.abspath(run_dir))
+    advisors = {}
     while True:
         tasks, waiting, stalls, ctx_warns = [], False, [], []
+        decision = _optional_config().get("decision")
         for task in sorted(d for d in glob.glob(os.path.join(run_dir, "*")) if os.path.isdir(d)):
             reap_lost(task)
             m = read_meta(task)
@@ -5020,6 +5392,13 @@ def watch(run_dir, stall_min=10):
                     ctx_hit = high_ctx(task, m)
                     if ctx_hit:
                         ctx_warns.append((task, m, *ctx_hit))
+                    if (isinstance(decision, dict) and decision.get("enabled") is True
+                            and m.get("type") in STREAM_TYPES and "worker_exited" not in m
+                            and (task not in advisors or not advisors[task].is_alive())):
+                        try:
+                            advisors[task] = dispatch_advisor(task, runs)
+                        except RuntimeError:
+                            pass  # Thread exhaustion must not prevent a wake-up.
             elif status.startswith(("queued", "running")) and "finished" not in m:
                 if reap_lost(task):
                     try:
