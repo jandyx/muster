@@ -10,15 +10,15 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-D97757.svg)](https://github.com/anthropics/claude-code)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](https://www.python.org/)
-[![Workers: Codex · Claude-compatible](https://img.shields.io/badge/workers-Codex%20%C2%B7%20Claude--compatible-8B5CF6.svg)](#configure)
+[![Workers: Codex · Claude-compatible · Gemini](https://img.shields.io/badge/workers-Codex%20%C2%B7%20Claude--compatible%20%C2%B7%20Gemini-8B5CF6.svg)](#configure)
 
-[Quick start](#quick-start) · [Agent setup](#set-up-with-any-coding-agent) · [Configure](#configure) · [Auto mode](#auto-mode) · [The pane](#the-pane) · [Tokens and cost](#tokens-and-cost) · [How it works](docs/how-it-works.md) · [FAQ](#faq)
+[Quick start](#quick-start) · [Agent setup](#set-up-with-any-coding-agent) · [Configure](#configure) · [Auto mode](#auto-mode) · [The pane](#the-pane) · [Quota](#reading-quota) · [Stats](#open-stats-in-claude-code) · [Tokens and cost](#tokens-and-cost) · [How it works](docs/how-it-works.md) · [FAQ](#faq)
 
 </div>
 
 ---
 
-You talk to one Claude Code session. Claude splits the job, hands each piece to a worker (a Codex account, Claude Code on another backend such as DeepSeek), checks what comes back, and reports. Muster gives that loop a fixed shape so you stop re-explaining it every session, and puts a pane beside the chat that shows what every worker is doing right now and what it has cost.
+Claude plans the work, sends tasks to Codex, Gemini or Claude Code workers, then reviews the results. Open `/muster-panel` to see what each worker is doing and how much quota it has left. Use `/muster-stats` to compare results across sessions.
 
 <p align="center"><img src="assets/screenshot.png" alt="Claude Code with the Muster pane: a plan table with done checks and the review of each finished task on the left; on the right the auto goal, acceptance progress, decisions, each worker&#39;s remaining quota, a session summary with each worker&#39;s share, speed and cache hits, a reviewer subagent at work, live task progress, each task&#39;s model, tokens and cost, and a done task marked needs review; the auto band above the prompt" width="100%"></p>
 
@@ -44,7 +44,8 @@ Muster turns that into a habit Claude already knows and a screen you can glance 
 - **Routing you write once.** Per-repo worker priority with quota fallbacks, workers fenced to certain repos, parallel caps. The fences and caps are enforced by the runner, not left to Claude's memory.
 - **Evidence, not claims.** Around each task the runner snapshots the repo and writes `changes.diff` with only that worker's changes, runs the done check itself (`--check`), and flags edits to tests (`tests_touched`) and other tasks in the same repo (`shared_with`). Claude reviews against the brief and records `review.md`.
 - **A live pane and band.** Task title, worker, the model it runs on, elapsed time, the worker's latest note and command, a red warning after 2 minutes of silence, the done check while it runs, a one-line result, separate `Needs review` and `Needs fixes` sections so only accepted work counts as Done, foldable runs — and the session's own Claude subagents, running first, finished ones folded.
-- **Honest cost accounting.** Billed `$` for metered APIs, with DeepSeek's peak-hour price; API-equivalent `≈$` for Codex on a ChatGPT subscription; long-context pricing per request.
+- **[Worker quotas](#reading-quota).** Check subscription limits and reset times or a direct DeepSeek balance, even before starting a task.
+- **[Tokens and cost](#tokens-and-cost).** Compare metered API costs (`$`) with the estimated API equivalent of subscription work (`≈$`).
 - **Session-bound.** A session sees only the runs it started; `claude --resume` brings them back.
 - **Stall reports.** `muster.py watch <run-dir>` wakes Claude when a running worker has been silent for 10 minutes (`--stall-min N`), once per silence, naming any open tool call (or noting that none is open). It only reports: Claude decides whether to wait, cancel or relaunch.
 - **Rechecking a fixed failure.** `muster.py recheck <task-dir> [--check CMD]` reruns a check-failed task's done check (defaulting to the saved `check_cmd`) and marks the task `done` only when the check passes.
@@ -71,10 +72,13 @@ The `muster-setup` skill finds your Codex logins and Claude-compatible CLIs, ask
 
 ```bash
 mkdir -p ~/.muster
-curl -fsSL https://raw.githubusercontent.com/jandyx/muster/main/examples/config.example.json -o ~/.muster/config.json
+if [ ! -e ~/.muster/config.json ]; then
+  curl -fsSL https://raw.githubusercontent.com/jandyx/muster/main/examples/config.example.json -o ~/.muster/config.json
+fi
 $EDITOR ~/.muster/config.json
-python3 <plugin>/skills/muster/muster.py doctor
 ```
+
+Keep only the workers you use. Remove references to the others from `routing`, `only`, `caps` and `tiers`. From the plugin directory, run `python3 skills/muster/muster.py doctor` to check the result.
 
 </details>
 
@@ -82,10 +86,10 @@ python3 <plugin>/skills/muster/muster.py doctor
 
 > muster: profile the slowest tests, audit the serial test group, and draft a tiering plan
 
-Claude shows the plan table and starts, and the pane opens beside the chat. Reopen it any time with `/muster-panel`.
+Claude shows the plan and starts the workers. Use `/muster-panel` to open or focus [the pane](#the-pane), then press `r` to refresh quota.
 
 <details>
-<summary>Install from a clone instead (runs straight from the folder; edit, then <code>/reload-plugins</code>)</summary>
+<summary>Install from a local clone instead</summary>
 
 ```bash
 git clone https://github.com/jandyx/muster ~/workspace/muster
@@ -122,9 +126,12 @@ Install and configure Muster (https://github.com/jandyx/muster) for me:
   "workers": {
     "codex":      { "type": "codex",  "codexHome": "~/.codex" },
     "codex-work": { "type": "codex",  "codexHome": "~/.codex-homes/work", "args": ["-m", "gpt-6-astra"] },
+    "go":         { "type": "claude", "command": "~/.local/bin/go-claude",
+                    "args": ["--dangerously-skip-permissions"], "billing": "subscription",
+                    "balanceProvider": "opencode-go", "balanceKeyFile": "~/.config/opencode-go/api-key" },
     "deepseek":   { "type": "claude", "command": "~/.local/bin/deepseek-claude",
                     "args": ["--dangerously-skip-permissions"], "billing": "metered", "contextWindow": 1000000,   // optional: overrides context window size
-                    "balanceKeyFile": "~/.config/deepseek/api-key" },  // optional (claude): file with a DeepSeek API key, to show remaining balance
+                    "balanceProvider": "deepseek", "balanceKeyFile": "~/.config/deepseek/api-key" },
     "gemini":     { "type": "agy",    "command": "~/.local/bin/agy", "args": ["--model", "gemini-4-neon-high"],
                     "role": "Main implementer: features and multi-file changes." }   // optional: the work Claude gives it
   },
@@ -132,7 +139,7 @@ Install and configure Muster (https://github.com/jandyx/muster) for me:
     { "match": "~/workspace/work-*", "workers": ["gemini", "codex-work", "codex", "deepseek"],   // tried in this order
       "preamble": ["Open pull requests with the repo's pr.sh."],     // added to prompts for these repos only
       "tiers": { "high": { "when": "Anything that touches billing/." } } },   // these repos' rule for a tier
-    { "match": "*",                  "workers": ["gemini", "codex", "deepseek"] }
+    { "match": "*",                  "workers": ["gemini", "codex", "go", "deepseek"] }
   ],
   "only":  { "codex-work": ["~/workspace/work-*"] },   // this worker refuses any other repo
   "caps":  { "codex": 3, "claude": 5, "agy": 3 },     // tasks at once per worker (by type or by name)
@@ -148,14 +155,20 @@ Install and configure Muster (https://github.com/jandyx/muster) for me:
 }
 ```
 
-**Claude wrapper quotas.** Set `balanceKeyFile` to the path of the wrapper's API key, not the key itself. Choose `balanceProvider` by the service the wrapper calls, not the model name:
+### One model, two providers
 
-- **OpenCode Go**: set `"balanceProvider": "opencode-go"` and `"billing": "subscription"`. The pane shows the [Go allowance](https://opencode.ai/docs/console/go/#usage) remaining for the 5-hour, weekly and monthly windows, not a cash balance.
-- **DeepSeek directly**: use `"balanceProvider": "deepseek"` (the default with `balanceKeyFile`) and `"billing": "metered"` for the account balance.
+The example uses two Claude Code wrappers that can run the same DeepSeek model. **The wrapper chooses where tasks run.** `balanceProvider` only tells Muster where to check quota. Replace the example commands and key paths with your own.
 
-Omit both `balanceKeyFile` and `balanceProvider` to skip the lookup. In `workers --json`, `balance_provider` identifies the service; `source` describes where the quota data came from.
+| Worker | Wrapper connects to | `billing` | `balanceProvider` | [Quota](#reading-quota) shows |
+|---|---|---|---|---|
+| `go` | OpenCode Go | `subscription` | `opencode-go` | 5-hour, weekly and monthly allowance remaining |
+| `deepseek` | DeepSeek directly | `metered` | `deepseek` | Cash balance in the account currency |
 
-Use a separate worker name, wrapper and key file for each provider, even when they serve the same model. Stats group by worker name. Run `muster.py workers --worker go --refresh` to query only the worker named `go`; omit `--worker go` to check all workers.
+Use a separate key file for each provider. Set `balanceKeyFile` to its path, never the key itself. A key file without a provider defaults to direct DeepSeek for compatibility. Omit both fields to disable the lookup.
+
+**Balance only:** keep the worker in `workers`, but exclude it from every route, including a final `"match": "*"` route. Muster can still check its balance. The catch-all matters: if no route matches a directory, the runner does not restrict workers there.
+
+### Tiers and worker settings
 
 **Tiers** are optional; without them every task runs with its worker's own settings. `low`, `standard` and `high` are the only names, each with up to three keys:
 
@@ -220,7 +233,7 @@ Your words in the conversation win over the config ("run this on deepseek", "mak
 | Prompt rules | added, never replaced: global `preamble`, then the matching `routing` entry's `preamble`, then repo rules from your own instructions, which Claude copies into the brief | Claude |
 | Prices | `~/.muster/prices.json` replaces the plugin's `prices.json` model by model | runner |
 
-Example, with the config above: a `low` task in `~/workspace/work-app` matches the first `routing` entry (`codex-work`, `codex`, `deepseek`); `only` keeps all three; `low` moves `deepseek` to the front. It starts on `deepseek` when that has a free slot, otherwise on the first Codex worker with one; on `codex-work` that means `-m gpt-6-astra` from its own `args` plus `low`'s reasoning effort. Its prompt carries the global `preamble` and the entry's pull-request line.
+For example, a `low` task in `~/workspace/work-app` matches the first route. The tier moves `deepseek` ahead of `gemini`, `codex-work` and `codex`. The `go` worker is only in the catch-all route, so it cannot take this task. If `codex-work` runs it, its own `-m gpt-6-astra` combines with the tier's medium reasoning effort. The prompt includes both the global and route-specific preambles.
 
 ## Auto mode
 
@@ -248,7 +261,37 @@ Claude logs engineering decisions in `decisions.jsonl` with reasons, alternative
 
 ## The pane
 
-The pane opens for `muster:`, `/muster`, `muster auto:` and `/muster-auto`. `/muster-panel` opens it and gives it the keyboard. While tasks run or wait for review, a one-line band above the prompt counts them across runs, most urgent first, behind a progress bar that fills only with accepted work. A rerun launched with `--retry-of <task-dir>` is the same piece of work as the attempt it names, even under another id or in another run, and its newest attempt decides, as with a CI retry; older tasks fall back to `x`, `x-r2`, `x-r3` inside one run. Canceled work leaves the total. **Quota** shows the tightest window's remaining percentage and reset time. Claude wrappers with a key file also show the provider: OpenCode Go for subscription limits or DeepSeek for cash balances. Without a lookup, metered workers show `metered`. Missing quota data shows `no quota data` and the last fetch error, if any. The pane refreshes every 5 minutes and on `r`. Below it a line sums the session: runs, tasks, tokens, cache hits and cost, its worktrees (merged, unmerged, dirty, cleaned, disk used), and one row per worker, even a lone one, with its share of tokens as a bar, its output speed and its cache hits. Names, bars and percentages line up with the Quota rows. A task's own percentage comes only from a `Progress: 12/40` or `Progress: 45%` line its worker prints; words after the numbers (`Progress: 4/5 run the iOS tests`) say what it does now, and show in place of the worker's last note. Running tasks also show their live per-call context usage (`ctx 290k / 828k (35%)`, colored at 60% and 80% when the window is known), and finished tasks append their peak context to the token line.
+Run `/muster-panel` to open the pane and give it keyboard focus, even with no tasks running. Muster also requests it when you start a batch or an auto goal. Press `Esc` to return to the prompt.
+
+**Want the pane on the right?** [Claude Code places the pane](https://code.claude.com/docs/en/plugins/mods/interface) beside the conversation in a wide fullscreen terminal, or above the prompt otherwise. Maximizing the window alone does not switch renderers. Run `/tui` to check the mode. If it says classic, run [`/tui fullscreen`](https://code.claude.com/docs/en/fullscreen), then reopen `/muster-panel` after the session reloads.
+
+### Reading quota
+
+Press `r` to refresh all workers. The pane also refreshes every five minutes. These two rows show different units:
+
+```text
+go        ━━━━──────   42% left (7d, 5h 80%, month 90%) · resets 11-23 08:00 · OpenCode Go
+deepseek              ¥86.40 left · DeepSeek · metered
+```
+
+- **OpenCode Go:** the weekly window has the least remaining (42%), so the bar and reset time refer to that window. The other two percentages are also [remaining allowance](https://opencode.ai/docs/console/go/#usage), not usage or cash.
+- **DeepSeek:** the amount is the direct account balance. There is no percentage bar because the balance has no fixed maximum.
+- **No reading:** `metered` alone means no balance lookup is configured. `no quota data` includes the last fetch error when available.
+
+To refresh just one worker, run either command from the plugin directory. The name after `--worker` is the key under `workers` in your config.
+
+```bash
+python3 skills/muster/muster.py workers --worker go --refresh
+python3 skills/muster/muster.py workers --worker deepseek --refresh
+```
+
+Omit `--worker NAME` to check all workers. Add `--json` for scripts: `balance_provider` identifies the service, while `source` describes how Muster obtained the quota reading.
+
+### Tracking work
+
+The band above the prompt counts tasks across runs, most urgent first. Only accepted work fills the bar. A retry linked by `--retry-of` counts as the same piece of work, even in a different run. The latest attempt decides its status. Older runs use names such as `x`, `x-r2` and `x-r3` within a run. Canceled work leaves the total.
+
+Below Quota, the session summary shows runs, tasks, tokens, cache hits, cost and worktree usage. Each worker row shows its token share, output speed and cache hits. A task percentage comes from a worker's `Progress: 12/40` or `Progress: 45%` line. Running tasks show context usage per call, with warnings at 60% and 80% of a known window. Finished tasks show peak context.
 
 **In auto**, the band starts with `∞ auto` before `⇉ muster`, even with no open runs. Before the first task it can read `∞ auto · 0/60 · 7h58m left`. The prefix disappears at the end. Above Quota, **∞ Auto mode** shows the title, elapsed time, acceptance count when known, time left and local deadline, new tasks, attempts, worker tokens recorded and cost, decisions and last cycle. It flags repeated blockers and cycles without progress. Time warns below 20% left and task, attempt and token counts warn at 80% used. `≥` marks partial totals and `unknown` unreadable usage.
 
@@ -272,11 +315,22 @@ Inside a run, tasks are grouped as Running, Queued, Failed, Needs fixes, Needs r
 
 Below To decide, **∞ Auto decisions · N** folds with the runs (`e` and `c`). Each entry shows the time, run and task if any, choice and a one-line reason. The closing summary appears underneath.
 
-Finished runs fold to one line with their totals; a run with work left to review or fix stays open. A toast tells you when a task ends. Each worker keeps one color everywhere, and each task names the model it ran on (with its reasoning effort for Codex).
+Finished runs fold to one line with their totals; a run with work left to review or fix stays open. A toast tells you when a task ends. Each worker keeps one color everywhere, and each task shows its model and reasoning effort when available.
 
 ### Open stats in Claude Code
 
-`/muster-stats` opens immediately with a loading line while stats load, then shows Overview focused. Press `1`–`4` for Overview, Repos, Workers and Models, and `a`, `w` or `m` for All time, Last 7 days or Last 30 days; Tab and Shift+Tab also move through them. Each selection takes effect immediately. Workers has one row per worker. Models compares models overall, then by tier and by repo wherever two or more models each settled at least 10 pieces of work there; its Out tok/s divides output tokens by model generation time (`api_s`, excluding tool and check time; older runs without `api_s` fall back to wall time). Cost per accepted piece shows `-` when fewer than half of the settled pieces carry a price, since it divides by every accepted piece. Use ↑/↓ to scroll one row at a time, Page Down to see the next page, and Esc to return to the prompt. The command runs `muster.py stats --json` once and also returns the overview as text, including in sessions without panes.
+Run `/muster-stats` and press `3` to compare workers. The command reads `muster.py stats --json` once and returns a text overview even in sessions without panes.
+
+| Keys | Action |
+|---|---|
+| `1` · `2` · `3` · `4` | Overview · Repos · Workers · Models |
+| `a` · `w` · `m` | All time · Last 7 days · Last 30 days |
+| `Tab` · `Shift+Tab` | Cycle through selections |
+| `↑` · `↓` · `Page Down` · `Esc` | Scroll one row · page down · return to the prompt |
+
+**Switching providers?** Give the new provider a new worker name. Stats group work by the worker that started it. Reusing a name combines old and new work in the same row. Changing the config does not rename historical records. For workers with quota lookups, new tasks save the provider and billing mode at launch so recalculating usage preserves them.
+
+**Reading the numbers.** Models compares results overall, then by tier and repo where at least two models each settled 10 or more pieces of work. `Out tok/s` uses model generation time, excluding tools and checks, or wall time for older runs without `api_s`. Cost per accepted piece shows `-` when fewer than half the settled pieces have a price. See [how stats count retries and costs](docs/stats.md).
 
 ## Tokens and cost
 
