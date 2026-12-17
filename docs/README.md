@@ -31,5 +31,6 @@ Start with the [README](../README.md) to install and use Muster. These pages go 
 |---|---|
 | Layout, checks, rules, releases | [AGENTS.md](../AGENTS.md) |
 | Auto mode specification | [Auto mode](specs/auto-mode.md) |
+| OpenSpec | [Project context](../openspec/project.md), [current specs](../openspec/specs/), [proposed changes](../openspec/changes/) |
 | Runner command reference | the docstring at the top of [`muster.py`](../skills/muster/muster.py) |
 | Tests | [`tests/`](../tests) |

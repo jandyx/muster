@@ -1915,6 +1915,83 @@ class WorkerReport(unittest.TestCase):
             self.assertLess(keys.index("check_waiting"), keys.index("check_started"))
 
 
+def claude_call(cid, name, inputs, failed):
+    use = {"type": "tool_use", "id": cid, "name": name, "input": inputs}
+    result = {"type": "tool_result", "tool_use_id": cid, "is_error": failed}
+    return "".join(json.dumps({"type": role, "message": {"content": [block]}}) + "\n"
+                   for role, block in (("assistant", use), ("user", result)))
+
+
+class DecisionEvents(unittest.TestCase):
+    def events(self, stream, kind="claude"):
+        with tempfile.TemporaryDirectory() as task:
+            pathlib.Path(task, "stream.jsonl").write_text(stream)
+            return M.advisor_events(task, kind)
+
+    def test_tool_categories(self):
+        for kind, expected, names in (
+            ("claude", "edit", "Edit Write MultiEdit NotebookEdit"),
+            ("claude", "check", "Bash"),
+            ("claude", "other", "Read RunCommand EditCustom"),
+            ("agy", "edit", "edit_file write_file replace_file_content write_to_file create_file batch_edit rewrite"),
+            ("agy", "check", "run_command shell bash command_status"),
+            ("agy", "other", "read_file"),
+        ):
+            for name in names.split():
+                self.assertEqual(M.advisor_kind(kind, name), expected, name)
+
+    def test_claude_numbers_only_completed_operations_in_the_last_eight(self):
+        stream = claude_call("old", "Read", {}, False)
+        for i in range(3):
+            inputs = {"command": "build", "args": [1]} if i else {"args": [1], "command": "build"}
+            stream += claude_call(str(i), "Bash", inputs, True)
+            stream += claude_call(f"e{i}", "Edit", {"line": i}, False)
+        stream += claude_call("check", "Bash", inputs, 1)  # Only a literal true means failure.
+        stream += claude_call("other", "Read", inputs, False)
+        stream += claude_call("pending", "Bash", {}, True).splitlines()[0] + "\n"
+        events = self.events(stream)
+        self.assertEqual([e["operation"] for e in events], [1, 2, 1, 3, 1, 4, 1, 5])
+        self.assertEqual([e["kind"] for e in events], ["check", "edit"] * 3 + ["check", "other"])
+        self.assertEqual([e["outcome"] for e in events], ["failed", "succeeded"] * 3 + ["succeeded"] * 2)
+        self.assertIsNone(self.events(stream, "codex"))
+        self.assertIsNone(self.events(stream + claude_call("lost", "Bash", {}, True).splitlines()[1]))
+
+    def test_insufficient_evidence(self):
+        first, second, third = [claude_call(str(i), "Bash", {"command": "build"}, True) for i in range(3)]
+        other = claude_call("c", "Bash", {"command": "test"}, True)
+        reads = "".join(claude_call(f"r{i}", "Read", {}, False) for i in range(6))
+        for stream in (first + other, first + second + other, reads,
+                       first + second + claude_call("c", "Bash", {"command": "build"}, False),
+                       first + second + third + reads):
+            self.assertIsNone(self.events(stream))
+
+    def test_agy_pairs_steps_by_index_and_preserves_completion_order(self):
+        def step(index, state, name="run_command", args="build"):
+            update = {"step_type": "tool", "step_index": index, "state": state,
+                      "tool_info": {"name": name, "parameters": {"command": args}}}
+            return json.dumps({"event": "step_update", "step_update": update}) + "\n"
+
+        stream = step(0, "ACTIVE") + step(1, "ACTIVE") + step(1, "ERROR")
+        stream += step(2, "ACTIVE", "write_file") + step(2, "DONE", "write_file")
+        stream += step(0, "ERROR") + step(3, "ACTIVE", args="test") + step(3, "ERROR", args="test")
+        self.assertIsNone(self.events(stream, "agy"))
+        self.assertIsNone(self.events(stream + step(True, "ACTIVE") + step(True, "ERROR"), "agy"))
+        stream += step(4, "ACTIVE") + step(4, "WAITING") + step(4, "ERROR")
+        check = {"operation": 1, "kind": "check", "outcome": "failed"}
+        edit = {"operation": 2, "kind": "edit", "outcome": "succeeded"}
+        self.assertEqual(self.events(stream, "agy"), [check, edit, check, dict(check, operation=3), check])
+        self.assertIsNone(self.events(stream + step(5, "DONE"), "agy"))
+
+    def test_allowlist_rejects_the_entire_payload(self):
+        event = {"operation": 1, "kind": "check", "outcome": "failed"}
+        self.assertEqual(M.advisor_payload([event] * 8), json.dumps([event] * 8, separators=(",", ":")))
+        for bad in (None, event, [event] * 9, [event, None], [event, {"operation": 1, "kind": "edit"}]):
+            self.assertIsNone(M.advisor_payload(bad))
+        for fields in ({"input": "private"}, {"operation": True}, {"operation": 1.0}, {"operation": 0},
+                       {"operation": 9}, {"kind": "shell"}, {"kind": []}, {"outcome": "unknown"}, {"outcome": {}}):
+            self.assertIsNone(M.advisor_payload([event, dict(event, **fields)]), fields)
+
+
 class Watch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -2127,6 +2204,832 @@ class Watch(unittest.TestCase):
         running_lines = [ln for ln in out.splitlines() if ln.startswith("running: ")]
         self.assertEqual(running_lines, ["running: no open tool call (the worker itself is silent)"] * 3)
         self.assertIsNone(M.open_call(str(self.run_dir / "missing"), {"type": "codex"}))
+
+
+class DecisionAdvisor(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name).resolve()
+        self.repo, self.git = Clean._init_repo(self.root)
+        self.runs = self.root / "runs"
+        self.run_dir = self.runs / "session"
+        self.config = self.root / "user.json"
+        env = unittest.mock.patch.dict(os.environ, HOME=str(self.root), MUSTER_CONFIG=str(self.config))
+        env.start()
+        self.addCleanup(env.stop)
+        self.decision = {"enabled": True, "provider": "opencode-go", "repositories": ["~/repo"], "checks": ["watch"]}
+        self.config.write_text(json.dumps({"decision": self.decision}))
+        self.key = self.root / ".muster" / "decision.key"
+        self.key.parent.mkdir()
+        self.key.write_text("\n  oc_sk_fixture_advisor  \nignored\n")
+        self.key.chmod(0o600)
+        self.usage = CodexQuota.go_usage()
+        self.reply = {"model": "gemini-decision-2", "answers": {"loop": {"type": "noul", "noul": 0.75}}}
+        self.calls = []
+        self.stream = "".join(claude_call(f"private-{i}", "Bash", {"command": "private-build token=s3cr3t"}, True)
+                              for i in range(3))
+        self.task = self.make_task("worker")
+
+    def make_task(self, name, repo=None, kind="claude"):
+        task = self.run_dir / name
+        task.mkdir(parents=True)
+        M.write_status(task, "running")
+        M.append_meta(task, worker="w", type=kind, pid=os.getpid(), repo=repo or self.repo,
+                      main_repo=self.repo, started="2020-01-01 00:00:00")
+        (task / "stream.jsonl").write_text(self.stream)
+        return task
+
+    def open(self, req, *, timeout):
+        self.calls.append((req, timeout))
+        if req.full_url == M.OPENCODE_GO_USAGE_URL:
+            body = self.usage
+        else:
+            self.assertEqual(req.full_url, "https://opencode.ai/inference/go/systemone/v1/systemone")
+            body = self.reply
+        if isinstance(body, Exception):
+            raise body
+        return io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
+
+    def check(self, task=None, opener=None):
+        task = task or self.task
+        M._advisor_check(task, self.runs, opener or self.open)
+        return M.load_json(task / ".decision-advisor.json", None)
+
+    @contextlib.contextmanager
+    def no_key_read(self):
+        with unittest.mock.patch.object(M, "open", wraps=open, create=True) as opened:
+            yield
+        self.assertNotIn(str(self.key), [str(call.args[0]) for call in opened.call_args_list])
+
+    def enable_checks(self, *checks):
+        cfg = {"runsDir": str(self.runs), "decision": dict(self.decision, checks=list(checks))}
+        self.config.write_text(json.dumps(cfg))
+        return cfg
+
+    def advise(self, *args, opener=None):
+        output = io.StringIO()
+        with unittest.mock.patch.object(sys, "argv", ["muster.py", "advise", *map(str, args)]), \
+                unittest.mock.patch.object(M.urllib.request, "urlopen", opener or self.open), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            self.assertIsNone(M.main())
+        self.assertEqual(output.getvalue(), "")
+
+    def expect_advice(self, directory, expected, *args):
+        scores = {name: i / 10 for i, name in enumerate(expected, 1)}
+        self.reply["answers"] = {name: {"type": "noul", "noul": score} for name, score in scores.items()}
+        self.calls.clear()
+        self.advise(*args)
+        self.advise(*args)
+        posts = [req for req, _ in self.calls if req.get_method() == "POST"]
+        self.assertEqual(len(posts), 1)
+        body = json.loads(posts[0].data)
+        self.assertEqual(set(body), {"model", "questions", "state"})
+        self.assertEqual(body["model"], "gemini-decision-2")
+        self.assertEqual(json.loads(body["state"]), expected)
+        self.assertEqual(body["questions"], {
+            name: {"type": "noul", "instructions": M.ADVISOR_QUESTIONS[name]} for name in expected})
+        state = json.loads((directory / M.ADVISOR_FILE).read_text())
+        self.assertEqual(state["eval"][-1]["score"], scores)
+        self.assertNotIn("private", json.dumps(state))
+
+    def local_evaluation(self, task, scores, *, at=None, candidate="a", **fields):
+        row = dict(candidate=candidate * 64, at=at or time.time() - 60, score=scores, outcome="scored", **fields)
+        if isinstance(scores, dict):
+            row["checks"] = list(scores)
+        path = task / M.ADVISOR_FILE
+        state = M.load_json(path, {"version": 1, "attempts": 0, "candidates": {}, "eval": []})
+        state["eval"].append(row)
+        state["candidates"][row["candidate"]] = {"score": scores, "state": "scored"}
+        state["attempts"] += 1
+        M._atomic_write_json(path, state)
+        return row["candidate"]
+
+    def recorded(self):
+        return list(M.advisor_records(self.runs, M.stats_attempts(self.runs)))
+
+    def test_pending_labels_are_blind_local_reversible_and_question_specific(self):
+        cfg = self.enable_checks("watch")
+        candidate = self.local_evaluation(self.task, {"routing": 0.951, "split": 0.3, "parallel": 0.5})
+        self.local_evaluation(self.task, 0.1, candidate="b")
+        ref = M.task_ref(self.task)
+        path = self.task / M.ADVISOR_FILE
+        original = json.loads(path.read_text())
+        output = io.StringIO()
+        with self.no_key_read(), unittest.mock.patch.object(M.urllib.request, "urlopen", side_effect=AssertionError), \
+                contextlib.redirect_stdout(output):
+            M.advise(["pending"])
+            self.assertEqual(len(output.getvalue().splitlines()), 3)
+            self.assertIn(f"{ref}\t{candidate}\trouting\t", output.getvalue())
+            self.assertIn("watch", output.getvalue())
+            self.assertNotIn("0.951", output.getvalue())
+            self.assertNotIn("private", output.getvalue())
+            self.assertNotIn("parallel", output.getvalue())
+            for name, value in (("routing", "yes"), ("split", "yes")):
+                M.advise(["label", ref, candidate, name, value])
+            self.assertIn("Accuracy: 50.0%", M.stats(cfg))
+            M.advise(["label", ref, candidate, "split", "no"])
+            self.assertIn("Accuracy: 100.0%", M.stats(cfg))
+            M.advise(["label", ref, candidate, "routing", "clear"])
+        updated = json.loads(path.read_text())
+        self.assertEqual(updated["eval"][0].pop("labels"), {"split": False})
+        self.assertEqual(updated, original)
+        self.assertFalse((self.task / "decision.md").exists())
+        self.assertEqual(dict(stats_view.advisor_metrics(self.recorded()))["Pending verification"], "2")
+
+    def test_abandoned_reservations_are_unavailable_not_pending_labels(self):
+        now = time.time()
+        state = {"version": 1, "eval": [], "attempts": 2, "candidates": {
+            "a"*64: {"state": "pending", "reserved_at": now-90, "checks": ["review", "completion"]},
+            "b"*64: {"state": "pending", "reserved_at": now, "checks": ["watch"]}}}
+        path = self.task / M.ADVISOR_FILE
+        M._atomic_write_json(path, state)
+        self.assertEqual([(r["check"], r["outcome"]) for r in self.recorded()],
+                         [("review", "invalid"), ("completion", "invalid")])
+        self.assertEqual(json.loads(path.read_text()), state)
+
+    def test_label_rejects_bad_targets_and_does_not_reset_reservations(self):
+        self.enable_checks("watch")
+        candidate = self.local_evaluation(self.task, {"stall": 0.5, "context": 0.8})
+        path = self.task / M.ADVISOR_FILE
+        original = path.read_bytes()
+        alias = self.run_dir / "alias"
+        alias.symlink_to(self.task)
+        ref = M.task_ref(self.task)
+        for target, key, name in ((ref, candidate, "stall"), (ref, candidate, "retry"), (ref, "f"*64, "context"),
+                                  ("../worker", candidate, "context"), (M.task_ref(alias), candidate, "context")):
+            with self.assertRaises(SystemExit):
+                M.advise(["label", target, key, name, "no"])
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_stats_joins_auto_goals_and_watch_by_evaluation_time_without_exposing_ids(self):
+        cfg = self.enable_checks("progress")
+        cfg["workers"] = {"w": {"type": "claude", "command": sys.executable}}
+        self.config.write_text(json.dumps(cfg))
+        directory = self.runs / ".auto-private" / ".advisor-goal"
+        directory.mkdir(parents=True)
+        at = datetime.datetime(2025, 2, 1, 10).timestamp()
+        key = self.local_evaluation(directory, {"progress": 0.7}, at=at)
+        self.local_evaluation(self.task, 0.1, at=at-1)
+        self.local_evaluation(self.task, True, at=at, candidate="b")
+        self.local_evaluation(self.task, {"context": 0.9}, at=at+86400, candidate="c")
+        M.advise(["label", M.task_ref(directory), key, "progress", "yes"])
+        out = io.StringIO()
+        with unittest.mock.patch.object(M, "CONFIG", str(self.config)), \
+                contextlib.redirect_stdout(out), unittest.mock.patch.object(sys, "argv", [
+                "muster.py", "stats", "--json", "--since", "2025-02-01 10:00", "--until", "2025-02-02 10:00"]):
+            M.main()
+        metrics = dict(json.loads(out.getvalue())["ranges"][0]["metrics"])
+        self.assertEqual(metrics["Decision Advisor"], "2 evaluations")
+        self.assertEqual(metrics["Accuracy"], "100.0%")
+        self.assertEqual(metrics["Skipped / invalid / discarded"], "0 / 1 / 0")
+        self.assertIn("Advisor: progress", metrics)
+        self.assertNotIn("Advisor: context", metrics)
+        self.assertNotIn(key, out.getvalue())
+        self.assertNotIn(".auto-private", out.getvalue())
+
+    def test_completion_uses_only_later_matching_reviews_with_manual_override(self):
+        self.enable_checks("completion")
+        digest = "f" * 64
+        M.append_meta(self.task, changes_sha256=digest)
+        M.write_status(self.task, "done")
+        self.reply["answers"] = {"completion": {"type": "noul", "noul": 0.9}}
+        self.advise("result", self.task)
+        entry = json.loads((self.task / M.ADVISOR_FILE).read_text())["eval"][0]
+        self.assertEqual(entry["diff"], digest)
+        review = self.task / "review.md"
+        self.assertIsNone(self.recorded()[0]["actual"])
+        for verdict, sha, expected in (("Needs fixes", "old", None), ("User override", digest, None),
+                                       ("Approved\nFixed in: later", digest, None),
+                                       ("Approved", digest, False), ("Needs fixes", digest, True)):
+            review.write_text(f"Verdict: {verdict}\nchanges-sha256: {sha}\n")
+            os.utime(review, (entry["at"]+1,)*2)
+            self.assertIs(self.recorded()[0]["actual"], expected)
+        args = ["label", M.task_ref(self.task), entry["candidate"], "completion"]
+        M.advise([*args, "no"])
+        self.assertIs(self.recorded()[0]["actual"], False)
+        M.advise([*args, "clear"])
+        self.assertIs(self.recorded()[0]["actual"], True)
+        os.utime(review, (entry["at"]-1,)*2)
+        self.assertIsNone(self.recorded()[0]["actual"])
+        review.write_text(f"Verdict: Approved\nchanges-sha256: {digest}\nVerdict: Needs fixes\n")
+        os.utime(review, (entry["at"]+1,)*2)
+        self.assertIsNone(self.recorded()[0]["actual"])
+        review.write_text(f"Verdict: Needs fixes\nchanges-sha256: {digest}\n")
+        os.utime(review, (entry["at"]+1,)*2)
+        M.append_meta(self.task, changes="0 files +0 -0")
+        self.assertIsNone(self.recorded()[0]["actual"])
+
+    def test_context_uses_terminal_evidence_and_never_treats_cancellation_as_failure(self):
+        self.local_evaluation(self.task, {"context": 0.9})
+        M.append_meta(self.task, finished=M.now(), failure="infra", last_error="context_length_exceeded")
+        M.write_ctx(self.task, 88, 90, 100)
+        for status, actual in (("canceled: user", None), ("done", False), ("failed: context", True)):
+            M.write_status(self.task, status)
+            self.assertIs(self.recorded()[0]["actual"], actual)
+        M.append_meta(self.task, failure="task", last_error="done check failed: test context_length_exceeded")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        M.append_meta(self.task, failure="provider", last_error="provider outage")
+        self.assertIsNone(self.recorded()[0]["actual"])
+
+    def test_retry_requires_a_later_single_comparable_attempt(self):
+        self.local_evaluation(self.task, {"retry": 0.8})
+        M.write_status(self.task, "failed: check")
+        child = self.make_task("retry")
+        for task in (self.task, child):
+            M.append_meta(task, base="tree", cwd=self.repo, check_cmd="check", tier="low", finished=M.now(),
+                          check="fail (exit 1)")
+            (task / "usage").write_text('{"model":"fixture"}')
+            (task / "prompt.md").write_text("private brief")
+        M.append_meta(child, retry_of=M.task_ref(self.task), started=M.now())
+        M.write_status(child, "failed: check")
+        self.assertIs(self.recorded()[0]["actual"], True)
+        M.write_status(child, "done")
+        M.append_meta(child, changes_sha256="current", check="pass")
+        (child / "review.md").write_text("Verdict: Approved\nchanges-sha256: current")
+        self.assertIs(self.recorded()[0]["actual"], False)
+        M.append_meta(child, changes="0 files +0 -0")
+        (child / "review.md").write_text("Verdict: Needs fixes\nchanges-sha256: current")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        M.append_meta(child, changes="1 files +1 -1")
+        self.assertIs(self.recorded()[0]["actual"], True)
+        (child / "prompt.md").write_text("different approach")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        (child / "prompt.md").write_text("private brief")
+        M.append_meta(child, tier="high")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        M.append_meta(child, tier="low", cwd=self.repo / "another-module")
+        self.assertIsNone(self.recorded()[0]["actual"])
+        M.append_meta(child, cwd=self.repo)
+        M.append_meta(self.make_task("second"), retry_of=M.task_ref(self.task))
+        self.assertIsNone(self.recorded()[0]["actual"])
+
+    def test_each_check_is_a_valid_independent_opt_in(self):
+        checks = ("watch", "routing", "split", "parallel", "stall", "context", "completion", "review",
+                  "failure", "retry", "escalation", "progress")
+        workers = {"w": {"type": "claude", "command": sys.executable}}
+        for names in [[name] for name in checks] + [list(checks)]:
+            with self.subTest(checks=names):
+                self.assertEqual(M.doctor({"workers": workers, "decision": dict(self.decision, checks=names)}), [])
+
+    def test_plan_questions_are_individually_opted_in_and_grouped(self):
+        plan = self.run_dir / "plan"
+        plan.mkdir()
+        (plan / "prompt.md").write_text("private plan")
+        args = ("plan", plan, self.repo, "low", "cross_module", "complex", "shared_write")
+        expected = {"routing": {"tier": "low", "scope": "cross_module", "complexity": "complex"},
+                    "split": {"scope": "cross_module", "complexity": "complex"},
+                    "parallel": {"scope": "cross_module", "overlap": "shared_write"}}
+        with self.no_key_read():
+            self.advise(*args)  # Watch consent is not plan consent.
+            self.enable_checks(*expected)
+            for index in range(2, len(args)):
+                self.advise(*args[:index], "private", *args[index+1:])
+            self.advise("plan", self.task, *args[2:])
+            self.advise("plan", self.repo, *args[2:])
+            self.assertIsNone(self.check())  # Plan consent is not watch consent.
+        self.assertEqual(self.calls, [])
+        self.expect_advice(plan, expected, *args)
+        for name in expected:
+            with self.subTest(check=name):
+                single = self.run_dir / name
+                single.mkdir()
+                (single / "prompt.md").write_text("private plan")
+                self.enable_checks(name)
+                self.expect_advice(single, {name: expected[name]}, "plan", single, *args[2:])
+        self.assertFalse((plan / "meta").exists())
+        self.assertFalse((plan / "status").exists())
+
+    def test_monitor_and_result_wire_contract_and_shared_watch_budget(self):
+        checks = ["watch", "stall", "context", "completion", "review", "failure", "retry", "escalation"]
+        self.enable_checks(*checks)
+        self.check()
+        log = self.task / "stream.jsonl"
+        os.utime(log, (time.time() - 1500,) * 2)
+        M.append_meta(self.task, stall_reported=log.stat().st_mtime, ctx_reported=1)
+        M.write_ctx(self.task, 90, 90, 100)
+        self.expect_advice(self.task, {"stall": {"silence": "20_to_40m", "open_tool": "none"},
+                                       "context": {"pressure": "90_to_100", "open_tool": "none"}},
+                           "monitor", self.task)
+        M.write_status(self.task, "done")
+        M.append_meta(self.task, check="pass", changes_sha256="current")
+        before = (self.task / "meta").read_bytes()
+        done = {"check": "pass", "diff": "unavailable", "tests_touched": False, "shared": False,
+                "report_present": False}
+        self.expect_advice(self.task, {"completion": done, "review": done}, "result", self.task)
+        (self.task / "review.md").write_text("Verdict: Needs fixes\nchanges-sha256: current\n")
+        self.advise("result", self.task)
+        state = json.loads((self.task / M.ADVISOR_FILE).read_text())
+        self.assertEqual(state["attempts"], 3)
+        self.assertEqual(state["eval"][-1]["reason"], "attempt limit")
+        self.assertEqual((self.task / "meta").read_bytes(), before)
+        self.assertEqual((self.task / "status").read_text().strip(), "done")
+
+    def test_failure_retry_and_escalation_wire_contract(self):
+        self.enable_checks("failure", "retry", "escalation", "review")
+        M.write_status(self.task, "failed: private reason")
+        M.append_meta(self.task, check="fail (exit 1)", failure="task", tier="high", retry_of="private")
+        failure = {"check": "fail", "failure": "task", "tier": "high", "retry": True, "high_context": False}
+        self.expect_advice(self.task, dict.fromkeys(("failure", "retry", "escalation"), failure),
+                           "result", self.task)
+        self.assertEqual((self.task / "status").read_text().strip(), "failed: private reason")
+        self.assertFalse((self.task / "decision.md").exists())
+
+    def test_provider_exhaustion_before_launch_verifies_the_checkout_from_cwd(self):
+        self.enable_checks("failure")
+        M.write_status(self.task, "failed: every worker is out of quota")
+        (self.task / "meta").write_text(f"cwd={self.root}\nfailure=provider\n")
+        with self.no_key_read():
+            self.advise("result", self.task)
+        self.assertEqual(self.calls, [])
+        subdir = self.repo / "subdir"
+        subdir.mkdir()
+        M.append_meta(self.task, cwd=subdir)
+        self.expect_advice(self.task, {"failure": {"failure": "provider", "check": "unknown", "tier": "unknown",
+                                                   "retry": False, "high_context": False}}, "result", self.task)
+
+    def test_lifecycle_rechecks_consent_and_evidence_and_rejects_incomplete_scores(self):
+        self.enable_checks("completion", "review")
+        for change in ("opt-out", "advanced", "missing", "invalid"):
+            task = self.make_task(change)
+            M.write_status(task, "done")
+            self.reply["answers"] = {name: {"type": "noul", "noul": 0.75} for name in ("completion", "review")}
+
+            def respond(req, *, timeout):
+                if req.get_method() == "POST":
+                    if change == "opt-out":
+                        self.enable_checks("review")
+                    elif change == "advanced":
+                        M.append_meta(task, changes_sha256="new")
+                    elif change == "missing":
+                        del self.reply["answers"]["review"]
+                    else:
+                        self.reply["answers"]["review"]["noul"] = True
+                return self.open(req, timeout=timeout)
+
+            self.advise("result", task, opener=respond)
+            row = json.loads((task / M.ADVISOR_FILE).read_text())["eval"][0]
+            self.assertEqual(row["outcome"], "discarded" if change in ("opt-out", "advanced") else "invalid")
+            self.assertIsNone(row["score"])
+            self.enable_checks("completion", "review")
+
+    def test_progress_requires_active_single_repo_non_wait_cycle_and_caps_per_goal(self):
+        cfg = self.enable_checks("progress")
+        card = self.root / "goal.md"
+        card.write_text("private goal")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(M.auto_start(cfg, "s", card, acceptance_total=5), 0)
+            self.assertEqual(M.auto_cycle(cfg, "s", "progress", acceptance=1), 0)
+        path = pathlib.Path(M.auto_state_path(self.runs, "s"))
+        state = json.loads(path.read_text())
+        directory = path.parent / (".advisor-" + state["id"])
+        with self.no_key_read():
+            self.advise("progress", "s")  # No bound tasks.
+            M.append_meta(self.task, goal_id=state["id"], session="s")
+            state.update(attempts_started=1, tasks_started=1)
+            for override in ({"status": "stopped"}, {"last_cycle_kind": "verified_wait"}, {"deadline_at": 1}):
+                path.write_text(json.dumps(dict(state, **override)))
+                self.advise("progress", "s")
+            path.write_text(json.dumps(state))
+            other = self.root / "other"
+            other.mkdir()
+            self.git("init", "-q", cwd=other)
+            second = self.make_task("other", other)
+            M.append_meta(second, goal_id=state["id"], main_repo=other, session="s")
+            state.update(attempts_started=2, tasks_started=2)
+            path.write_text(json.dumps(state))
+            self.advise("progress", "s")
+            self.decision["repositories"].append(str(other))
+            self.enable_checks("progress")
+            self.advise("progress", "s")  # Even two approved repositories must not mix.
+            M.append_meta(second, repo=self.repo, main_repo=self.repo, session="wrong")
+            self.advise("progress", "s")
+            (second / "meta").unlink()
+            self.advise("progress", "s")  # A missing attempt must not hide the second repository.
+        self.assertEqual(self.calls, [])
+        self.assertFalse(directory.exists())
+        for i in range(3):
+            M.append_meta(self.make_task(f"same-{i}"), goal_id=state["id"], session="s")
+        state.update(attempts_started=4, tasks_started=4, blocker_key="private blocker", blocker_streak=7)
+        for i in range(4):
+            state.update(no_progress=i, last_cycle_kind="no_progress" if i else "progress")
+            path.write_text(json.dumps(state))
+            if i < 3:
+                self.expect_advice(directory, {"progress": {
+                    "cycle": state["last_cycle_kind"], "acceptance": "partial", "no_progress": i,
+                    "repeated_blocker": 3, "attempts": 3}}, "progress", "s")
+            else:
+                self.advise("progress", "s")
+            self.assertEqual(json.loads(path.read_text()), state)
+        saved = json.loads((directory / M.ADVISOR_FILE).read_text())
+        self.assertEqual(saved["attempts"], 3)
+        self.assertEqual(saved["eval"][-1]["reason"], "attempt limit")
+
+    def test_monitor_evidence_requires_a_current_report_and_never_sends_the_call(self):
+        checks = ["stall", "context"]
+        log = self.task / "stream.jsonl"
+        log.write_text(self.stream.splitlines()[0] + "\n")
+        os.utime(log, (time.time() - 1500,) * 2)
+        M.write_ctx(self.task, 80, 80, 100)
+
+        def evidence():
+            return M.advisor_task_evidence(self.task, "monitor", checks)
+
+        self.assertEqual(evidence(), {})
+        M.append_meta(self.task, stall_reported=log.stat().st_mtime, ctx_reported=1)
+        self.assertEqual(evidence(), {"stall": {"silence": "20_to_40m", "open_tool": "check"},
+                                      "context": {"pressure": "80_to_90", "open_tool": "check"}})
+        log.write_text(self.stream)
+        M.write_ctx(self.task, 90, 90, 100)
+        self.assertEqual(evidence(), {"context": {"pressure": "90_to_100", "open_tool": "none"}})
+        M.write_ctx(self.task, 79, 90, 100)
+        self.assertEqual(evidence(), {})
+        M.write_ctx(self.task, 100, 100, 100)
+        self.assertEqual(evidence()["context"]["pressure"], "full")
+        M.append_meta(self.task, worker_exited="yes")
+        self.assertEqual(evidence(), {})
+
+    def test_result_completion_and_review_only_send_bounded_runner_signals(self):
+        checks = ["completion", "review"]
+        M.append_meta(self.task, changes="2 files +300 -1", tests_touched="private/test", shared_with="private",
+                      check="pass (exit 0)")
+        (self.task / "changes.diff").write_text("private code")
+        (self.task / "result.md").write_text("private claim")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+        M.write_status(self.task, "done")
+        expected = {"check": "pass", "diff": "large", "tests_touched": True, "shared": True, "report_present": True}
+        for name in checks:
+            self.assertEqual(M.advisor_task_evidence(self.task, "result", [name]), {name: expected})
+        for changes, size in (("0 files +0 -0", "empty"), ("8 files +300 -0", "small"),
+                              ("1 files +1 -0 (cut)", "incomplete"), ("private", "unavailable")):
+            M.append_meta(self.task, changes=changes)
+            self.assertEqual(M.advisor_task_evidence(self.task, "result", checks)["review"]["diff"], size)
+        M.write_status(self.task, "failed: private")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+
+    def test_result_failure_retry_and_escalation_require_failure_or_current_review(self):
+        checks = ["failure", "retry", "escalation"]
+        M.write_status(self.task, "failed: private")
+        M.append_meta(self.task, failure="blocked", tier="low", retry_of="private", check="fail (exit 1)")
+        M.write_ctx(self.task, 81, 90, 100)
+        expected = {"failure": "blocked", "check": "fail", "tier": "low", "retry": True, "high_context": True}
+        for name in checks:
+            self.assertEqual(M.advisor_task_evidence(self.task, "result", [name]), {name: expected})
+        M.append_meta(self.task, failure="private", tier="private", check="private", changes_sha256="current")
+        expected.update(failure="unknown", tier="unknown", check="unknown")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), dict.fromkeys(checks, expected))
+        M.write_status(self.task, "done")
+        review = self.task / "review.md"
+        for text in ("Verdict: Needs fixes\nchanges-sha256: stale\nFindings: current",
+                     "Verdict: Needs fixes\nchanges-sha256: current\nchanges-sha256: stale",
+                     "Verdict: Needs fixes\nVerdict: Approved\nchanges-sha256: current"):
+            review.write_text(text)
+            self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+        review.write_text("Verdict: Needs fixes\nchanges-sha256: current\nFindings: private")
+        expected.update(failure="review")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks + ["review"]), dict.fromkeys(checks, expected))
+        M.append_meta(self.task, changes_sha256="")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+        M.write_status(self.task, "canceled: private")
+        self.assertEqual(M.advisor_task_evidence(self.task, "result", checks), {})
+
+    def test_doctor_and_explicit_consent_before_any_collection(self):
+        cfg = {"workers": {"w": {"type": "claude", "command": sys.executable}}}
+        self.assertEqual(M.doctor(cfg), [])
+        for enabled in (True, False):
+            self.assertEqual(M.doctor(dict(cfg, decision=dict(self.decision, enabled=enabled, _note="ok"))), [])
+        bad = [None, [], {}, dict(self.decision, typo=True), dict(self.decision, provider="other"),
+               dict(self.decision, enabled=1), dict(self.decision, enabled="true")]
+        bad += [dict(self.decision, checks=v) for v in ([], "watch", ["route"], ["watch", "invalid"], ["watch", "watch"], [{}])]
+        bad += [dict(self.decision, repositories=v) for v in
+                ([], "~/repo", [""], [False], ["~/rep*"], ["~/rep?"], ["~/rep[o]"])]
+        for d in bad:
+            self.assertIn("decision", "\n".join(M.doctor(dict(cfg, decision=d))), d)
+        alias = self.root / "alias"
+        alias.symlink_to(self.repo)
+        bad += [dict(self.decision, enabled=False)]
+        bad += [dict(self.decision, repositories=v) for v in
+                (["~/repo", str(alias)], ["~/repo", "~/missing"], [os.path.relpath(self.repo)], [str(self.root)])]
+        cfg["workers"]["w"].update(balanceProvider="opencode-go", balanceKeyFile=str(self.key))
+        with self.no_key_read(), \
+                unittest.mock.patch.object(M, "advisor_events", side_effect=AssertionError("collected inputs")), \
+                unittest.mock.patch.dict(os.environ, OPENCODE_API_KEY="unused"):
+            self.config.unlink()
+            self.assertIsNone(self.check())
+            for text in ["{", "[]", json.dumps(cfg)] + [json.dumps(dict(cfg, decision=d)) for d in bad]:
+                self.config.write_text(text)
+                self.assertIsNone(self.check(), text)
+            self.config.unlink()
+            self.config.mkdir()
+            self.assertIsNone(self.check())
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.task / ".decision-advisor.lock").exists())
+
+    def test_exact_main_and_verified_linked_checkout(self):
+        linked = self.root / "linked"
+        self.git("worktree", "add", "-q", "--detach", str(linked))
+        other = self.root / "repo-other"
+        other.mkdir()
+        self.git("init", "-q", cwd=other)
+        impostor = self.root / "impostor"
+        impostor.mkdir()
+        (impostor / ".git").write_text((linked / ".git").read_text())
+        unlisted = self.make_task("unlisted", other)
+        M.append_meta(unlisted, main_repo=other)
+        missing = self.make_task("missing")
+        (missing / "meta").write_text(f"type=claude\nmain_repo={self.repo}\n")
+        with self.no_key_read():
+            for task in (unlisted, missing, self.make_task("similar", other), self.make_task("fake", impostor),
+                         self.make_task("gone", self.root / "gone"), self.make_task("codex", kind="codex")):
+                self.assertIsNone(self.check(task))
+        self.config.write_text(json.dumps({"decision": dict(self.decision, repositories=[str(linked)])}))
+        self.assertIsNone(self.check())
+        self.assertEqual(self.calls, [])
+        self.config.write_text(json.dumps({"decision": self.decision}))
+        for task in (self.task, self.make_task("linked", linked)):
+            self.assertEqual(self.check(task)["eval"][0]["score"], 0.75)
+        fallback = self.make_task("fallback", linked)
+        (fallback / "meta").write_text(f"type=claude\nrepo={linked}\n")
+        self.assertEqual(self.check(fallback)["eval"][0]["score"], 0.75)
+
+    def test_no_request_for_silence_unpaired_or_disallowed_input(self):
+        log = self.task / "stream.jsonl"
+        (self.task / "log.txt").write_text(self.stream)
+        for text in ("", self.stream.splitlines()[0], self.stream.splitlines()[1] + "\n" + self.stream,
+                     self.stream.replace("true", "false")):
+            log.write_text(text)
+            self.assertIsNone(self.check())
+        record = {"operation": 1, "kind": "check", "outcome": "failed"}
+        for invalid in ([dict(record, extra="private")], [dict(record, operation=True)], [record] * 9):
+            with unittest.mock.patch.object(M, "advisor_events", return_value=invalid):
+                self.assertIsNone(self.check())
+        self.assertEqual(self.calls, [])
+
+    def test_exact_wire_body_and_private_sidecar(self):
+        import hashlib
+        edit = claude_call("edit-id", "Edit", {"file_path": "/private/project/file"}, False)
+        log = self.task / "stream.jsonl"
+        log.write_text(self.stream + edit)
+        self.reply["usage"] = {"opencode": {"billing_source": "go"}}
+        before = (self.task / "meta").read_bytes()
+        state = self.check()
+        self.assertEqual([t for _, t in self.calls], [2, 2])
+        (usage, _), (post, _) = self.calls
+        self.assertEqual(usage.full_url, M.OPENCODE_GO_USAGE_URL)
+        for req in (usage, post):
+            self.assertEqual(req.get_header("Authorization"), "Bearer oc_sk_fixture_advisor")
+            self.assertNotIn("Authorization", req.headers)
+            self.assertNotIn("oc_sk_", req.full_url)
+        self.assertEqual(post.get_method(), "POST")
+        self.assertEqual(post.get_header("Content-type"), "application/json")
+        self.assertEqual(post.get_header("Accept"), "application/json")
+        self.assertEqual(post.get_header("User-agent"), "Muster/1.0")
+        failed = '{"operation":1,"kind":"check","outcome":"failed"}'
+        payload = "[" + (failed + ",") * 3 + '{"operation":2,"kind":"edit","outcome":"succeeded"}]'
+        expected = {"model": "gemini-decision-2", "state": payload, "questions": {"loop": {
+            "type": "noul", "instructions": "Does this sequence show repeated failure without progress?"}}}
+        self.assertEqual(post.data, json.dumps(expected, separators=(",", ":")).encode())
+        candidate = hashlib.sha256(payload.encode()).hexdigest()
+        self.assertEqual(state["attempts"], 1)
+        self.assertEqual(state["candidates"][candidate]["state"], "scored")
+        self.assertEqual(state["eval"][0]["score"], 0.75)
+        self.assertIsInstance(state["eval"][0]["latency_ms"], int)
+        for private in ("oc_sk_", "s3cr3t", "private-", "/private", "operation", "gemini", "noul"):
+            self.assertNotIn(private, json.dumps(state))
+        self.assertEqual((self.task / "meta").read_bytes(), before)
+        self.assertEqual((self.task / "status").read_text().strip(), "running")
+
+    def test_private_regular_dedicated_key_only(self):
+        worker_key = self.root / "worker.key"
+        worker_key.write_text("oc_sk_worker")
+        self.config.write_text(json.dumps({"decision": self.decision, "workers": {"w": {
+            "type": "claude", "balanceProvider": "opencode-go", "balanceKeyFile": str(worker_key)}}}))
+        for mode in (0o644, 0o640, 0o604, 0):
+            self.key.chmod(mode)
+            self.check(self.make_task(f"mode-{mode}"))
+        self.key.unlink()
+        self.check(self.make_task("missing"))
+        self.key.mkdir()
+        self.check(self.make_task("directory"))
+        self.key.rmdir()
+        self.key.write_text(" \n\n")
+        self.key.chmod(0o600)
+        self.check(self.make_task("empty"))
+        self.key.unlink()
+        inside = self.repo / "fixture.key"
+        inside.write_text("oc_sk_inside")
+        inside.chmod(0o600)
+        self.key.symlink_to(inside)
+        self.check(self.make_task("internal"))
+        self.assertEqual(self.calls, [])
+
+    def test_cache_age_and_refresh_merge(self):
+        now = time.time()
+        path = self.runs / ".quota-cache.json"
+        for age in (300, 301):
+            ts = now - age
+            entry = {"fetched_at": ts, "observed": ts, "snapshot": M.parse_opencode_go_usage(self.usage, now_ts=ts)}
+            cache = {"version": 1, "codex": {"keep": {}}, "opencode-go": {str(self.key): entry, "other": {}}}
+            path.write_text(json.dumps(cache))
+            with unittest.mock.patch.object(M.time, "time", return_value=now):
+                self.assertEqual(self.check(self.make_task(f"age-{age}"))["eval"][0]["outcome"], "scored")
+            methods = [req.get_method() for req, _ in self.calls]
+            self.assertEqual(methods, ["POST"] if age == 300 else ["GET", "POST"])
+            self.calls.clear()
+        cache = M.quota_cache(self.runs)
+        self.assertEqual(cache["opencode-go"][str(self.key)]["fetched_at"], now)
+        self.assertIn("other", cache["opencode-go"])
+        self.assertIn("keep", cache["codex"])
+
+    def test_quota_reserve_all_windows_rate_limit_and_unavailable(self):
+        for name in ("rolling", "weekly", "monthly"):
+            for left in (20, 21):
+                self.usage = CodexQuota.go_usage()
+                self.usage["usage"][name]["percent"] = 100 - left
+                (self.runs / ".quota-cache.json").unlink(missing_ok=True)
+                state = self.check(self.make_task(f"{name}-{left}"))
+                self.assertEqual(state["attempts"], int(left > 20))
+                self.assertEqual(len(self.calls), 2 if left > 20 else 1)
+                self.calls.clear()
+        limited = CodexQuota.go_usage()
+        limited["usage"]["weekly"]["status"] = "rate-limited"
+        for i, body in enumerate((limited, {}, TimeoutError("oc_sk_fixture_advisor"), b"broken")):
+            self.usage = body
+            (self.runs / ".quota-cache.json").unlink(missing_ok=True)
+            task = self.make_task(f"skip-{i}")
+            state = self.check(task)
+            self.check(task)
+            self.assertEqual(state["attempts"], 0)
+            self.assertEqual(state["eval"][0]["outcome"], "skipped")
+            self.assertIn("quota", state["eval"][0]["reason"])
+            self.assertNotIn("oc_sk_", json.dumps(state))
+            self.assertEqual([r.get_method() for r, _ in self.calls], ["GET"])
+            self.calls.clear()
+
+    def test_cached_reserve_never_reads_key_and_incomplete_snapshot_requires_refresh(self):
+        self.usage["usage"]["rolling"]["percent"] = 80
+        snapshot = M.parse_opencode_go_usage(self.usage)
+        entry = {"fetched_at": time.time(), "snapshot": snapshot}
+        cache = {"version": 1, "opencode-go": {str(self.key): entry}}
+        path = self.runs / ".quota-cache.json"
+        path.write_text(json.dumps(cache))
+        with self.no_key_read():
+            self.assertEqual(self.check()["eval"][0]["outcome"], "skipped")
+        self.assertEqual(self.calls, [])
+        snapshot["windows"].pop(0)
+        path.write_text(json.dumps(cache))
+        self.usage = {}
+        self.assertEqual(self.check(self.make_task("partial"))["eval"][0]["reason"], "quota unavailable")
+        self.assertEqual([r.get_method() for r, _ in self.calls], ["GET"])
+
+    def test_refresh_cannot_outlive_consent_or_key_permissions(self):
+        for change in (self.config.unlink, lambda: self.key.chmod(0o644)):
+            def withdraw(req, *, timeout):
+                change()
+                return self.open(req, timeout=timeout)
+
+            task = self.make_task(f"change-{len(self.calls)}")
+            (self.runs / ".quota-cache.json").unlink(missing_ok=True)
+            self.assertEqual(self.check(task, withdraw)["attempts"], 0)
+            self.config.write_text(json.dumps({"decision": self.decision}))
+        self.assertEqual([r.get_method() for r, _ in self.calls], ["GET", "GET"])
+
+    def test_unexpected_billing_suspends_all_tasks_even_with_a_bad_answer(self):
+        self.reply = {"usage": {"opencode": {"billing_source": "balance"}}}
+        state = self.check()
+        flag = json.loads((self.runs / ".decision-advisor.json").read_text())
+        self.assertIs(flag["suspended"], True)
+        self.assertEqual(flag["reason"], "billing_source=balance")
+        self.assertIsNone(state["eval"][0]["score"])
+        (self.runs / ".quota-cache.json").unlink()
+        self.check(self.make_task("next"))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_reservation_survives_concurrent_watchers_restarts_and_timeouts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        sent, release = threading.Event(), threading.Event()
+
+        def block(req, *, timeout):
+            if req.get_method() == "POST":
+                sent.set()
+                self.assertTrue(release.wait(10))
+            return self.open(req, timeout=timeout)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.check, self.task, block)
+            try:
+                self.assertTrue(sent.wait(5))
+                pending = pool.submit(self.check).result(timeout=5)
+                self.assertEqual(pending["attempts"], 1)
+                self.assertEqual(next(iter(pending["candidates"].values()))["state"], "pending")
+            finally:
+                release.set()
+            self.assertEqual(first.result()["eval"][0]["outcome"], "scored")
+        log = self.task / "stream.jsonl"
+        for i, reply in enumerate((TimeoutError(), OSError(), self.reply)):
+            log.write_text(log.read_text() + claude_call(f"e{i}", "Write", {"line": i}, False))
+            self.reply = reply
+            self.check()
+            state = self.check()
+        self.assertEqual(state["attempts"], 3)
+        self.assertEqual([e["outcome"] for e in state["eval"]], ["scored", "invalid", "invalid", "skipped"])
+        self.assertEqual([r.get_method() for r, _ in self.calls], ["GET", "POST", "POST", "POST"])
+
+    def test_wrong_model_question_type_or_probability_never_scores(self):
+        valid = self.reply
+        for p in (0, 1, 0.25):
+            valid["answers"]["loop"]["noul"] = p
+            self.assertEqual(M.advisor_score(valid), p)
+        bad = [None, [], {}, dict(valid, model="other"), dict(valid, answers={"other": valid["answers"]["loop"]}),
+               dict(valid, answers={"loop": {"type": "text", "noul": 1}})]
+        for p in (None, True, "0.5", -0.1, 1.1, float("nan"), float("inf")):
+            bad.append(dict(valid, answers={"loop": {"type": "noul", "noul": p}}))
+        for i, reply in enumerate(bad + [b"{"]):
+            self.reply = reply
+            state = self.check(self.make_task(f"invalid-{i}"))
+            self.assertEqual(next(iter(state["candidates"].values()))["state"], "unknown")
+            self.assertIsNone(state["eval"][0]["score"])
+            self.assertEqual(state["eval"][0]["outcome"], "invalid")
+
+    def test_in_flight_replies_are_discarded_when_no_longer_current(self):
+        for change in ("exit", "done", "missing", "window", "disabled", "suspended"):
+            task = self.make_task(change)
+
+            def advance(req, *, timeout):
+                if req.get_method() == "POST":
+                    if change == "exit":
+                        M.append_meta(task, worker_exited="yes")
+                    elif change == "done":
+                        M.write_status(task, "done")
+                    elif change == "missing":
+                        (task / "status").unlink()
+                    elif change == "window":
+                        (task / "stream.jsonl").write_text(self.stream + claude_call("e", "Edit", {}, False))
+                    elif change == "disabled":
+                        self.config.write_text("{}")
+                    else:
+                        (self.runs / ".decision-advisor.json").write_text('{"version":1,"suspended":true}')
+                return self.open(req, timeout=timeout)
+
+            state = self.check(task, advance)
+            self.assertEqual(state["eval"][0]["outcome"], "discarded", change)
+            self.assertIsNone(state["eval"][0]["score"])
+            self.assertEqual(next(iter(state["candidates"].values()))["state"], "unknown")
+            self.config.write_text(json.dumps({"decision": self.decision}))
+
+    def test_watch_polls_and_reports_unchanged_while_scoring_is_blocked(self):
+        started, release = threading.Event(), threading.Event()
+        threads = []
+        now = int(time.time())
+        log = self.task / "stream.jsonl"
+        meta = self.task / "meta"
+        initial = meta.read_text()
+
+        def blocked(req, *, timeout):
+            if req.get_method() == "POST":
+                threads.append(threading.current_thread())
+                started.set()
+                self.assertTrue(release.wait(10))
+                raise TimeoutError("oc_sk_fixture_advisor")
+            return self.open(req, timeout=timeout)
+
+        def poll(_):
+            if self.config.exists():
+                self.assertTrue(started.wait(5))
+            os.utime(log, (now - 900,) * 2)
+            (self.task / "ctx").write_text('{"now":80,"window":100}')
+
+        with unittest.mock.patch.object(M.urllib.request, "urlopen", blocked), \
+                unittest.mock.patch.object(M, "time", wraps=time) as clock:
+            clock.time.return_value = now
+            clock.sleep.side_effect = poll
+            self.config.unlink()
+            baseline = Watch.watch(self)
+            reported = meta.read_text()
+            self.assertIn("stalled: worker", baseline)
+            self.assertIn("context: worker", baseline)
+            self.assertEqual(self.calls, [])
+            self.assertFalse((self.task / ".decision-advisor.json").exists())
+            meta.write_text(initial)
+            os.utime(log, (now,) * 2)
+            (self.task / "ctx").unlink()
+            self.config.write_text(json.dumps({"decision": self.decision}))
+            try:
+                self.assertEqual(Watch.watch(self), baseline)
+                self.assertEqual(meta.read_text(), reported)
+                self.assertTrue(threads[0].daemon)
+                self.assertTrue(threads[0].is_alive())
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(5)
+            self.assertFalse(threads[0].is_alive())
+            M.write_status(self.task, "done")
+            self.assertEqual(Watch.watch(self), "all tasks finished\nworker: done\n")
+        self.assertEqual(meta.read_text(), reported)
+        state = json.loads((self.task / ".decision-advisor.json").read_text())
+        self.assertEqual(state["eval"][0]["outcome"], "invalid")
+        self.assertNotIn("oc_sk_", json.dumps(state))
 
 
 class MoreGuards(unittest.TestCase):

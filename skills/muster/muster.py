@@ -19,6 +19,12 @@
     muster.py watch <run-dir> [--stall-min N] wait until every task has finished, a running worker's log has been
                                               silent for N minutes (default 10), or its context reaches 80% of its
                                               window, and say which (with any open tool call on a stall); stops nothing
+    muster.py advise plan <task-dir> <repo> <tier> <scope> <complexity> <overlap>
+    muster.py advise monitor|result <task-dir>
+    muster.py advise progress <session>       record optional local evaluation scores; never act on them
+    muster.py advise pending                 list unverified decisive questions without scores
+    muster.py advise label <ref> <candidate> <check> yes|no|clear
+                                              record or clear the observed answer locally
     muster.py usage <task-dir>                (re)compute <task-dir>/usage for a finished task
     muster.py worktree <repo> <task-id> [--base REF]
                                               pick or create a reusable slot worktree (<repo>-muster-<n>, up to
@@ -65,15 +71,18 @@ Config: ~/.muster/config.json (MUSTER_CONFIG overrides). Prices: prices.json at 
 root, overridden key by key by ~/.muster/prices.json. Events: ~/.muster/events.jsonl
 (config `events`, append-only). Standard library only.
 """
+import collections
 import concurrent.futures
 import contextlib
 import datetime
 import email.utils
 import fcntl
+import filecmp
 import fnmatch
 import functools
 import glob
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -194,7 +203,7 @@ def _optional_config():
         with open(cfg_file, encoding="utf-8") as f:
             text = f.read()
         cfg = json.loads(JSON_COMMENT.sub(lambda m: m[0] if m[0][0] == '"' else "", text))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return cfg if isinstance(cfg, dict) else {}
 
@@ -1659,9 +1668,30 @@ def detect():
             "config_exists": os.path.isfile(CONFIG)}
 
 
-KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "workers", "routing", "only", "caps", "tiers", "preamble"},
+KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "workers", "routing", "only", "caps", "tiers", "preamble", "decision"},
+        "decision": {"provider", "enabled", "repositories", "checks"},
         "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile", "balanceProvider", "contextWindow"},
         "route": {"match", "workers", "preamble", "tiers"}}
+
+
+def decision_problems(d):
+    if not isinstance(d, dict):
+        return ["decision: expected an object"]
+    probs = [f"decision.{k}: unknown key" for k in d if k not in KEYS["decision"] and not k.startswith("_")]
+    if d.get("provider") != "opencode-go":
+        probs.append("decision.provider: expected 'opencode-go'")
+    if type(d.get("enabled")) is not bool:
+        probs.append("decision.enabled: expected a boolean")
+    repos = d.get("repositories")
+    if not isinstance(repos, list) or not repos or not all(
+            isinstance(p, str) and p.strip() and not glob.has_magic(p) for p in repos):
+        probs.append("decision.repositories: expected a non-empty list of paths without globs")
+    checks = d.get("checks")
+    names = [name for phase in ADVISOR_PHASES.values() for name in phase]
+    if (not isinstance(checks, list) or not checks or any(c not in names for c in checks)
+            or len(set(checks)) != len(checks)):
+        probs.append("decision.checks: expected a non-empty list of distinct checks: " + ", ".join(names))
+    return probs
 
 
 def doctor(cfg):
@@ -1678,6 +1708,8 @@ def doctor(cfg):
                 probs.append(f"{where}{k}: unknown key (expected one of {', '.join(sorted(KEYS[kind]))})")
 
     unknown("", cfg, "")
+    if "decision" in cfg:
+        probs.extend(decision_problems(cfg["decision"]))
     runs_ok = isinstance(cfg.get("runsDir", ""), str)
     if not runs_ok:
         probs.append("runsDir: expected a path string")
@@ -1883,7 +1915,7 @@ def du_mb(path):
 
 
 # What the pane, the review step and stats read from a task folder; trimming an old run keeps these.
-RUN_KEEP = {"status", "meta", "prompt.md", "result.md", "usage", "ctx", "review.md", "decision.md", "changes.diff", "check.txt"}
+RUN_KEEP = {".decision-advisor.json", "status", "meta", "prompt.md", "result.md", "usage", "ctx", "review.md", "decision.md", "changes.diff", "check.txt"}
 
 
 def run_trimmable(run_dir):
@@ -2857,29 +2889,12 @@ def _auto_snapshot(st, directory, pieces, attempts, saved):
     return data
 
 
-def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True, ledger_errors=None, goals=None):
-    """Read one record per piece of work and count pieces that predate reviews.
-    Attempts of one piece of work are joined as the pane joins them (`retry_of`, then `x`/`x-r2` naming)."""
-    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
-    today = datetime.date.today()
-    states = _stats_auto_states(runs)
-
-    def in_window(run, started):
-        return (run_in_days(run, days, today)
-                and (not since or started is not None and started >= since)
-                and (not until or started is not None and started < until))
-
+def stats_attempts(runs):
     def text(path):
         try:
             return read_text(path)
         except OSError:
             return ""
-
-    def number(value):
-        try:
-            return float(value or 0)
-        except (TypeError, ValueError):
-            return 0.0
 
     attempts = {}
     for run in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
@@ -2903,6 +2918,32 @@ def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True,
                 # A canceled attempt or one that never started is not part of the record.
                 "counted": not status.startswith("canceled") and bool(meta.get("started")),
             }
+    return attempts
+
+
+def stats_records(cfg, days=None, since=None, until=None, *, resolve_repos=True, ledger_errors=None, goals=None, advisor=None):
+    """Read one record per piece of work and count pieces that predate reviews.
+    Attempts of one piece of work are joined as the pane joins them (`retry_of`, then `x`/`x-r2` naming)."""
+    runs = expand(cfg.get("runsDir", "~/.muster/runs"))
+    today = datetime.date.today()
+    states = _stats_auto_states(runs)
+
+    def in_window(run, started):
+        return (run_in_days(run, days, today)
+                and (not since or started is not None and started >= since)
+                and (not until or started is not None and started < until))
+
+    def number(value):
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    attempts = stats_attempts(runs)
+    if advisor is not None:
+        for row in advisor_records(runs, attempts):
+            if in_window(row["started"].strftime("%Y%m%d"), row["started"]):
+                advisor.append(row)
 
     path = cfg.get("ledger", DEFAULT_LEDGER)
 
@@ -3249,7 +3290,8 @@ def auto_summary(goals):
 
 def stats(cfg, days=None, since=None, until=None, by=DEFAULT_STATS_FIELDS):
     goals = []
-    records, legacy = stats_records(cfg, days, since, until, resolve_repos="repo" in by, goals=goals)
+    advisor = []
+    records, legacy = stats_records(cfg, days, since, until, resolve_repos="repo" in by, goals=goals, advisor=advisor)
     header = (*by, "settled", "accepted", "open", "first_pass", "attempts_per_work",
               "blocked", "check_failed", "needs_fixes", "claude_fixed", "outside_failures",
               "median_minutes", "tokens_per_accepted", "usd_per_accepted", "billing")
@@ -3291,6 +3333,10 @@ def stats(cfg, days=None, since=None, until=None, by=DEFAULT_STATS_FIELDS):
             f"Decisions: {g['decisions']}",
             f"Worker tokens recorded: {g['tokens']}, cost: {g['cost']}",
         ])
+    if advisor:
+        from stats_view import advisor_metrics
+        lines.append("")
+        lines.extend(f"{label}: {value}" for label, value in advisor_metrics(advisor))
     return "\n".join(lines)
 
 
@@ -4981,6 +5027,808 @@ def open_call(task, m):
     return short(desc) or None if desc else None
 
 
+ADVISOR_URL = "https://opencode.ai/inference/go/systemone/v1/systemone"
+ADVISOR_MODEL = "gemini-decision-2"
+ADVISOR_KEY = "~/.muster/decision.key"
+ADVISOR_TIMEOUT_S = 2
+ADVISOR_FILE = ".decision-advisor.json"
+
+
+def advisor_target(task, decision):
+    meta = read_meta(task)
+    repo, kind = meta.get("repo"), meta.get("type")
+    if kind not in STREAM_TYPES or "worker_exited" in meta:
+        return None
+    try:
+        status = read_text(os.path.join(task, "status")).strip()
+    except OSError:
+        return None
+    if status != "running":
+        return None
+
+    main = advisor_repo(decision, task, repo, meta.get("main_repo"))
+    return (main, kind) if main else None
+
+
+def advisor_repo(decision, task, repo, main=None):
+    """Match an exact approved main checkout or a verified linked worktree."""
+    if not repo or not os.path.isabs(repo) or not os.path.isdir(repo):
+        return None
+    allowed = set()
+    for entry in decision["repositories"]:
+        path = expand(entry)
+        if not os.path.isabs(path) or glob.has_magic(path) or not os.path.isdir(path):
+            return None
+        path = os.path.realpath(path)
+        checkout = main_checkout(path)
+        if path in allowed or not checkout or os.path.realpath(checkout) != path:
+            return None
+        allowed.add(path)
+    if main is None:
+        main = main_checkout(repo)
+    if not main or not os.path.isabs(main) or os.path.realpath(main) not in allowed:
+        return None
+    main, repo = os.path.realpath(main), os.path.realpath(repo)
+    if repo != main:
+        checkout = main_checkout(repo)
+        if not checkout or os.path.realpath(checkout) != main:
+            return None
+        # A .git file pointing at another checkout is not a registered worktree.
+        roots = [os.path.realpath(b["worktree"]) for b in worktree_blocks(main) if "worktree" in b]
+        if not any(root != main and os.path.commonpath([root, repo]) == root for root in roots):
+            return None
+        allowed.update(roots)
+    for path in (task, expand(os.environ.get("MUSTER_CONFIG", "~/.muster/config.json")), expand(ADVISOR_KEY)):
+        path = os.path.realpath(path)
+        if any(os.path.commonpath([root, path]) == root for root in allowed):
+            return None
+    return main
+
+
+def advisor_kind(kind, name):
+    if kind == "claude":
+        if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            return "edit"
+        if name == "Bash":
+            return "check"
+    elif kind == "agy":
+        if "edit" in name or "write" in name or name in ("replace_file_content", "create_file"):
+            return "edit"
+        if "command" in name or name in ("shell", "bash"):
+            return "check"
+    return "other"
+
+
+def advisor_events(task, kind):
+    """Compare inputs locally. Only completed calls in the final window get numbers."""
+    if kind not in STREAM_TYPES:
+        return None
+    pending = {}
+    window = collections.deque(maxlen=8)
+    for line in tail_lines(os.path.join(task, "stream.jsonl"), 262144):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if kind == "claude":
+            message = event.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if event.get("type") == "assistant" and block.get("type") == "tool_use":
+                    cid, name = block.get("id"), block.get("name")
+                    if isinstance(cid, str) and cid and isinstance(name, str) and name and "input" in block:
+                        pending[cid] = (name, block["input"])
+                elif event.get("type") == "user" and block.get("type") == "tool_result":
+                    cid = block.get("tool_use_id")
+                    if not isinstance(cid, str) or cid not in pending:
+                        return None
+                    window.append((*pending.pop(cid), block.get("is_error") is True))
+        elif event.get("event") == "step_update":
+            step = event.get("step_update")
+            if not isinstance(step, dict) or step.get("step_type") != "tool":
+                continue
+            idx, state = step.get("step_index"), step.get("state")
+            info = step.get("tool_info")
+            if not isinstance(info, dict):
+                info = {}
+            name = step.get("tool_name") or info.get("name")
+            if type(idx) is not int or not isinstance(name, str) or not name:
+                continue
+            if state == "ACTIVE":
+                pending[idx] = (name, info.get("parameters"))
+            elif state in ("DONE", "ERROR"):
+                if idx not in pending:
+                    return None
+                window.append((*pending.pop(idx), state == "ERROR"))
+
+    numbers, failures, events = {}, collections.Counter(), []
+    for name, inputs, failed in window:
+        identity = (name, json.dumps(inputs, sort_keys=True))
+        number = numbers.setdefault(identity, len(numbers) + 1)
+        if failed:
+            failures[number] += 1
+        events.append({"operation": number, "kind": advisor_kind(kind, name),
+                       "outcome": "failed" if failed else "succeeded"})
+    return events if max(failures.values(), default=0) >= 3 else None
+
+
+def advisor_payload(events):
+    if not isinstance(events, list) or not 1 <= len(events) <= 8:
+        return None
+    for e in events:
+        if not isinstance(e, dict) or set(e) != {"operation", "kind", "outcome"}:
+            return None
+        if type(e["operation"]) is not int or not 1 <= e["operation"] <= 8:
+            return None
+        if e["kind"] not in ("edit", "check", "other") or e["outcome"] not in ("failed", "succeeded"):
+            return None
+    return json.dumps(events, separators=(",", ":"))
+
+
+ADVISOR_PHASES = {
+    "watch": ("watch",),
+    "plan": ("routing", "split", "parallel"),
+    "monitor": ("stall", "context"),
+    "result": ("completion", "review", "failure", "retry", "escalation"),
+    "progress": ("progress",),
+}
+ADVISOR_QUESTIONS = {
+    "loop": "Does this sequence show repeated failure without progress?",
+    "routing": "Is the proposed worker tier too low for the scope and complexity?",
+    "split": "Would splitting this work into smaller tasks materially reduce execution risk?",
+    "parallel": "Would running this task concurrently with its siblings risk conflicts or missing dependencies?",
+    "stall": "Does the silence suggest a stuck worker rather than a legitimate long operation?",
+    "context": "Is the worker likely to run out of context before finishing?",
+    "failure": "Is the failure more likely external (provider or infrastructure) than a task or capability problem?",
+    "retry": "Would repeating this attempt at the same tier without changing the approach likely fail again?",
+    "completion": "Is the evidence insufficient to support a claim that the task is complete?",
+    "review": "Does this change warrant a fresh independent reviewer in addition to normal verification?",
+    "escalation": "Is this blocker likely to need user input rather than another engineering attempt?",
+    "progress": "Does this cycle indicate convergence toward acceptance rather than repeated unproductive attempts?",
+}
+
+
+def advisor_plan_evidence(checks, tier, scope, complexity, overlap):
+    if (tier not in TIERS or scope not in ("single", "module", "cross_module")
+            or complexity not in ("routine", "complex", "uncertain")
+            or overlap not in ("none", "read_only", "shared_write", "depends", "unknown")):
+        return {}
+    plan = {"routing": {"tier": tier, "scope": scope, "complexity": complexity},
+            "split": {"scope": scope, "complexity": complexity},
+            "parallel": {"scope": scope, "overlap": overlap}}
+    return {name: plan[name] for name in checks}
+
+
+def advisor_progress(runs, session, decision):
+    st, _ = load_auto_state(runs, session)
+    if (not st or st["status"] != AUTO_ACTIVE or time.time() >= st["deadline_at"]
+            or os.path.exists(auto_off_path(runs, session))
+            or st["last_cycle_kind"] not in ("progress", "no_progress")):
+        return None
+    directory = os.path.join(auto_dir(runs, session), ".advisor-" + st["id"])
+    if os.path.realpath(directory) != directory:
+        return None
+    # A goal has no repository of its own. Never aggregate across checkouts or infer consent from cwd.
+    checkouts = set()
+    started = 0
+    for task, meta in _goal_task_dirs(runs, st["id"]):
+        if os.path.realpath(task) != task or meta.get("session") != session:
+            return None
+        if meta.get("started"):
+            started += 1
+        checkouts.add((meta.get("repo"), meta.get("main_repo")))
+    if not started or started != st["attempts_started"]:
+        return None  # Missing attempts could belong to another repository.
+    roots = {advisor_repo(decision, directory, repo, main) for repo, main in checkouts}
+    if len(roots) != 1 or None in roots:
+        return None
+    main = roots.pop()
+    done, total = st["acceptance_done"], st["acceptance_total"]
+    if done > total:
+        return None
+    if not total:
+        acceptance = "unknown"
+    elif done == total:
+        acceptance = "complete"
+    else:
+        acceptance = "partial" if done else "none"
+    evidence = {"cycle": st["last_cycle_kind"], "acceptance": acceptance,
+                "no_progress": min(st["no_progress"], 3), "repeated_blocker": min(st["blocker_streak"], 3),
+                "attempts": min(st["attempts_started"], 3)}
+    return directory, main, {"progress": evidence}, st["cycle_at"]
+
+
+def advisor_input(runs, phase, subject, args):
+    """Rebuild the entire authorized input before sending and when accepting a reply."""
+    cfg = _optional_config()
+    decision = cfg.get("decision")
+    if decision_problems(decision) or not decision["enabled"]:
+        return None
+    checks = [name for name in ADVISOR_PHASES[phase] if name in decision["checks"]]
+    if not checks:
+        return None
+    if phase == "watch":
+        target = advisor_target(subject, decision)
+        if not target:
+            return None
+        payload = advisor_payload(advisor_events(subject, target[1]))
+        if payload:
+            return subject, target, ("loop",), payload, None
+        return None
+
+    configured = cfg.get("runsDir", "~/.muster/runs")
+    if not isinstance(configured, str) or not configured.strip() or os.path.realpath(expand(configured)) != runs:
+        return None
+    if phase == "progress":
+        progress = advisor_progress(runs, subject, decision)
+        if not progress:
+            return None
+        directory, main, evidence, revision = progress
+    else:
+        directory = os.path.realpath(subject)
+        parent = os.path.dirname(directory)
+        if (os.path.dirname(parent) != runs or os.path.basename(parent).startswith(".")
+                or not os.path.isdir(directory)):
+            return None
+        if phase == "plan":
+            main = advisor_repo(decision, directory, args[0])
+            prompt = os.path.join(directory, "prompt.md")
+            if (not main or not os.path.isfile(prompt) or os.path.exists(os.path.join(directory, "meta"))
+                    or os.path.exists(os.path.join(directory, "status"))):
+                return None
+            revision = os.stat(prompt).st_mtime_ns
+            evidence = advisor_plan_evidence(checks, *args[1:])
+        else:
+            meta = read_meta(directory)
+            repo = meta.get("repo")
+            if (phase == "result" and repo is None and "started" not in meta
+                    and meta.get("failure") == "provider" and os.path.isabs(meta.get("cwd", ""))):
+                # Exhausted providers can fail in the queue, before mark_start records the checkout.
+                repo = (git(meta["cwd"], "rev-parse", "--show-toplevel") or "").strip()
+            main = advisor_repo(decision, directory, repo, meta.get("main_repo"))
+            if not main:
+                return None
+            revision = (meta.get("started"), meta.get("finished"), meta.get("changes_sha256"))
+            evidence = advisor_task_evidence(directory, phase, checks, meta)
+    if not evidence:
+        return None
+    payload = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
+    return directory, main, tuple(sorted(evidence)), payload, revision
+
+
+def advisor_task_evidence(task, phase, checks, m=None):
+    """Reduce current watcher reports and runner outcomes to fixed categories only."""
+    try:
+        status = read_text(os.path.join(task, "status")).strip()
+    except OSError:
+        return {}
+    if m is None:
+        m = read_meta(task)
+    evidence = {}
+    if phase == "monitor":
+        if status != "running" or "worker_exited" in m:
+            return {}
+        kind = m.get("type")
+        if "stall" in checks and m.get("stall_reported"):
+            log = "stream.jsonl" if kind in STREAM_TYPES else "log.txt"
+            try:
+                mtime = os.path.getmtime(os.path.join(task, log))
+            except OSError:
+                mtime = None
+            if mtime is not None and str(mtime) == m["stall_reported"]:
+                silence = time.time() - mtime
+                bucket = "40m_plus" if silence >= 2400 else "20_to_40m" if silence >= 1200 else "under_20m"
+                evidence["stall"] = {"silence": bucket}
+        if "context" in checks and m.get("ctx_reported") == "1":
+            pressure = high_ctx(task, {})  # Recheck the threshold despite the one-shot report marker.
+            if pressure:
+                used, window = pressure
+                bucket = "full" if used >= window else "90_to_100" if used * 10 >= window * 9 else "80_to_90"
+                evidence["context"] = {"pressure": bucket}
+        if evidence:
+            call = open_call(task, m)
+            tool = "none" if not call else advisor_kind(kind, call.partition(":")[0])
+            for item in evidence.values():
+                item["open_tool"] = tool
+        return evidence
+
+    if phase != "result" or not (status == "done" or status.startswith("failed:")):
+        return {}
+    check = m.get("check", "").split(" ", 1)[0]
+    if check not in ("pass", "fail"):
+        check = "unknown"
+    completed = {"completion", "review"}.intersection(checks)
+    if status == "done" and completed:
+        changes = re.fullmatch(r"(\d{1,10}) files? \+(\d{1,10}) -(\d{1,10})( \(cut\))?", m.get("changes", ""))
+        size = "unavailable"
+        if changes and os.path.isfile(os.path.join(task, "changes.diff")):
+            files, added, removed = map(int, changes.group(1, 2, 3))
+            if changes[4] or m.get("changes_missing"):
+                size = "incomplete"
+            elif files > 8 or added + removed > 300:
+                size = "large"
+            else:
+                size = "small" if files else "empty"
+        try:
+            report = bool(read_text(os.path.join(task, "result.md"), 4096).strip())
+        except OSError:
+            report = False
+        for name in sorted(completed):
+            evidence[name] = {"check": check, "diff": size, "tests_touched": bool(m.get("tests_touched")),
+                              "shared": bool(m.get("shared_with")), "report_present": report}
+
+    failures = {"failure", "retry", "escalation"}.intersection(checks)
+    if not failures:
+        return evidence
+    if status == "done":
+        try:
+            review = read_text(os.path.join(task, "review.md"))
+        except OSError:
+            return evidence
+        if _advisor_review(review, m) != "needs fixes":
+            return evidence
+        # The coordinator already evaluated completion on exit.
+        evidence.clear()
+        failure = "review"
+    else:
+        failure = m.get("failure")
+        if failure not in ("task", "provider", "infra", "blocked", "interrupted"):
+            failure = "unknown"
+    tier = m.get("tier")
+    high = bool(high_ctx(task, {}))
+    for name in sorted(failures):
+        evidence[name] = {"failure": failure, "check": check, "retry": bool(m.get("retry_of")),
+                          "tier": tier if tier in TIERS else "unknown", "high_context": high}
+    return evidence
+
+
+def _advisor_windows(snapshot):
+    windows = snapshot.get("windows") if isinstance(snapshot, dict) else None
+    if not isinstance(windows, list) or len(windows) != 3:
+        return None
+    left = {}
+    for window in windows:
+        if not isinstance(window, dict) or window.get("label") not in ("5h", "7d", "month"):
+            return None
+        value = window.get("left_percent")
+        if type(value) is not int or not 0 <= value <= 100:
+            return None
+        left[window["label"]] = value
+    return min(left.values()) if len(left) == 3 else None
+
+
+def _advisor_quota(runs, path, opener):
+    """Only a current, complete snapshot for the dedicated key can authorize scoring."""
+    entry = quota_cache(runs)["opencode-go"].get(path)
+    if not isinstance(entry, dict):
+        entry = {}
+    now_ts = time.time()
+    until = entry.get("hard_wait_until")
+    if type(until) in (int, float) and until > now_ts:
+        return "rate limited"
+    snapshot = entry.get("snapshot")
+    left = _advisor_windows(snapshot)
+    fetched = entry.get("fetched_at")
+    if left is not None and "error" not in entry and all(
+            type(ts) in (int, float) and 0 <= now_ts - ts <= QUOTA_CACHE_TTL
+            for ts in (fetched, entry.get("observed", fetched), snapshot.get("observed", fetched))):
+        return "quota reserve" if left <= 20 else None
+    try:
+        snapshot = fetch_opencode_go_usage(path, timeout=ADVISOR_TIMEOUT_S, opener=opener)
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        return "quota unavailable"
+    left = _advisor_windows(snapshot)
+    if left is None:
+        return "quota unavailable"
+    with _runs_lock(runs):
+        cache = quota_cache(runs)
+        cache["opencode-go"][path] = {"fetched_at": now_ts, "observed": now_ts, "snapshot": snapshot}
+        _atomic_write_json(os.path.join(runs, ".quota-cache.json"), cache)
+    return "quota reserve" if left <= 20 else None
+
+
+def _advisor_request(path, checked, payload, questions):
+    with open(path) as f:
+        # A quota refresh can take seconds. Never use a replacement or newly exposed key.
+        current = os.fstat(f.fileno())
+        if (not os.path.samestat(checked, current) or current.st_mtime_ns != checked.st_mtime_ns
+                or current.st_mode != checked.st_mode):
+            return None
+        key = next((line.strip() for line in f if line.strip()), "")
+    if not key:
+        return None
+    body = {"model": ADVISOR_MODEL, "state": payload, "questions": {
+        name: {"type": "noul", "instructions": ADVISOR_QUESTIONS[name]} for name in questions}}
+    req = urllib.request.Request(ADVISOR_URL, data=json.dumps(body, separators=(",", ":")).encode(),
+                                 headers={"Content-Type": "application/json", "Accept": "application/json",
+                                          "User-Agent": "Muster/1.0"})
+    req.add_unredirected_header("Authorization", f"Bearer {key}")
+    return req
+
+
+def advisor_score(reply, question="loop"):
+    if not isinstance(reply, dict) or reply.get("model") != ADVISOR_MODEL:
+        return None
+    answers = reply.get("answers")
+    answer = answers.get(question) if isinstance(answers, dict) else None
+    if not isinstance(answer, dict) or answer.get("type") != "noul":
+        return None
+    score = answer.get("noul")
+    if type(score) in (int, float) and 0 <= score <= 1 and math.isfinite(score):
+        return float(score)
+
+
+@contextlib.contextmanager
+def _advisor_state(task):
+    with open(os.path.join(task, ".decision-advisor.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = os.path.join(task, ADVISOR_FILE)
+        try:
+            with open(path) as f:
+                state = json.load(f)
+        except FileNotFoundError:
+            state = {"version": 1, "attempts": 0, "candidates": {}, "eval": []}
+        # Never reset the cap if another version or a damaged file owns the reservations.
+        if (not isinstance(state, dict) or state.get("version") != 1
+                or not isinstance(state.get("candidates"), dict) or not isinstance(state.get("eval"), list)
+                or any(not isinstance(e, dict) or "candidate" not in e for e in state["eval"])
+                or type(state.get("attempts")) is not int or state["attempts"] != len(state["candidates"])):
+            raise ValueError("invalid advisor state")
+        yield state
+
+
+def _advisor_reply(runs, reply, request, questions):
+    usage = reply.get("usage") if isinstance(reply, dict) else None
+    provider = usage.get("opencode") if isinstance(usage, dict) else None
+    if isinstance(provider, dict) and provider.get("billing_source", "go") != "go":
+        source = provider["billing_source"]
+        key = request.get_header("Authorization").removeprefix("Bearer ")
+        if not isinstance(source, str) or key in source or not re.fullmatch(r"[a-zA-Z0-9_.-]+", source):
+            source = "unknown"
+        with _runs_lock(runs):
+            path = os.path.join(runs, ADVISOR_FILE)
+            if not os.path.exists(path):
+                _atomic_write_json(path, {"version": 1, "suspended": True, "at": time.time(),
+                                          "reason": "billing_source=" + short(source, 40)})
+        return None
+    if questions == ("loop",):
+        return advisor_score(reply)
+    scores = {name: advisor_score(reply, name) for name in questions}
+    return scores if all(value is not None for value in scores.values()) else None
+
+
+def _advisor_check(subject, runs, opener, phase="watch", args=()):
+    suspension = os.path.join(runs, ADVISOR_FILE)
+    if os.path.exists(suspension):
+        return
+    snapshot = advisor_input(runs, phase, subject, args)
+    if not snapshot:
+        return
+    task, _, questions, payload, revision = snapshot
+    if phase == "progress":
+        os.makedirs(task, mode=0o700, exist_ok=True)
+    candidate = hashlib.sha256(payload.encode()).hexdigest()
+    sidecar = os.path.join(task, ADVISOR_FILE)
+    path = expand(ADVISOR_KEY)
+
+    def current():
+        try:
+            return not os.path.exists(suspension) and advisor_input(runs, phase, subject, args) == snapshot
+        except (OSError, ValueError, RecursionError):
+            return False
+
+    def send(req, *, timeout):
+        if not current():
+            raise ValueError("advisor disabled")
+        try:
+            return opener(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise
+
+    def prepare():
+        if not current():
+            return None, "disabled"
+        checked = os.stat(path)
+        mode = checked.st_mode
+        if (not stat.S_ISREG(mode) or stat.S_IMODE(mode) & 0o077
+                or not mode & stat.S_IRUSR or not os.access(path, os.R_OK)):
+            return None, "key unavailable"
+        reason = _advisor_quota(runs, path, send)
+        if reason or not current():
+            return None, reason or "no longer eligible"
+        return _advisor_request(path, checked, payload, questions), "key unavailable"
+
+    with _advisor_state(task) as state:
+        if candidate in state["candidates"] or any(e["candidate"] == candidate for e in state["eval"]):
+            return
+        evaluation = {"candidate": candidate, "score": None, "latency_ms": None}
+        if phase != "watch":
+            evaluation["checks"] = list(questions)
+        if "completion" in questions and re.fullmatch(r"[0-9a-f]{64}", revision[2] or ""):
+            evaluation["diff"] = revision[2]
+        if state["attempts"] >= 3:
+            request, reason = None, "attempt limit"
+        else:
+            try:
+                request, reason = prepare()
+            except (OSError, ValueError):
+                request, reason = None, "key unavailable"
+        if request is None:
+            state["eval"].append(dict(evaluation, at=time.time(), outcome="skipped", reason=reason))
+            _atomic_write_json(sidecar, state)
+            return
+        state["attempts"] += 1
+        state["candidates"][candidate] = {"reserved_at": time.time(), "state": "pending", "score": None,
+                                          "checks": evaluation.get("checks", ["watch"])}
+        _atomic_write_json(sidecar, state)
+
+    start = time.monotonic()
+    score = None
+    try:
+        with send(request, timeout=ADVISOR_TIMEOUT_S) as response:
+            reply = json.load(response)
+        score = _advisor_reply(runs, reply, request, questions)
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        pass  # Record only an invalid result, never provider or credential details.
+    elapsed = int((time.monotonic() - start) * 1000)
+    with _advisor_state(task) as state:
+        eligible = current()
+        with _runs_lock(runs):
+            outcome = "invalid" if score is None else "scored"
+            if not eligible or os.path.exists(suspension):
+                score, outcome = None, "discarded"
+            state["candidates"][candidate].update(state="unknown" if score is None else "scored", score=score)
+            state["eval"].append(dict(evaluation, at=time.time(), outcome=outcome, score=score, latency_ms=elapsed))
+            _atomic_write_json(sidecar, state)
+
+
+def _advisor_review(review, meta):
+    """A later verdict cannot inherit a digest from an earlier review."""
+    verdicts = list(VERDICT.finditer(review))
+    if not verdicts:
+        return None
+    latest = verdicts[-1]
+    hashes = re.findall(r"^changes-sha256:[ \t]*(\S+)[ \t]*$", review[latest.end():], re.I | re.M)
+    if not hashes or hashes[-1] != meta.get("changes_sha256"):
+        return None
+    verdict = latest[1].lower()
+    if verdict == "needs fixes" and meta.get("changes", "").startswith("0 files"):
+        return None  # A read-only review may find defects in someone else's work.
+    return verdict
+
+
+def advisor_prediction(score):
+    if score is None or 0.3 < score < 0.7:
+        return None
+    return score >= 0.7
+
+
+def _review_rejected(review, meta):
+    verdict = _advisor_review(review, meta)
+    if verdict == "needs fixes":
+        return True
+    if verdict == "approved" and not re.search(r"^\W*Fixed (in|by)\b", review, re.I | re.M):
+        return False
+
+
+def _advisor_actual(runs, attempt, retries, entry, check):
+    """Use observable outcomes only. An alternative strategy cannot grade a retry."""
+    if not attempt:
+        return None
+    meta = attempt["meta"]
+    task = os.path.join(runs, attempt["key"])
+    if check == "completion" and attempt["status"] == "done":
+        digest = entry.get("diff")
+        review = attempt["review"]
+        if (not digest or digest != meta.get("changes_sha256")
+                or os.path.getmtime(os.path.join(task, "review.md")) <= entry["at"]):
+            return None
+        return _review_rejected(review, meta)
+    if (check == "context" and attempt["started"] and attempt["finished"]
+            and attempt["started"].timestamp() <= entry["at"] < attempt["finished"].timestamp()):
+        if (attempt["status"].startswith("failed:") and meta.get("failure") in ("infra", "provider")
+                and re.search(r"\b(context_length_exceeded|context (window|length|limit) exceeded)\b",
+                              meta.get("last_error", ""), re.I)):
+            return True
+        ctx = load_json(os.path.join(task, "ctx"), {})
+        if attempt["status"] == "done" and isinstance(ctx, dict):
+            peak, window = _pos_int(ctx.get("peak")), _pos_int(ctx.get("window"))
+            if peak and window and peak < window:
+                return False
+    if check != "retry" or len(retries) != 1:
+        return None
+    child = retries[0]
+    if (not child["started"] or not child["finished"] or child["started"].timestamp() <= entry["at"]
+            or child["finished"] < child["started"]):
+        return None
+    other = child["meta"]
+    if not all(meta.get(k) for k in ("worker", "base", "repo", "cwd", "check_cmd")):
+        return None
+    if any(meta.get(k) != other.get(k) for k in
+           ("worker", "type", "tier", "effort", "base", "repo", "cwd", "check_cmd", "session", "goal_id")):
+        return None
+    model = (attempt["usage"] or {}).get("model")
+    if not isinstance(model, str) or not model or model == "?" or model != (child["usage"] or {}).get("model"):
+        return None
+    # Compare the briefs locally without retaining their contents or hashes.
+    prompts = [os.path.join(runs, a["key"], "prompt.md") for a in (attempt, child)]
+    if any(os.path.realpath(p) != p or not os.path.isfile(p) or not os.path.getsize(p) for p in prompts):
+        return None
+    if not filecmp.cmp(*prompts, shallow=False):
+        return None
+    if child["status"].startswith("failed:") and other.get("check", "").startswith("fail "):
+        return True
+    if child["status"] == "done" and other.get("check") == "pass":
+        return _review_rejected(child["review"], other)
+
+
+def _advisor_questions(entry):
+    """Old watch rows store a scalar, grouped evaluations store one score per question."""
+    if not isinstance(entry.get("candidate"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["candidate"]):
+        return
+    checks = entry.get("checks", ["watch"])
+    if not isinstance(checks, list) or not all(isinstance(c, str) for c in checks) or len(set(checks)) != len(checks):
+        return
+    if not any(set(checks).issubset(names) for names in ADVISOR_PHASES.values()):
+        return
+    outcome = entry.get("outcome")
+    if outcome not in ("scored", "skipped", "discarded", "invalid"):
+        return
+    scores = entry.get("score")
+    for name in checks:
+        score = scores if name == "watch" else None
+        if isinstance(scores, dict):
+            score = scores.get(name)
+        if outcome != "scored":
+            yield name, outcome, None
+        elif type(score) in (int, float) and 0 <= score <= 1:
+            yield name, "scored", score
+        else:
+            yield name, "invalid", None
+
+
+def _advisor_evaluations(state):
+    yield from state["eval"]
+    # A watcher can exit with a scoring thread still in flight. Count abandoned reservations only after a grace period.
+    candidates = state.get("candidates")
+    if not isinstance(candidates, dict):
+        return
+    for key, item in candidates.items():
+        if not isinstance(item, dict) or item.get("state") != "pending" or "checks" not in item:
+            continue
+        reserved = item.get("reserved_at")
+        if type(reserved) in (int, float) and reserved < time.time() - 60:
+            yield {"candidate": key, "checks": item["checks"], "at": reserved, "outcome": "invalid"}
+
+
+def advisor_records(runs, attempts):
+    """Read local evaluation files, including earlier auto goals. Never write labels from a stats query."""
+    runs = os.path.realpath(runs)
+    children = collections.defaultdict(list)
+    for attempt in attempts.values():
+        if attempt["meta"].get("retry_of"):
+            children[attempt["meta"]["retry_of"]].append(attempt)
+    directories = [os.path.join(runs, key) for key in attempts]
+    directories.extend(glob.glob(os.path.join(glob.escape(runs), ".auto-*", ".advisor-*")))
+    for directory in directories:
+        path = os.path.join(directory, ADVISOR_FILE)
+        if not os.path.isfile(path) or os.path.realpath(path) != path:
+            continue
+        try:
+            state = load_json(path, None)
+        except RecursionError:
+            continue
+        if not isinstance(state, dict) or state.get("version") != 1 or not isinstance(state.get("eval"), list):
+            continue
+        ref = task_ref(directory)
+        attempt = attempts.get(ref)
+        seen = set()
+        for entry in _advisor_evaluations(state):
+            if not isinstance(entry, dict) or type(entry.get("at")) not in (int, float):
+                continue
+            try:
+                started = datetime.datetime.fromtimestamp(entry["at"])
+            except (OSError, ValueError, OverflowError):
+                continue
+            for check, outcome, score in _advisor_questions(entry):
+                key = (entry["candidate"], check)
+                if key in seen or (check == "progress") != (attempt is None):
+                    continue
+                seen.add(key)
+                actual = source = None
+                if advisor_prediction(score) is not None:
+                    labels = entry.get("labels")
+                    if isinstance(labels, dict) and type(labels.get(check)) is bool:
+                        actual, source = labels[check], "manual"
+                    else:
+                        try:
+                            actual = _advisor_actual(runs, attempt, children.get(ref, ()), entry, check)
+                        except (OSError, ValueError, OverflowError, RecursionError):
+                            actual = None
+                        if actual is not None:
+                            source = "auto"
+                yield {"started": started, "check": check, "outcome": outcome, "score": score, "actual": actual,
+                       "source": source, "ref": ref, "candidate": entry["candidate"]}
+
+
+def advisor_labels(args):
+    raw = _optional_config().get("runsDir", "~/.muster/runs")
+    if not isinstance(raw, str) or not raw.strip():
+        sys.exit("muster: invalid runsDir")
+    runs = os.path.realpath(expand(raw))
+    if args == ["pending"]:
+        for row in advisor_records(runs, stats_attempts(runs)):
+            score = row["score"]
+            if advisor_prediction(score) is not None and row["actual"] is None:
+                name = row["check"]
+                question = ADVISOR_QUESTIONS["loop" if name == "watch" else name]
+                print(row["ref"], row["candidate"], name, row["started"].isoformat(), question, sep="\t")
+        return
+    if len(args) != 5 or args[0] != "label" or args[-1] not in ("yes", "no", "clear"):
+        sys.exit(__doc__)
+    _, ref, candidate, check, value = args
+    parts = ref.split("/")
+    if (len(parts) != 2 or not all(_valid_session_id(p) for p in parts)
+            or (parts[0].startswith(".") and not (parts[0].startswith(".auto-") and parts[1].startswith(".advisor-")))):
+        sys.exit("muster: expected a run/task or auto goal reference from advise pending")
+    directory = os.path.join(runs, ref)
+    path = os.path.join(directory, ADVISOR_FILE)
+    if (os.path.realpath(path) != path or not os.path.isfile(path)
+            or os.path.islink(os.path.join(directory, ".decision-advisor.lock"))):
+        sys.exit("muster: no local advisor record")
+    try:
+        with _advisor_state(directory) as state:
+            matches = [e for e in state["eval"] if e["candidate"] == candidate]
+            if len(matches) != 1 or not any(name == check and advisor_prediction(score) is not None
+                                            for name, _, score in _advisor_questions(matches[0])):
+                sys.exit("muster: expected a decisive candidate and check from advise pending")
+            labels = matches[0].setdefault("labels", {})
+            if not isinstance(labels, dict):
+                raise ValueError("invalid labels")
+            if value == "clear":
+                labels.pop(check, None)
+            else:
+                labels[check] = value == "yes"
+            _atomic_write_json(path, state)
+    except (OSError, ValueError, RecursionError):
+        sys.exit("muster: could not update advisor labels")
+
+
+def advise(args):
+    if args and args[0] in ("pending", "label"):
+        return advisor_labels(args)
+    if (not args or args[0] not in ("plan", "monitor", "result", "progress")
+            or len(args) != (7 if args[0] == "plan" else 2)):
+        sys.exit(__doc__)
+    phase, subject, *labels = args
+    try:
+        configured = _optional_config().get("runsDir", "~/.muster/runs")
+        if isinstance(configured, str) and configured.strip():
+            runs = os.path.realpath(expand(configured))
+            _advisor_check(subject, runs, urllib.request.urlopen, phase, labels)
+    except (OSError, ValueError, RecursionError, OverflowError):
+        pass  # Optional evaluation must not block dispatch, verification or goal handling.
+
+
+def dispatch_advisor(task, runs):
+    def check():
+        try:
+            _advisor_check(task, runs, urllib.request.urlopen)
+        except (OSError, ValueError, RecursionError, OverflowError):
+            pass  # Unavailable local state cannot change watcher behavior.
+
+    thread = threading.Thread(target=check, daemon=True)
+    thread.start()
+    return thread
+
+
 def high_ctx(task, m):
     """(now, window) when this running task's context reaches 80% of its known window and has not been reported yet."""
     if "worker_exited" in m or m.get("ctx_reported"):
@@ -5002,8 +5850,12 @@ def watch(run_dir, stall_min=10):
     if not os.path.isdir(run_dir):
         sys.exit(f"muster: no run folder {run_dir}")
     grace = time.time() + WATCH_GRACE_S
+    runs = os.path.dirname(os.path.abspath(run_dir))
+    advisors = {}
     while True:
         tasks, waiting, stalls, ctx_warns = [], False, [], []
+        decision = _optional_config().get("decision")
+        watch_enabled = not decision_problems(decision) and decision["enabled"] and "watch" in decision["checks"]
         for task in sorted(d for d in glob.glob(os.path.join(run_dir, "*")) if os.path.isdir(d)):
             reap_lost(task)
             m = read_meta(task)
@@ -5020,6 +5872,12 @@ def watch(run_dir, stall_min=10):
                     ctx_hit = high_ctx(task, m)
                     if ctx_hit:
                         ctx_warns.append((task, m, *ctx_hit))
+                    if (watch_enabled and m.get("type") in STREAM_TYPES and "worker_exited" not in m
+                            and (task not in advisors or not advisors[task].is_alive())):
+                        try:
+                            advisors[task] = dispatch_advisor(task, runs)
+                        except RuntimeError:
+                            pass  # Thread exhaustion must not prevent a wake-up.
             elif status.startswith(("queued", "running")) and "finished" not in m:
                 if reap_lost(task):
                     try:
@@ -5755,6 +6613,8 @@ def main():
     if cmd == "detect":  # works before any config exists
         print(json.dumps(detect(), indent=2))
         return
+    if cmd == "advise":
+        return advise(args)
     if cmd == "watch" and (len(args) == 1 or (len(args) == 3 and args[1] == "--stall-min")):  # reads only the run folder
         sys.exit(watch(args[0], float(args[2]) if len(args) == 3 else 10))
     if cmd == "wait" and len(args) == 1:  # reads only the task folder
@@ -5780,8 +6640,9 @@ def main():
         if "--json" in opts:
             import stats_view
             goals = []
-            records, legacy = stats_records(load_config(), days, since, until, goals=goals)
-            print(json.dumps(stats_view.view(records, legacy, datetime.date.today(), goals), ensure_ascii=False))
+            advisor = []
+            records, legacy = stats_records(load_config(), days, since, until, goals=goals, advisor=advisor)
+            print(json.dumps(stats_view.view(records, legacy, datetime.date.today(), goals, advisor), ensure_ascii=False))
         else:
             print(stats(load_config(), days, since, until, by))
         return
