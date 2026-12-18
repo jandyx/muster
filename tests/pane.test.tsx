@@ -284,7 +284,8 @@ test('a running task shows only the progress it declared, not numbers from comma
   await mountWith($, on, t)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /▰ 12\/40 \(30%\)/ }))?.text).toMatch(/▰ 12\/40 \(30%\)$/)
-  expect((await ui.findAll({ type: 'Text' })).filter((r: any) => /▰/.test(r.text))).toHaveLength(1)
+  expect(await ui.find({ type: 'Text', text: /Progress:/ })).toBeUndefined()
+  expect(await ui.findAll({ type: 'Text', text: /^    ▰/ })).toHaveLength(1)
   await ui.unmount()
 })
 
@@ -312,6 +313,34 @@ test('the step a worker declares with its progress replaces its last note, and a
   expect((await ui.find({ type: 'Text', text: /Looking around/ }))?.text).toMatch(/↻ Looking around\.$/)
   expect((await ui.find({ type: 'Text', text: /^\s+A · w1/ }))?.text).not.toMatch(/⎇/)
   expect((await ui.find({ type: 'Text', text: /^\s+B · w1/ }))?.text).toMatch(/⎇ feat\/b$/)
+  await ui.unmount()
+})
+
+test('codex keeps the same progress row through long commands and shows only newer notes', async ($, on) => {
+  const clock = mock.clock(on, { now: new Date('2026-11-05T11:32:00').getTime() })
+  const t = tree(R, { '20261105-1000-x': { A: task('running', 'pid=0\n') } })
+  const path = R + '/20261105-1000-x/A/log.txt'
+  t[path] = 'codex\nProgress: 0/5 check the release flow\n\nexec\ncat report\n' + 'output\n'.repeat(650)
+  await mountWith($, on, t, { clock: true })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const row = await ui.find({ type: 'Text', text: /▰ 0\/5 \(0%\) check the release flow$/ })
+  expect(row).toBeDefined()
+  expect(row?.props.dimColor).toBeUndefined()
+  const count = await ui.find({ type: 'Text', text: /^▰ 0\/5 \(0%\)$/ })
+  const worker = await ui.find({ type: 'Text', text: /^w1$/ })
+  expect(worker?.props.color).toBeDefined()
+  expect(count?.props.color).toBe(worker?.props.color)
+  expect(count?.props.bold).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /↻|Progress:/ })).toBeUndefined()
+  t[path] += 'Progress: 99% from command output\n\ncodex\nReading the report.\n'
+  await clock.advance(5000)
+  expect(await ui.find({ type: 'Text', text: /▰ 0\/5 \(0%\) check the release flow$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /↻ Reading the report\./ })).toBeDefined()
+  t[path] += 'codex\nProgress: 2/5 run the tests\n'
+  await clock.advance(5000)
+  expect(await ui.find({ type: 'Text', text: /▰ 2\/5 \(40%\) run the tests/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /↻|Progress:|check the release flow/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -364,6 +393,7 @@ test('an agy worker shows its joined text deltas and last tool call', async ($, 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /▰/ }))?.text).toMatch(/▰ 3\/5 \(60%\)$/)
   expect(await ui.find({ type: 'Text', text: /write_file \/x\/main\.go/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /Progress:/ })).toBeUndefined()
   await ui.unmount()
 })
 

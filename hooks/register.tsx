@@ -346,18 +346,28 @@ const shareBar = (cells: number) => {
   return '━'.repeat(halves >> 1) + (halves % 2 ? '╸' : '')
 }
 
-// Live progress of a running codex-type task, from its log: the agent's last "codex" note and last "exec" command.
+// A declaration belongs on the progress row. Only text after it can be a newer note.
+const readNote = (lines: string[]) => {
+  const measure = readPct(lines)
+  const progress = (measure ? lines.slice(measure.line + 1) : lines).join('\n').trim()
+  return { measure, progress }
+}
+
+// A single exec can print thousands of lines. Look back through codex messages, not command output.
 const parseProgress = (log: string) => {
   const lines = log.split('\n')
+  let end = lines.length
+  let measure: ReturnType<typeof readPct> = null
   let progress = ''
   let lastCmd = ''
-  for (let i = lines.length - 1; i >= 0 && (progress === '' || lastCmd === ''); i--) {
+  for (let i = lines.length - 1; i >= 0 && (!measure || !lastCmd); i--) {
     const line = lines[i]!.trim()
-    if (progress === '' && line === 'codex') {
-      const note: string[] = []
-      for (let j = i + 1; j < lines.length && lines[j]!.trim() !== '' && !/^(hook|exec|codex)\b/.test(lines[j]!.trim()); j++) note.push(lines[j]!.trim())
-      progress = note.join(' ')
+    if (!measure && line === 'codex') {
+      const note = readNote(lines.slice(i + 1, end))
+      measure = note.measure
+      if (!progress) progress = note.progress.split(/\n\s*\n/, 1)[0] ?? ''
     }
+    if (line === 'codex' || line === 'exec' || line === 'user' || line.startsWith('hook:')) end = i
     if (lastCmd === '' && line === 'exec' && lines[i + 1]) {
       lastCmd = lines[i + 1]!
         .replace(/ in \/\S+$/, '')
@@ -365,7 +375,9 @@ const parseProgress = (log: string) => {
         .trim()
     }
   }
-  return { progress: progress.replace(/[`*]/g, '').replace(/\s+/g, ' ').slice(0, 300), lastCmd: lastCmd.slice(0, 200) }
+  // Some workers emit plain progress lines without codex message headers.
+  if (!measure && end > 0) measure = readPct(lines.slice(0, end))
+  return { measure, progress: progress.replace(/[`*]/g, '').replace(/\s+/g, ' ').slice(0, 300), lastCmd: lastCmd.slice(0, 200) }
 }
 
 // An agy worker's stream: its text arrives as deltas per step, a tool call as a `tool` step with named parameters.
@@ -390,7 +402,8 @@ const parseAgy = (stream: string) => {
   const steps = agySteps(stream)
   const tool = steps.filter(s => s.step_type === 'tool' && s.tool_name && s.tool_name !== 'update_steps').at(-1)
   const arg = Object.values(tool?.tool_info?.parameters ?? {}).find(v => typeof v === 'string' && v !== '')
-  const progress = agyTexts(steps).filter(t => t.trim()).at(-1) ?? ''
+  const latest = agyTexts(steps).filter(t => t.trim()).at(-1) ?? ''
+  const { progress } = readNote(latest.split('\n'))
   const lastCmd = tool ? `${tool.tool_name} ${typeof arg === 'string' ? arg : ''}`.trim() : ''
   return { progress: progress.replace(/[`*#]/g, '').replace(/\s+/g, ' ').slice(0, 300), lastCmd: lastCmd.replace(/\s+/g, ' ').slice(0, 200) }
 }
@@ -430,7 +443,7 @@ const readAgyPct = (stream: string): { pct: number; text: string; step: string }
   }
   let textPct: { idx: number; measure: { pct: number; text: string; step: string } } | null = null
   for (const [idx, text] of [...byStep.entries()].reverse()) {
-    const m = readPct(text.split('\n').slice(-400))
+    const m = readPct(text.split('\n'))
     if (m) {
       textPct = { idx, measure: m }
       break
@@ -458,10 +471,9 @@ const parseClaude = (stream: string) => {
     if (ev.type !== 'assistant' || !Array.isArray(ev.message?.content)) continue
     for (const c of [...ev.message.content].reverse()) {
       if (!measure && c?.type === 'text' && typeof c.text === 'string') {
-        const parts = c.text.split('\n')
-        measure = readPct(parts)
-        // The latest note may follow the declaration in the same text block.
-        if (!progress) progress = (measure ? parts.slice(measure.line + 1).join(' ') : c.text).trim()
+        const note = readNote(c.text.split('\n'))
+        measure = note.measure
+        if (!progress) progress = note.progress
       }
       if (lastCmd === '' && c?.type === 'tool_use') {
         const input = c.input ?? {}
@@ -922,7 +934,7 @@ export const register: Register = on => {
               ? parseClaude(liveText)
               : kv.type === 'agy'
                 ? { ...parseAgy(liveText), measure: readAgyPct(liveText) }
-                : { ...parseProgress(liveText), measure: readPct(liveText.split('\n').slice(-400)) }
+                : parseProgress(liveText)
           const { measure } = live
           const etaMs = measure === null ? 0 : etaOf(`${name}/${id}`, measure.pct, Date.now())
           const logMs = isLive ? ((await $.fs.stat(liveFile).catch(() => undefined))?.mtimeMs ?? 0) : 0
@@ -971,7 +983,7 @@ export const register: Register = on => {
             usage,
             usageUnreadable: !!kv.goal_id && !usage && (!!usageText || await $.fs.exists(`${dir}/usage`)),
             ctx,
-            progress: kv.type !== 'claude' && measure?.step ? '' : live.progress,
+            progress: kv.type === 'agy' && measure?.step ? '' : live.progress,
             lastCmd: live.lastCmd,
             pct: measure?.pct ?? null,
             pctText: measure?.text ?? '',
@@ -2064,10 +2076,10 @@ export const register: Register = on => {
                     </Text>
                   )}
                   {isRunning(t) && t.pctText !== '' && (
-                    <Text dimColor>
-                      {'    '}▰ {t.pctText}
-                      {t.step !== '' && <Text dimColor={false}> {t.step}</Text>}
-                      {t.pct === 100 ? ' · finishing' : t.etaMs > 0 ? ` · ${fmtEta(t.etaMs)}` : ''}
+                    <Text>
+                      {'    '}<Text bold color={workerColor(t.worker)}>▰ {t.pctText}</Text>
+                      {t.step !== '' && ` ${t.step}`}
+                      <Text dimColor>{t.pct === 100 ? ' · finishing' : t.etaMs > 0 ? ` · ${fmtEta(t.etaMs)}` : ''}</Text>
                     </Text>
                   )}
                   {isRunning(t) && t.ctx !== null && t.ctx.now > 0 && (() => {
