@@ -408,7 +408,9 @@ def _claude_snapshot(info, observed):
         return None
     overage = info.get("overageStatus") == "allowed"
     spans = dict(info["unifiedWindows"]) if isinstance(info.get("unifiedWindows"), dict) else {}
-    spans.setdefault(info.get("rateLimitType"), info)  # the limit the event names at its top level is a window too
+    top = info.get("rateLimitType")
+    if top is None or isinstance(top, str):  # an array or object cannot name a window
+        spans.setdefault(top or None, info)  # the limit the event names at its top level is a window too
     windows = []
     for key, w in spans.items():
         if not isinstance(w, dict) or type(w.get("resetsAt")) not in (int, float):
@@ -495,18 +497,21 @@ def claude_stream_quotas(runs, names, now_ts=None):
     names = set(names)
     if not names:
         return {}
-    streams = []
+    streams, unreadable = [], set()
     for path in glob.iglob(os.path.join(glob.escape(runs), "*", "*", "stream.jsonl")):
         try:
             stat = os.stat(path)
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError:  # how new it is cannot be told, so no older task of its worker can be trusted
+            unreadable.add(_claude_task_worker(os.path.dirname(path)))
             continue
         streams.append(((stat.st_mtime_ns, stat.st_size), path))
     present = {path for _, path in streams}
     for cache in (_stream_workers, _stream_snapshots):
         for path in [p for p in cache if p not in present]:
             del cache[path]
-    found, seen = {}, {}
+    found, seen = {w: None for w in unreadable if w in names}, {}
     # shortcut: reads a worker's last 5 tasks, so a backend that streams no rate_limit_event costs 5 tail reads.
     for key, path in sorted(streams, reverse=True):
         if all(w in found or seen.get(w, 0) >= 5 for w in names):
@@ -517,8 +522,10 @@ def claude_stream_quotas(runs, names, now_ts=None):
         seen[worker] = seen.get(worker, 0) + 1
         try:
             snapshot = _stream_cached(_stream_snapshots, path, key, lambda: stream_quota(path))
+        except FileNotFoundError:
+            continue  # removed since the scan, by a rerun or a cleanup
         except OSError:
-            continue
+            snapshot = None  # unreadable: unknown, as older tasks no longer say what is left
         if snapshot is not False:
             found[worker] = snapshot
     current = time.time() if now_ts is None else now_ts
@@ -5420,11 +5427,29 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
     for dep in after:
         if not os.path.isdir(os.path.join(os.path.dirname(task), dep)):
             sys.exit(f"muster: --after {dep}: no task {dep} next to {task}")
+    # The task dir's claim, on the dir itself (a file in it may be replaced): the detached runner inherits it and holds
+    # it until it exits, so a launch that cannot take it at once leaves without writing, whatever status and meta say.
+    claim = os.open(task, os.O_RDONLY)
+    if claim < 3:  # launched with stdin closed: the runner's dup2 onto 0-2 would drop it
+        claim, low = fcntl.fcntl(claim, fcntl.F_DUPFD_CLOEXEC, 3), claim
+        os.close(low)
+    try:
+        try:
+            fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f"muster: {task} still has a runner; cancel it or rerun in a new task dir")
+        return _claimed_run(cfg, names, task, cwd, runs, prompt, after, priority, check, retry_of, tier, t, goal_id)
+    finally:
+        os.close(claim)
+
+
+def _claimed_run(cfg, names, task, cwd, runs, prompt, after, priority, check, retry_of, tier, t, goal_id):
+    """The rest of run(), under the task dir's claim."""
     try:
         state = read_text(os.path.join(task, "status")).strip()
     except OSError:
         state = ""
-    if live(read_meta(task), state):
+    if live(read_meta(task), state):  # a runner of an older muster, which holds no claim
         # Before any refusal writes status or meta: its runner and worker still use the dir, and a rerun would also
         # delete the stream the worker writes.
         sys.exit(f"muster: {task} is still {state.split(',')[0]}; cancel it or rerun in a new task dir")
@@ -5488,17 +5513,26 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
     sys.stdout.flush()
     sys.stderr.flush()
     ready_r, ready_w = os.pipe()
+    gone_r, gone_w = os.pipe()  # the runner holds gone_w until it exits
     pid = os.fork()
     if pid > 0:
         os.close(ready_w)
+        os.close(gone_w)
         try:
             os.waitpid(pid, 0)
             while os.read(ready_r, 64):
                 pass  # wait until the detached runner writes the new meta/status
         finally:
             os.close(ready_r)
-        return wait_task(task, grace=WATCH_GRACE_S, _from_run=True)
+        try:
+            rc = wait_task(task, grace=WATCH_GRACE_S, _from_run=True)
+            while os.read(gone_r, 64):
+                pass  # and until the runner has exited, so the dir is free for a rerun once this returns
+        finally:
+            os.close(gone_r)
+        return rc
     os.close(ready_r)
+    os.close(gone_r)
     try:
         os.setsid()
         pid2 = os.fork()
@@ -5551,10 +5585,6 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
 def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, retried, tier, t, close_ready,
                   goal_id=None):
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    # A rerun in this task dir: the previous run's stream would pass for the new run's (its quota reading, on
-    # another worker maybe) until the new worker writes its own.
-    with contextlib.suppress(OSError):
-        os.remove(os.path.join(task, "stream.jsonl"))
     # `worker` and `type` are written when the task starts; until then `workers` lists where it may go.
     with open(os.path.join(task, "meta"), "w") as f:
         f.write(f"workers={','.join(names)}\ncwd={cwd}\nsession={session}\n"
@@ -5562,11 +5592,16 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
                 f"tier={tier or ''}\n" + (f"goal_id={goal_id}\n" if goal_id else ""))
     if check and "\n" not in check:  # meta is one line per key; a multi-line check needs recheck --check
         append_meta(task, check_cmd=check)
+    on_stop(task, cfg=cfg)  # before queued: from then on `cancel` may signal this runner
     write_status(task, "queued")
+    # A rerun in this task dir: the previous run's stream would pass for the new run's (its quota reading, on
+    # another worker maybe) until the new worker writes its own. After queued, so a failure here reads as lost, not
+    # as the previous run's result; meta names no worker yet, so the old stream is read for no one meanwhile.
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(task, "stream.jsonl"))
     log_event(task, "queued", cfg=cfg, workers=list(names), after=list(after), priority=priority,
               tier=tier or None, retry_of=retried or None, cwd=cwd,
               **({"goal_id": goal_id} if goal_id else {}))
-    on_stop(task, cfg=cfg)
     close_ready()
     shown, name, last_wait, skipped_seen = "queued", None, None, set()
     goal_deadline_at = None
