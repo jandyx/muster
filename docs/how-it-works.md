@@ -81,7 +81,7 @@ What the pane reads for each task:
 flowchart TB
     subgraph task["runs/&lt;run&gt;/&lt;task&gt;/"]
         prompt["prompt.md<br/># title"]
-        meta["meta<br/>worker · model · cwd · session · goal_id · started · finished<br/>changes · changes_sha256"]
+        meta["meta<br/>worker · model · cwd · session · goal_id · started · finished<br/>changes · changes_sha256 · check_timing"]
         status[status]
         live["log.txt (codex)<br/>stream.jsonl (claude)"]
         usage["usage<br/>tokens · usd · billing · peak"]
@@ -94,6 +94,7 @@ flowchart TB
     review --> row1b["section and mark: Needs review, Needs fixes, or Done once it approves this diff"]
     usage --> row3["in 3.65M (97% cached) · out 12k · ≈$5.17"]
     live --> row4["↻ latest note<br/>$ latest command<br/>no output for … (stall)<br/>running done check · 3m08s (from meta)"]
+    meta -- "finished task" --> row4b["check waited … · ran … (from meta check_timing)"]
     result --> row5["↳ one-line result"]
     meta -- "session = this session?" --> filter{shown}
 ```
