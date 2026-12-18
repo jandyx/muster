@@ -440,7 +440,7 @@ Runs are tied to the session id that started them. `claude --resume` keeps the i
 
 - The peak or off-peak price is chosen by a task's start time; public holidays are not modelled.
 - `≈$` is an estimate of API cost, not what a subscription charges.
-- A `claude` worker's `▰` progress only advances when it reports another step. During long tool runs the pane keeps the last reading and shows any newer `↻` note below it. Tool output never counts as progress.
+- For `codex` and `claude` workers, the pane keeps the latest progress row (e.g. `▰ 0/5 (0%) check the release flow`) through long tool runs. Only newer notes appear below it with `↻`.
 - A Claude agent's latest tool call is kept in memory: a plugin reload forgets it until that agent calls another tool.
 - The pane lists all runs of the current session, with no run-count limit.
 - `changes.diff` cannot tell who made a change: edits you make by hand in the same repo while a worker runs land in its diff (other muster tasks are named in `shared_with`). A large untracked, un-ignored folder makes the snapshot slow.
