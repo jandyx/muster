@@ -1,6 +1,6 @@
 """Self-check for skills/muster/muster.py: usage math and a full run with a fake claude worker.
 Run: python3 -m unittest discover -s tests"""
-import contextlib, datetime, io, shutil, sqlite3, threading, time, unittest.mock, json, os, pathlib, re, stat, sys, tempfile, unittest
+import contextlib, datetime, fcntl, io, shutil, sqlite3, threading, time, unittest.mock, json, os, pathlib, re, stat, sys, tempfile, unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "skills/muster"))
@@ -856,6 +856,58 @@ class Queue(unittest.TestCase):
             time.sleep(0.1)
         self.fail(f"{t.name} status {(t / 'status').read_text()!r}, expected {prefix!r}")
 
+    def test_two_launches_into_one_fresh_dir_start_one_worker(self):
+        slow = self.d / "slow"
+        # The worker runs until the test lets it go, so the second launch always meets a live runner.
+        slow.write_text("#!/bin/sh\ncat >/dev/null\necho x >> starts\necho '{\"type\":\"system\"}'\n"
+                        "while [ ! -e release ]; do sleep 0.05; done\necho '{\"type\":\"result\",\"result\":\"DONE\"}'\n")
+        slow.chmod(0o755)
+        self.cfg_path.write_text(json.dumps(dict(self.cfg, workers={"w": {"type": "claude", "command": str(slow)}})))
+        t = self.task("A")
+        procs = [self.launch(t), self.launch(t)]
+        deadline = time.time() + 20
+        while all(p.poll() is None for p in procs) and time.time() < deadline:
+            time.sleep(0.05)
+        (self.d / "release").touch()
+        codes = sorted(p.wait(timeout=30) for p in procs)
+        self.assertEqual(codes, [0, 1])  # the loser exits on the live runner, writing nothing
+        self.assertEqual((self.d / "starts").read_text(), "x\n")
+        self.assertEqual((t / "status").read_text().strip(), "done")
+        self.assertIn('"DONE"', (t / "stream.jsonl").read_text())
+        # The winner returned only once its runner had exited: the dir is free for a rerun at once.
+        free = os.open(t, os.O_RDONLY)
+        try:
+            fcntl.flock(free, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(free)
+
+    def test_a_stream_that_cannot_be_removed_fails_the_rerun_as_lost_not_as_the_last_result(self):
+        t = self.task("A", "done", "worker=w\ntype=claude\nfinished=2026-12-01 10:00:00\nexit=0\n")
+        (t / "stream.jsonl").write_text("{}\n")
+        real_remove = os.remove
+
+        def remove(path, *a, **kw):
+            if str(path).endswith("stream.jsonl"):
+                raise PermissionError(path)
+            return real_remove(path, *a, **kw)
+        with unittest.mock.patch("os.remove", remove):
+            self.assertNotEqual(M.run(self.cfg, "w", str(t), str(self.d)), 0)
+        self.assertTrue((t / "status").read_text().startswith("failed: lost"))
+
+    def test_a_runner_holding_the_claim_keeps_the_dir_whatever_its_status(self):
+        # A runner between writing its final status and finished= in meta: done on disk, still running.
+        t = self.task("A", "done", "worker=w\ntype=claude\nfinished=2026-12-01 10:00:00\n")
+        (t / "stream.jsonl").write_text("{}\n")
+        held = os.open(t, os.O_RDONLY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaises(SystemExit):
+                M.run(self.cfg, "w", str(t), str(self.d))
+        finally:
+            os.close(held)
+        self.assertEqual(((t / "status").read_text(), (t / "stream.jsonl").exists()), ("done\n", True))
+        self.assertIn("finished=", (t / "meta").read_text())
+
     def test_over_the_cap_waits_for_a_slot(self):
         busy = self.task("B", "running", f"worker=w\npid={os.getpid()}\nstarted=2026-11-05 10:00:00\n")
         t = self.task("A")
@@ -1435,6 +1487,48 @@ class CodexQuota(unittest.TestCase):
                                                           resetsAt=self.until + 600))
         snap = M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS).get("c")
         self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until + 600))
+
+    def test_a_malformed_rate_limit_type_keeps_the_windows_and_reads_unknown_without_them(self):
+        for bad in (["five_hour"], {"a": 1}):
+            with self.subTest(bad=bad):
+                task = self.claude_stream("t", "c", 0.2, 0.4)
+                self.rewrite_event(task, lambda info: info.update(rateLimitType=bad))
+                snap = M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS)["c"]
+                self.assertEqual([w["label"] for w in snap["windows"]], ["5h", "7d"])
+        task = self.claude_stream("t", "c", 0.2, 0.4)
+        self.rewrite_event(task, lambda info: info.update(rateLimitType=["five_hour"], unifiedWindows=None))
+        self.assertNotIn("c", M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS))
+        # Without a type the top level is still the one window: a refusal reads as spent, not unknown.
+        task = self.claude_stream("t", "c", 0.2, 0.4)
+        self.rewrite_event(task, lambda info: info.update(status="rejected", unifiedWindows=None))
+        snap = M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS)["c"]
+        self.assertEqual((snap["reached"], snap["resets_at"]), (True, self.until))
+
+    def test_an_unreadable_newest_stream_is_unknown_not_an_older_rejection(self):
+        self.claude_stream("old", "c", 1.0, 0.4, status="rejected", stamp=1000)
+        new = self.claude_stream("new", "c", 0.1, 0.1, stamp=2000)
+        real_open = open
+
+        def opening(error):
+            def fake(path, *a, **kw):
+                if str(path) == str(new / "stream.jsonl"):
+                    raise error(path)
+                return real_open(path, *a, **kw)
+            return unittest.mock.patch("builtins.open", fake)
+        with opening(PermissionError):
+            self.assertNotIn("c", M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS))
+        # A newest stream removed since the scan still lets the older reading count.
+        with opening(FileNotFoundError):
+            self.assertTrue(M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS)["c"]["reached"])
+        # One that cannot even be stat()ed may be the newest: unknown too.
+        real_stat = os.stat
+
+        def stat(path, *a, **kw):
+            if str(path) == str(new / "stream.jsonl"):
+                raise OSError(5, "Input/output error", path)
+            return real_stat(path, *a, **kw)
+        with unittest.mock.patch("os.stat", stat):
+            self.assertNotIn("c", M.claude_stream_quotas(str(self.root), CLAUDE_WORKERS))
 
     def test_agy_streams_are_not_read_for_claude_quota(self):
         task = self.claude_stream("t", "c", 0.2, 0.2)
