@@ -39,6 +39,8 @@ export type Task = {
   // What a running task does once its worker has exited (the done check, saving results), and since when; else ''.
   phase: string
   phaseMs: number
+  // Queue wait and execution time in ms of the latest completed done check (meta check_timing); null when absent, invalid or interrupted.
+  checkTiming: { waitMs: number; runMs: number } | null
   // decision.md, open while `decided` is ''; else null.
   decision: Decision | null
 }

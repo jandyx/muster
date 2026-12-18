@@ -1141,6 +1141,51 @@ test('a running task past its worker shows the done check instead of a silence w
   await ui.unmount()
 })
 
+test('finished tasks show only the latest check wait and run time, including failures', async ($, on) => {
+  await mountWith($, on, tree(R, {
+    '20261118-1200-timing': {
+      done: task('done', 'check_timing={"wait_ms":12000,"run_ms":3000}\n'),
+      failed: task('failed: done check failed', 'last_error=Check exited 1\ncheck_timing={"wait_ms":4000,"run_ms":0}\n'),
+      recheck: task('done', 'check_timing={"wait_ms":90000,"run_ms":60000}\ncheck_timing={"wait_ms":0,"run_ms":2500}\n'),
+    },
+  }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'expand-all' })
+  expect(await ui.find({ type: 'Text', text: /failed: done check failed/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /↳ Check exited 1/ })).toBeDefined()
+  const timings = await ui.findAll({ type: 'Text', text: /check waited/ })
+  expect(timings.map(row => row.text)).toEqual([
+    '    check waited 4s · ran 0s',
+    '    check waited 12s · ran 3s',
+    '    check waited 0s · ran 2s',
+  ])
+  expect(timings[0]?.props.dimColor).toBe(true)
+  await ui.unmount()
+})
+
+test('the pane omits missing, invalid, interrupted and still running check timings', async ($, on) => {
+  const timing = 'check_timing={"wait_ms":12000,"run_ms":3000}\n'
+  await mountWith($, on, tree(R, {
+    '20261118-1200-untimed': {
+      legacy: task('done'),
+      running: task('running', `pid=0\n${timing}`),
+      interrupted: task('canceled', `${timing}check_timing=\n`),
+      invalid: task('done', 'check_timing=not-json\n'),
+      negative: task('done', 'check_timing={"wait_ms":-1,"run_ms":3000}\n'),
+      string: task('done', 'check_timing={"wait_ms":"0","run_ms":3000}\n'),
+      missing: task('done', 'check_timing={"wait_ms":0}\n'),
+      boolean: task('done', 'check_timing={"wait_ms":0,"run_ms":true}\n'),
+      overflow: task('done', 'check_timing={"wait_ms":0,"run_ms":1e999}\n'),
+      array: task('done', 'check_timing=[]\n'),
+      null: task('done', 'check_timing=null\n'),
+    },
+  }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /task legacy/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /check waited/ })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('a short silence is dim and a long one red', async ($, on) => {
   on('fs.stat', () => ({ value: { kind: 'file', size: 0, isLink: false, mtimeMs: new Date('2026-11-05T11:27:00').getTime() } }))
   await mountWith($, on, tree('/h/.muster/runs', {
@@ -2143,7 +2188,7 @@ test('the shaped runs and auto atoms skip hidden runs and keep goal ids only on 
     ...tree(R, { '.hidden': { hidden: task('running') }, normal: { manual: task('done'), job: task('running', `goal_id=${autoId}\n`) } }),
   }
   await mountAuto($, on, files)
-  expect(shapes.runs).toBe('runs-20')
+  expect(shapes.runs).toBe('runs-21')
   expect(shapes.auto).toBe('auto-1')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ text: /hidden/ })).toBeUndefined()
