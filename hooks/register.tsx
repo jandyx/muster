@@ -8,7 +8,7 @@ const TITLE = 'Muster'
 const POLL_MS = 5000
 
 // Change a tag when its value's fields change, so a reload declines old values.
-const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-20' })
+const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-21' })
 const autoAtom = atom({ plugin: 'muster', key: 'auto' } as const, null, { shape: 'auto-1' })
 const STATS_TABLES = ['Repos', 'Workers', 'Models'] as const
 const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shape: 'stats-5' })
@@ -262,6 +262,20 @@ const parseTime = (s: string | undefined) => {
   if (!s) return 0
   const ms = new Date(s.trim().replace(' ', 'T')).getTime()
   return Number.isNaN(ms) ? 0 : ms
+}
+
+function parseCheckTiming(value: string | undefined): { waitMs: number; runMs: number } | null {
+  if (!value) return null
+  try {
+    const timing = JSON.parse(value)
+    if (timing === null || typeof timing !== 'object' || Array.isArray(timing)) return null
+    const { wait_ms: waitMs, run_ms: runMs } = timing
+    if (typeof waitMs !== 'number' || !Number.isFinite(waitMs) || waitMs < 0) return null
+    if (typeof runMs !== 'number' || !Number.isFinite(runMs) || runMs < 0) return null
+    return { waitMs, runMs }
+  } catch {
+    return null
+  }
 }
 
 // A worktree branch named after its task (`muster/<id>`, muster.py's default) only repeats the id.
@@ -966,6 +980,7 @@ export const register: Register = on => {
             logMs,
             phase,
             phaseMs: phase === '' ? 0 : parseTime(kv.check_started ?? kv.check_waiting ?? kv.worker_exited),
+            checkTiming: parseCheckTiming(kv.check_timing),
           }
         }),
       )
@@ -2041,6 +2056,11 @@ export const register: Register = on => {
                           {t.ctx.window !== null ? ` (${Math.round((t.ctx.peak / t.ctx.window) * 100)}%)` : ''}
                         </Text>
                       )}
+                    </Text>
+                  )}
+                  {isFinished(t) && t.checkTiming !== null && (
+                    <Text dimColor>
+                      {'    '}check waited {fmtElapsed(t.checkTiming.waitMs) || '0s'} · ran {fmtElapsed(t.checkTiming.runMs) || '0s'}
                     </Text>
                   )}
                   {isRunning(t) && t.pctText !== '' && (
