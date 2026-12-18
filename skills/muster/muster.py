@@ -20,10 +20,11 @@
                                               silent for N minutes (default 10), or its context reaches 80% of its
                                               window, and say which (with any open tool call on a stall); stops nothing
     muster.py usage <task-dir>                (re)compute <task-dir>/usage for a finished task
-    muster.py worktree <repo> <task-id> [--base REF]
+    muster.py worktree <repo> <task-id> [--base REF] [--check CMD]
                                               pick or create a reusable slot worktree (<repo>-muster-<n>, up to
                                               `slots`, default 3) on muster/<task-id> at REF (default HEAD), keeping
-                                              ignored build output; exit 4 when all slots are busy
+                                              ignored build output; --check prefers warm slots without running CMD;
+                                              exit 4 when all slots are busy
     muster.py clean [--days N] [--apply [--only PATH]]
                                               write settled work to the stats ledger, then list what could be
                                               removed (logs and work files of 1 MB and up in runs untouched for N
@@ -1975,8 +1976,19 @@ def trim_run(run_dir):
     return freed
 
 
+def build_dirs(path):
+    for name in BUILD_DIRS:
+        child = os.path.join(path, name)
+        if not os.path.islink(child) and os.path.isdir(child):
+            yield child
+
+
+def has_build_output(path):
+    return any(build_dirs(path))
+
+
 def build_output_kb(path):
-    existing = [d for name in BUILD_DIRS if os.path.isdir(d := os.path.join(path, name)) and not os.path.islink(d)]
+    existing = list(build_dirs(path))
     return du_kb(existing) if existing else None
 
 
@@ -2183,13 +2195,48 @@ def slot_state(repo_real, slot_path, branch, trunk, active_cwds, tasks, runs, no
     return "free", "free"
 
 
-def worktree(cfg, repo, task_id, base=None, *, now_fn=time.time):
+def completed_check(meta):
+    outcome = meta.get("check") or ""
+    if not outcome.startswith(("pass", "fail")):
+        return None
+    when = stats_when(meta.get("rechecked", meta.get("finished")))
+    if when is None:
+        return None
+    cmd = meta.get("check_cmd") or None
+    # Legacy rechecks could retain the launch command even when a different one ran.
+    if "rechecked" in meta and parse_check_timing(meta.get("check_timing")) is None:
+        cmd = None
+    return when, outcome.startswith("pass"), cmd
+
+
+def slot_check_matches(slot_real, tasks, hint):
+    prefix = slot_real + os.sep
+    latest = None
+    outcomes = set()
+    for cwd, _, meta, _ in tasks:
+        if cwd != slot_real and not cwd.startswith(prefix):
+            continue
+        record = completed_check(meta)
+        if record is None:
+            continue
+        when, passed, cmd = record
+        if latest is None or when > latest:
+            latest = when
+            outcomes.clear()
+        if when == latest:
+            outcomes.add((passed, cmd))
+    return outcomes == {(True, hint)}
+
+
+def worktree(cfg, repo, task_id, base=None, check=None, *, now_fn=time.time):
     """Pick or create a reusable slot worktree for `repo` on branch `muster/<task_id>` at `base` (default HEAD).
     Returns (0, slot_path) on success, (4, reason) when no slot can be used, or (2, reason) on invalid input/git error."""
     try:
         max_slots = slots_count(cfg)
     except ValueError as e:
         return 2, f"muster: {e}"
+    if not isinstance(check, str) or not check.strip() or "\n" in check or "\r" in check:
+        check = None
     repo_path = expand(repo)
     if not os.path.isdir(repo_path):
         return 2, f"muster: {repo} is not a directory"
@@ -2225,6 +2272,7 @@ def worktree(cfg, repo, task_id, base=None, *, now_fn=time.time):
         local_head = local_head_of(repo_main)
 
         chosen_existing = None
+        best_rank = -1
         chosen_new = None
         reasons = []
         for n in range(1, max_slots + 1):
@@ -2235,7 +2283,11 @@ def worktree(cfg, repo, task_id, base=None, *, now_fn=time.time):
                 branch = by_real[slot_real]
                 state, detail = slot_state(repo_main, slot, branch, trunk, active_cwds, tasks, runs, now_ts, local_head)
                 if state == "free":
-                    if chosen_existing is None:
+                    rank = 0
+                    if check and has_build_output(slot):
+                        rank = 2 if slot_check_matches(slot_real, tasks, check) else 1
+                    if rank > best_rank:
+                        best_rank = rank
                         chosen_existing = (slot, slot_real, branch)
                 else:
                     reasons.append(f"  {name}: {state} ({detail})")
@@ -4562,6 +4614,19 @@ def write_changes(task, check=None):
                 changes_sha256=sha.hexdigest(), head=head, commits=" ".join(commits), **extra)
 
 
+def parse_check_timing(text):
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pair = data.get("wait_ms"), data.get("run_ms")
+    if all(type(value) in (int, float) and 0 <= value < math.inf for value in pair):
+        return pair
+    return None
+
+
 def run_check(task, cwd, check, env, runs, cfg=None, *, emit=True, deadline_at=None, deadline_hit=None):
     """The done check, run by the runner itself after the worker: its exit code is recorded, not claimed. One check
     at a time on this machine (a lock in runsDir), so tasks that finish together do not pile their test runs up."""
@@ -4569,7 +4634,8 @@ def run_check(task, cwd, check, env, runs, cfg=None, *, emit=True, deadline_at=N
     with open(os.path.join(task, "check.txt"), "w") as out, open(os.path.join(runs, ".check.lock"), "a") as lock:
         out.write(f"$ {check}\n")
         out.flush()
-        append_meta(task, check_waiting=now())
+        append_meta(task, check_waiting=now(), check_timing="")
+        t0 = time.monotonic()
         if deadline_at is None:
             fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes, also if the runner dies
         else:
@@ -4591,16 +4657,22 @@ def run_check(task, cwd, check, env, runs, cfg=None, *, emit=True, deadline_at=N
                         return -signal.SIGTERM
                     time.sleep(min(0.1, rem))
         append_meta(task, check_started=now())
-        t0 = time.monotonic()
+        t_locked = time.monotonic()
         rc = supervise(task, ["/bin/sh", "-c", check], stdout=out, stderr=subprocess.STDOUT, cwd=cwd, env=env,
                        deadline_at=deadline_at, deadline_hit=deadline_hit)
+        t_end = time.monotonic()
     if deadline_hit is not None and deadline_hit.is_set():
         append_meta(task, check="canceled: auto deadline")
         return rc
-    append_meta(task, check="pass" if rc == 0 else f"fail (signal {-rc})" if rc < 0 else f"fail (exit {rc})")
+    timing = {}
+    if rc >= 0:
+        timing["check_timing"] = json.dumps({"wait_ms": round((t_locked - t0) * 1000),
+                                             "run_ms": round((t_end - t_locked) * 1000)}, separators=(",", ":"))
+    append_meta(task, check="pass" if rc == 0 else f"fail (signal {-rc})" if rc < 0 else f"fail (exit {rc})",
+                **timing)
     if emit:
         log_event(task, "check", cfg=cfg, result="pass" if rc == 0 else "fail", exit=rc,
-                  minutes=round((time.monotonic() - t0) / 60, 1))
+                  minutes=round((time.monotonic() - t_locked) / 60, 1))
     return rc
 
 
@@ -4824,8 +4896,7 @@ def recheck(cfg, task, check=None):
     if not cwd or not os.path.isdir(cwd):
         print(f"muster: {task} cwd {cwd or '<missing>'!r} does not exist", file=sys.stderr)
         return 2
-    stored_cmd = m.get("check_cmd") or None
-    cmd = check or stored_cmd
+    cmd = check or m.get("check_cmd")
     if not cmd:
         print(f"muster: {task} has no check_cmd in meta; pass --check CMD", file=sys.stderr)
         return 64
@@ -4846,15 +4917,15 @@ def recheck(cfg, task, check=None):
         _record_auto_ledger(cfg)
         return 128 + signal.SIGTERM
     log_event(task, "recheck", cfg=cfg, result="pass" if crc == 0 else "fail", exit=crc)
+    check_cmd = cmd if "\n" not in cmd else ""
     if crc == 0:
-        extra = {"check_cmd": cmd} if not stored_cmd else {}
         append_meta(task, check_before=old_check, check="pass (exit 0)", rechecked=now(),
-                    last_error="", log_path="", failure="", exit=0, **extra)
+                    last_error="", log_path="", failure="", exit=0, check_cmd=check_cmd)
         write_status(task, "done")
         print("recheck: pass")
         return 0
     reason = record_check_failure(task, crc)
-    append_meta(task, exit=crc)
+    append_meta(task, exit=crc, rechecked=now(), check_cmd=check_cmd)
     write_status(task, f"failed: {reason}")
     print(f"recheck: fail (exit {crc})")
     return 1
@@ -5808,8 +5879,11 @@ def main():
     if cmd == "usage" and len(args) == 1:
         print(json.dumps(write_usage(args[0], cfg)))
         return
-    if cmd == "worktree" and (len(args) == 2 or (len(args) == 4 and args[2] == "--base")):
-        code, msg = worktree(cfg, args[0], args[1], base=args[3] if len(args) == 4 else None)
+    if cmd == "worktree" and len(args) >= 2:
+        opts = dict(zip(args[2::2], args[3::2]))
+        if len(args) != 2 + 2 * len(opts) or set(opts) - {"--base", "--check"}:
+            sys.exit(__doc__)
+        code, msg = worktree(cfg, args[0], args[1], base=opts.get("--base"), check=opts.get("--check"))
         print(msg, file=sys.stdout if code == 0 else sys.stderr)
         sys.exit(code)
     if cmd == "clean":

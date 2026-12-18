@@ -458,6 +458,7 @@ class Run(unittest.TestCase):
             repo = self.git_repo(d, {"a.txt": "a\n"})
             rc, task = self.run_script(d, repo, "echo made > marker.txt", check="echo checking; test -f marker.txt")
             self.assertEqual((rc, M.read_meta(str(task))["check"]), (0, "pass"))
+            self.assertIsNotNone(M.parse_check_timing(M.read_meta(task)["check_timing"]))
             self.assertEqual(M.read_meta(str(task))["check_cmd"], "echo checking; test -f marker.txt")
             self.assertIn("checking", (task / "check.txt").read_text())
         with tempfile.TemporaryDirectory() as d:
@@ -474,6 +475,44 @@ class Run(unittest.TestCase):
             rc, task = self.run_script(d, repo, "true")
             self.assertEqual(rc, 0)
             self.assertNotIn("check_cmd", M.read_meta(str(task)))
+
+    def test_check_timing_requires_two_finite_nonnegative_numbers(self):
+        for value in (None, "", "bad", "null", "[]", "{}", '{"run_ms":1}', '{"wait_ms":0}'):
+            with self.subTest(value=value):
+                self.assertIsNone(M.parse_check_timing(value))
+        for key in ("wait_ms", "run_ms"):
+            for value in (-1, True, "1", [], None, float("inf"), float("nan")):
+                with self.subTest(key=key, value=value):
+                    pair = {"wait_ms": 0, "run_ms": 1.5}
+                    pair[key] = value
+                    self.assertIsNone(M.parse_check_timing(json.dumps(pair)))
+        self.assertEqual(M.parse_check_timing('{"wait_ms":0,"run_ms":1.5}'), (0, 1.5))
+
+    def test_failed_check_separates_lock_contention_from_execution(self):
+        with tempfile.TemporaryDirectory() as d, open(pathlib.Path(d, ".check.lock"), "a") as held, \
+                unittest.mock.patch.object(M, "time", wraps=time) as clock:
+            M.fcntl.flock(held, M.fcntl.LOCK_EX)
+            M.append_meta(d, check_timing='{"wait_ms":1,"run_ms":2}')
+
+            def release_lock(delay):
+                self.assertEqual(M.read_meta(d)["check_timing"], "")
+                M.fcntl.flock(held, M.fcntl.LOCK_UN)
+                clock.monotonic.side_effect = [12, 15]
+
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = release_lock
+            rc = M.run_check(d, d, "exit 3", os.environ, d, emit=False, deadline_at=time.time() + 60)
+            self.assertEqual(rc, 3)
+            meta = M.read_meta(d)
+            self.assertEqual(meta["check"], "fail (exit 3)")
+            self.assertEqual(meta["check_timing"], '{"wait_ms":12000,"run_ms":3000}')
+
+    def test_interrupted_check_invalidates_previous_timing(self):
+        with tempfile.TemporaryDirectory() as d:
+            M.append_meta(d, check_timing='{"wait_ms":1,"run_ms":2}')
+            rc = M.run_check(d, d, "kill -TERM $$", os.environ, d, emit=False)
+            self.assertEqual(rc, -M.signal.SIGTERM)
+            self.assertEqual(M.read_meta(d)["check_timing"], "")
 
     def test_tests_touched_names_test_files_and_what_the_check_runs(self):
         names = ["src/app.ts", "tests/runtime/a.test.mjs", "pkg/x_test.go", "Makefile", "scripts/check.sh",
@@ -547,6 +586,7 @@ class Run(unittest.TestCase):
             self.assertTrue((task / "result.md").exists() and (task / "usage").exists())  # written before the check
             os.kill(int(M.read_meta(str(task))["pid"]), signal.SIGTERM)
             self.assertEqual(p.wait(timeout=30), 128 + signal.SIGTERM)
+            self.assertEqual(M.read_meta(task)["check_timing"], "")
             child = int(pidfile.read_text())
             t.sleep(0.3)
             with self.assertRaises(ProcessLookupError):
@@ -4175,12 +4215,33 @@ class Recheck(unittest.TestCase):
             self.assertEqual(status, "failed: done check failed (exit 4): Error: still broken")
             meta = M.read_meta(str(task))
             self.assertEqual(meta["check"], "fail (exit 4)")
+            self.assertEqual(meta["check_cmd"], "echo 'Error: still broken'; exit 4")
+            self.assertIsNotNone(M.stats_when(meta["rechecked"]))
+            self.assertIsNotNone(M.parse_check_timing(meta["check_timing"]))
             self.assertEqual(meta["last_error"], "done check failed (exit 4): Error: still broken")
             self.assertEqual(meta["log_path"], os.path.abspath(task / "check.txt"))
             self.assertEqual(meta["failure"], "task")
             self.assertEqual(meta["exit"], "4")
             self.assertNotIn("check_before", meta)
             self.assertIn("still broken", (task / "check.txt").read_text())
+
+    def test_recheck_replaces_command_and_timing_even_with_zero_wait(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, repo, task = self.make_failed_check_task(d)
+            M.append_meta(task, check_timing='{"wait_ms":1,"run_ms":2}')
+            with unittest.mock.patch.object(M, "time", wraps=time) as clock:
+                clock.monotonic.side_effect = [5, 5, 5.125]
+                self.assertEqual(M.recheck(cfg, str(task), "true"), 0)
+            meta = M.read_meta(task)
+            self.assertEqual(meta["check_cmd"], "true")
+            self.assertEqual(M.parse_check_timing(meta["check_timing"]), (0, 125))
+
+    def test_multiline_recheck_clears_previous_command(self):
+        for code in (1, 0):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as d:
+                cfg, repo, task = self.make_failed_check_task(d)
+                self.assertEqual(M.recheck(cfg, str(task), f"echo ok\nexit {code}"), code)
+                self.assertEqual(M.read_meta(task)["check_cmd"], "")
 
     def test_recheck_refused_on_non_check_failed_status_or_missing_cwd(self):
         with tempfile.TemporaryDirectory() as d:
@@ -4723,6 +4784,117 @@ class Worktree(unittest.TestCase):
         g("commit", "-qm", "ignore target")
         return repo, g
 
+    @staticmethod
+    def _slot(repo, g, n):
+        slot = pathlib.Path(M.slot_path_for(str(repo), n))
+        g("worktree", "add", "-q", "--detach", str(slot))
+        return slot
+
+    @staticmethod
+    def _history(runs, name, cwd, **meta):
+        task = runs / "previous" / name
+        task.mkdir(parents=True)
+        M.append_meta(task, cwd=cwd, **meta)
+        return task
+
+    def test_check_prefers_matching_output_then_other_output_then_existing_then_new(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo, g = self._init_repo(os.path.realpath(d))
+            runs = repo.parent / "runs"
+            cfg = {"runsDir": str(runs), "slots": 7}
+            # Leave slot 1 missing and slot 2 leased without a worktree.
+            M.write_lease(str(runs), M.slot_path_for(str(repo), 2), "reserved", 100)
+            cold, linked, other, match, tied = [self._slot(repo, g, i) for i in range(3, 8)]
+            (linked / "node_modules").symlink_to(repo)
+            for slot in (other, match, tied):
+                (slot / "target").mkdir()
+            for slot in (cold, linked, match, tied):
+                self._history(runs, slot.name, slot, check="pass", check_cmd="make test",
+                              finished="2026-01-01 00:00:00")
+            for i, expected in enumerate((match, tied, other, cold, linked, repo.parent / "repo-muster-1")):
+                result = M.worktree(cfg, str(repo), f"pick-{i}", check="make test", now_fn=lambda: 100)
+                self.assertEqual(result, (0, str(expected)))
+            code, error = M.worktree(cfg, str(repo), "full", check="make test", now_fn=lambda: 100)
+            self.assertEqual(code, 4)
+            self.assertIn("leased by reserved", error)
+            self.assertNotIn("make test", error)
+
+    def test_only_the_latest_completed_check_in_the_slot_can_match(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo, g = self._init_repo(os.path.realpath(d))
+            runs = repo.parent / "runs"
+            cfg = {"runsDir": str(runs), "slots": 2}
+            first, second = [self._slot(repo, g, i) for i in (1, 2)]
+            for slot in (first, second):
+                (slot / "target").mkdir()
+            old, latest = "2026-01-01 00:00:00", "2026-01-02 00:00:00"
+            self._history(runs, "retry", second / "target", retry_of="original", check="pass",
+                          check_cmd="test", finished=old)
+            self._history(runs, "outside", f"{second}0", check="fail", finished=latest)
+            self._history(runs, "skipped", second, check="skipped: worker failed", finished=latest)
+            self._history(runs, "canceled", second, check="canceled: auto deadline", finished=latest)
+            self._history(runs, "unfinished", second, check="fail")
+            self._history(runs, "invalid", second, check="fail", finished=latest, rechecked="invalid")
+            task = self._history(runs, "new", second)
+            timing = '{"wait_ms":0,"run_ms":3}'
+            cases = [
+                ({}, "test", second),
+                (dict(check="pass", check_cmd="test "), "test", first),
+                (dict(check="fail (exit 1)", check_cmd="test"), "test", first),
+                (dict(check="pass", check_cmd="test", rechecked=latest), "test", first),
+                (dict(check="pass", check_cmd="test", rechecked=latest, check_timing="{}"), "test", first),
+                (dict(check="pass", check_cmd="", rechecked=latest, check_timing=timing), "test", first),
+                (dict(check="pass", check_cmd="new", rechecked=latest, check_timing=timing), "test", first),
+                (dict(check="pass (exit 0)", check_cmd="new", finished=old, rechecked=latest,
+                      check_timing=timing), "new", second),
+                (dict(check="pass", check_cmd="test", finished=old), "test", second),
+                (dict(check="pass", check_cmd="other", finished=old), "test", first),
+                (dict(check="fail", check_cmd="test", finished=old), "test", first),
+            ]
+            for i, (meta, hint, expected) in enumerate(cases):
+                with self.subTest(meta=meta, hint=hint):
+                    (task / "meta").write_text(f"cwd={second}\n")
+                    M.append_meta(task, **{"finished": latest, **meta})
+                    result = M.worktree(cfg, str(repo), f"pick-{i}", check=hint, now_fn=lambda: i * 3600)
+                    self.assertEqual(result, (0, str(expected)))
+
+    def test_missing_or_unusable_hint_keeps_the_first_free_slot(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo, g = self._init_repo(os.path.realpath(d))
+            runs = repo.parent / "runs"
+            cfg = {"runsDir": str(runs)}
+            first, second = [self._slot(repo, g, i) for i in (1, 2)]
+            (second / "target").mkdir()
+            self._history(runs, "warm", second, check="pass", check_cmd="test", finished="2026-01-01 00:00:00")
+            for i, hint in enumerate((None, "", "  \t", "test\n", "test\rmore", 1)):
+                with self.subTest(hint=hint):
+                    result = M.worktree(cfg, str(repo), f"pick-{i}", check=hint, now_fn=lambda: i * 3600)
+                    self.assertEqual(result, (0, str(first)))
+
+    def test_worktree_cli_check_is_only_a_hint_and_accepts_either_flag_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo, g = self._init_repo(os.path.realpath(d))
+            runs = repo.parent / "runs"
+            cfg = {"runsDir": str(runs)}
+            first, second = [self._slot(repo, g, i) for i in (1, 2)]
+            (second / "target").mkdir()
+            marker = repo.parent / "executed"
+            hint = f"touch '{marker}'"
+            base = g("rev-parse", "HEAD~1").stdout.strip()
+            for task, slot, args in (("a", second, ("--base", base, "--check", hint)),
+                                     ("b", first, ("--check", hint, "--base", base))):
+                result = Cli.run_cli(cfg, "worktree", str(repo), task, *args)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f"{slot}\n", ""))
+                self.assertEqual(g("rev-parse", "HEAD", cwd=slot).stdout.strip(), base)
+                lease = json.loads((runs / ".slots" / slot.name).read_text())
+                self.assertEqual(lease, {"task": task, "time": lease["time"], "cwd": str(slot)})
+                self.assertFalse(marker.exists())
+            for args in (("--check",), ("--check", hint, "--check", hint),
+                         ("--base", base, "--base", base), ("--extra", hint)):
+                result = Cli.run_cli(cfg, "worktree", str(repo), "bad", *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, M.__doc__ + "\n")
+
     def test_first_call_creates_slot_1_and_second_creates_slot_2_while_leased(self):
         with tempfile.TemporaryDirectory() as d:
             d = os.path.realpath(d)
@@ -4848,6 +5020,19 @@ class Worktree(unittest.TestCase):
             self.assertIn("unmerged", err)
             self.assertIn("queued or running", err)
             self.assertIn("leased", err)
+
+            # Matching output never makes a blocked slot eligible.
+            for slot in slots:
+                (slot / "target").mkdir()
+                self._history(runs, slot.name, slot, check="pass", check_cmd="make test",
+                              finished="2026-01-01 00:00:00")
+            self.assertEqual(M.worktree(cfg, str(repo), "t5", check="make test", now_fn=lambda: t0 + 31 * 60),
+                             (4, err))
+            self._slot(repo, g, 5)
+            other = self._slot(repo, g, 6)
+            (other / "target").mkdir()
+            self.assertEqual(M.worktree(dict(cfg, slots=6), str(repo), "other", check="make test",
+                                        now_fn=lambda: t0 + 31 * 60), (0, str(other)))
 
             # Also verify exit code 4 on stderr via CLI when all slots are busy.
             (runs / ".slots" / "repo-muster-4").write_text(
@@ -5812,6 +5997,7 @@ class AutoMode(unittest.TestCase):
             self.assertLess(elapsed, 12.0, "waiting check did not exit on deadline")
             self.assertNotEqual(r_chk.returncode, 0)
             self.assertEqual((t_wait_chk / "status").read_text().strip(), "canceled: auto deadline")
+            self.assertEqual(M.read_meta(t_wait_chk)["check_timing"], "")
             self.assertEqual(json.loads((runs / ".auto-sess-dl2" / "state.json").read_text())["status"], "time_limited")
 
         # Case C: running check process tree is killed on deadline expiry.
@@ -5831,6 +6017,7 @@ class AutoMode(unittest.TestCase):
             self.assertLess(elapsed, 12.0, "running check was not stopped on deadline")
             self.assertNotEqual(r_chk.returncode, 0)
             self.assertEqual((t_run_chk / "status").read_text().strip(), "canceled: auto deadline")
+            self.assertEqual(M.read_meta(t_run_chk)["check_timing"], "")
             self.assertEqual(json.loads((runs / ".auto-sess-dl3" / "state.json").read_text())["status"], "time_limited")
 
     def test_queued_and_disk_wait_obey_deadline_and_off(self):
