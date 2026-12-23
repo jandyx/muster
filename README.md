@@ -179,6 +179,20 @@ Use a separate key file for each provider. Set `balanceKeyFile` to its path, nev
 
 Claude picks each task's tier; the runner applies `prefer` and `args`. `stats` shows how each tier did (see [How the tiers perform](docs/stats.md)). Asking `muster-setup` in plain words ("high uses opus", "low goes to deepseek") writes these keys for you.
 
+**Worker watchdogs** are optional and disabled by default. Add `watchdog` to a worker to limit its execution. Each setting is a positive integer, and an omitted setting stays disabled.
+
+```json
+{
+  "watchdog": {
+    "timeoutSeconds": 900,
+    "maxToolCalls": 60,
+    "maxRepeatedCommands": 5
+  }
+}
+```
+
+`timeoutSeconds` limits worker execution for every worker type, excluding queue time and the done check. `maxToolCalls` and `maxRepeatedCommands` apply only to `claude` workers and read their `stream.jsonl`. The former counts tool calls. The latter stops consecutive identical Bash commands with identical results, including empty results and errors. These limits are checked during execution, so a worker may issue additional calls before it is stopped. On a limit, the runner stops the worker and its child processes, preserves partial files and logs, skips the done check, and records a watchdog failure with `failure=task`. Review the partial output and split the task, change its instructions, or choose another worker before retrying. Do not automatically repeat the same task with the same settings. Already running tasks keep the configuration they started with.
+
 `//` comments are allowed, and `doctor` ignores keys starting with `_` at the top level, in a worker, in a `routing` entry and in a tier, so they can hold notes. Check it with `python3 <plugin>/skills/muster/muster.py doctor` (one line per problem, `ok` when usable: broken JSON with its line, unknown keys such as a misspelled `preambel`, wrong types, unknown workers), list workers with `workers`, and see what the machine offers with `detect`.
 
 <details>
@@ -202,6 +216,7 @@ Claude picks each task's tier; the runner applies `prefer` and `args`. `stats` s
 | `routing` | picks workers in that order, falls back on quota errors | refuses a worker outside the matching entry's list (exit 3) |
 | `role` | puts a worker whose role fits the task first in that task's list; a fallback-only worker last | only its shape (`doctor`) |
 | `only` | never plans a fenced worker elsewhere | refuses a task that lists it outside its globs (exit 3) |
+| `watchdog` | sizes the brief to the worker's limits | stops the worker when an enabled execution, tool-call or repeated-command limit is reached |
 | `caps` | passes each task its whole worker list | queues while every listed worker is full, starts on the first to free a slot (priority, then launch order); counts live processes only |
 | `minQuota` | nothing | moves a worker whose quota snapshot shows less than this percent left to the end of the task's list, so a task starts there only when every other listed worker is full or out (default 0, off); never refuses it, applies after a tier's `prefer`, and a worker with no snapshot keeps its place |
 | `minFreeGB` | nothing | keeps a task queued (`waiting for disk`) while the volume holding its cwd has less free space than this (default 10, 0 turns it off); starts it once space frees. The pane's worktree line always shows the free space: yellow under twice the limit, red with `new tasks held` under it |
@@ -385,7 +400,7 @@ Auto tasks record `goal_id` in `meta`. The ledger's `pieces` schema goes from 2 
 - **Interactive merges.** Claude merges each approved task's `muster/*` branch into the local branch it came from without asking: it commits the worker's leftovers, stashes your uncommitted edits around the merge if git needs it, and resolves conflicts itself. A lone writer may work in your main checkout directly. Not pushing, force-pushing or opening pull requests is a rule Claude follows, not something the runner enforces; use branch protection for a hard gate.
 - **Auto merges locally.** Every writer uses a worktree. Claude merges approved changes into `muster/auto-<goal_id>` from the starting HEAD for you to review, or a base named in the card when the checkout is clean. It never stashes or resolves your edits. Auto forbids pushes, force-pushes, creating or editing pull requests, deploying, publishing, changing remote resources and editing outside scope. New dependencies require your explicit permission in the goal. These are skill rules. Worker permissions stay the same.
 - **Auto can keep dispatching.** The skill uses `muster.py auto` subcommands `start`, `status`, `cycle`, `decide` and `end`. The pane can submit a wake-up prompt after an idle answer, at most twice in a row without accepted work or a new start. The runner checks `run --goal-id` and returns `MUSTER_AUTO_REFUSED` for limit violations. The token threshold gates starts and can be exceeded.
-- **Workers can outlive the session.** Quitting alone can leave detached work running. `muster.py cancel <task-dir>` stops a task and its child processes. Turning auto off, pressing Stop, aborting or ending the goal cancels its queued and running tasks. The deadline also stops live workers and checks.
+- **Workers can outlive the session.** Quitting alone can leave detached work running. `muster.py cancel <task-dir>` stops a task and its child processes. Turning auto off, pressing Stop, aborting or ending the goal cancels its queued and running tasks. The deadline also stops live workers and checks. An optional worker `watchdog` also stops its processes when a configured execution, tool-call or repeated-command limit is reached, preserves partial files, and records a failed task.
 - **Diffs without touching your work.** `changes.diff` comes from a throwaway copy of the index; your index, branches and files are untouched. It does write unreferenced objects into `.git` (removed by `git gc` after about two weeks; Git LFS copies need `git lfs prune`).
 - **Deletes are narrow, not zero.** `muster.py clean` only lists. `clean --apply`, which Claude can run on a single worktree after merging it, removes large unread run files, merged clean task worktrees (with their ignored files, such as build output or a local `.env`) and merged `muster/*` branches. Auto forbids global cleanup and branch deletion. It may remove only its own merged, clean non-slot worktrees after checking ignored files for loss. Reusing a slot worktree runs `git clean -fd` there. Rerunning a task dir deletes its previous `stream.jsonl`. Run folders, unmerged or dirty work, other branches and the main checkout are never removed.
 - **Network.** Workers send prompts and whatever they read to their model providers. Muster itself reads Codex quota with a GET to `chatgpt.com` using that account's token and runs `agy usage`. For Claude wrappers with `balanceKeyFile`, it sends a read-only GET with that key to `opencode.ai/inference/go/v1/usage` for `opencode-go` or `api.deepseek.com/user/balance` for `deepseek` (default). The first `muster:` or `/muster` of a session checks GitHub for a newer release.

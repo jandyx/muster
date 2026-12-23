@@ -6513,3 +6513,128 @@ class AutoMode(unittest.TestCase):
                         p.stdout.close()
                     if p.stderr:
                         p.stderr.close()
+
+
+class WatchdogRun(unittest.TestCase):
+    def launch(self, root, events=(), watchdog=None, tail="", check=None):
+        task = make_task(root)
+        stream = "\n".join(json.dumps(event) for event in events)
+        worker = fake_cli(root, "watchdog-worker", "cat >/dev/null\nprintf partial > partial.json\n"
+                          "cat <<'WATCHDOG_EVENTS'\n" + stream + "\nWATCHDOG_EVENTS\n" + tail)
+        spec = {"type": "claude", "command": worker}
+        if watchdog is not None:
+            spec["watchdog"] = watchdog
+        cfg = {"runsDir": root, "workers": {"w": spec}}
+        with unittest.mock.patch.object(M, "WATCHDOG_POLL_S", 0.05):
+            rc = M.run(cfg, "w", str(task), root, check=check)
+        return rc, task
+
+    def call(self, ident, result="no matches", name="Bash", command="search fixture", error=False):
+        return [{"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": ident, "name": name, "input": {"command": command}}]}},
+                {"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": ident, "content": result, "is_error": error}]}}]
+
+    def assert_watchdog_failure(self, rc, task):
+        self.assertNotEqual(rc, 0)
+        self.assertTrue((task / "status").read_text().startswith("failed: watchdog"))
+        self.assertEqual(M.read_meta(str(task))["failure"], "task")
+
+    def test_incremental_scan_waits_for_complete_lines_and_handles_empty_results(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d, "stream.jsonl")
+            watch = M.ToolWatch({"maxRepeatedCommands": 2})
+            events = self.call("a", result="") + self.call("b", result="")
+            data = "\n".join(map(json.dumps, events))
+            path.write_text("malformed\n" + data[:-3])
+            self.assertIsNone(watch.scan(path))
+            self.assertIsNone(watch.scan(path))
+            with path.open("a") as stream:
+                stream.write(data[-3:] + "\n")
+            self.assertIn("maxRepeatedCommands", watch.scan(path))
+
+    def test_tool_limits_require_claude_but_timeout_does_not(self):
+        worker = {"type": "codex", "command": sys.executable, "watchdog": {"timeoutSeconds": 1}}
+        self.assertIsNone(M.watchdog_error(worker))
+        worker["watchdog"]["maxToolCalls"] = 2
+        self.assertIn("claude", M.watchdog_error(worker))
+
+    def test_timeout_stops_worker_before_it_finishes(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, task = self.launch(d, watchdog={"timeoutSeconds": 1},
+                                   tail="sleep 3\ntouch completed\n")
+            self.assert_watchdog_failure(rc, task)
+            self.assertFalse(pathlib.Path(d, "completed").exists())
+            self.assertEqual(pathlib.Path(d, "partial.json").read_text(), "partial")
+
+    def test_tool_call_budget_fails_only_after_the_limit(self):
+        for count, failed in ((2, False), (3, True)):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as d:
+                events = sum((self.call(str(i), name="Read") for i in range(count)), [])
+                rc, task = self.launch(d, events, {"maxToolCalls": 2})
+                if failed:
+                    self.assert_watchdog_failure(rc, task)
+                else:
+                    self.assertEqual(rc, 0)
+
+    def test_repeated_commands_fail_at_the_limit_including_error_results(self):
+        for error in (False, True):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as d:
+                events = sum((self.call(str(i), error=error) for i in range(3)), [])
+                rc, task = self.launch(d, events, {"maxRepeatedCommands": 3})
+                self.assert_watchdog_failure(rc, task)
+                self.assertIn('"tool_use"', (task / "stream.jsonl").read_text())
+
+    def test_repeated_commands_stop_a_worker_that_is_still_running(self):
+        with tempfile.TemporaryDirectory() as d:
+            events = self.call("one") + self.call("two")
+            rc, task = self.launch(d, events, {"maxRepeatedCommands": 2},
+                                   tail="sleep 3\ntouch completed\n")
+            self.assert_watchdog_failure(rc, task)
+            self.assertFalse(pathlib.Path(d, "completed").exists())
+
+    def test_repeated_commands_with_changed_results_are_allowed(self):
+        with tempfile.TemporaryDirectory() as d:
+            events = sum((self.call(str(i), result=str(i)) for i in range(4)), [])
+            rc, task = self.launch(d, events, {"maxRepeatedCommands": 2})
+            self.assertEqual((rc, (task / "status").read_text().strip()), (0, "done"))
+
+    def test_another_tool_breaks_the_repeated_command_sequence(self):
+        with tempfile.TemporaryDirectory() as d:
+            events = self.call("one") + self.call("two", name="Read") + self.call("three")
+            rc, task = self.launch(d, events, {"maxRepeatedCommands": 2})
+            self.assertEqual((rc, (task / "status").read_text().strip()), (0, "done"))
+
+    def test_duplicate_stream_events_do_not_spend_the_tool_budget_twice(self):
+        with tempfile.TemporaryDirectory() as d:
+            events = self.call("one") * 3
+            rc, task = self.launch(d, events, {"maxToolCalls": 1, "maxRepeatedCommands": 2})
+            self.assertEqual((rc, (task / "status").read_text().strip()), (0, "done"))
+
+    def test_unconfigured_watchdog_allows_repeated_commands(self):
+        with tempfile.TemporaryDirectory() as d:
+            events = sum((self.call(str(i)) for i in range(8)), [])
+            rc, task = self.launch(d, events)
+            self.assertEqual((rc, (task / "status").read_text().strip()), (0, "done"))
+
+    def test_watchdog_failure_skips_the_done_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, task = self.launch(d, self.call("one") + self.call("two"),
+                                   {"maxRepeatedCommands": 2}, check="touch check-ran")
+            self.assert_watchdog_failure(rc, task)
+            self.assertFalse(pathlib.Path(d, "check-ran").exists())
+            self.assertTrue(M.read_meta(str(task))["check"].startswith("skipped:"))
+
+    def test_doctor_accepts_positive_watchdog_limits(self):
+        cfg = {"workers": {"w": {"type": "claude", "command": sys.executable,
+               "watchdog": {"timeoutSeconds": 10, "maxToolCalls": 60, "maxRepeatedCommands": 5}}}}
+        self.assertEqual(M.doctor(cfg), [])
+
+    def test_doctor_rejects_invalid_watchdog_limits(self):
+        invalid = [None, [], {"unknownLimit": 1}]
+        invalid.extend({key: value} for key in ("timeoutSeconds", "maxToolCalls", "maxRepeatedCommands")
+                       for value in (0, -1, True, 1.5, "5"))
+        for watchdog in invalid:
+            with self.subTest(watchdog=watchdog):
+                cfg = {"workers": {"w": {"type": "claude", "command": sys.executable, "watchdog": watchdog}}}
+                self.assertTrue(any("watchdog" in problem for problem in M.doctor(cfg)))

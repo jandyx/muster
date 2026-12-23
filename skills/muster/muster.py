@@ -1799,7 +1799,7 @@ def detect():
 
 
 KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "minQuota", "workers", "routing", "only", "caps", "tiers", "preamble"},
-        "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile", "balanceProvider", "contextWindow"},
+        "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile", "balanceProvider", "contextWindow", "watchdog"},
         "route": {"match", "workers", "preamble", "tiers"}}
 
 
@@ -1858,6 +1858,8 @@ def doctor(cfg):
             del workers[name]
             continue
         unknown(f"workers.{name}.", w, "worker")
+        if error := watchdog_error(w):
+            probs.append(f"workers.{name}.watchdog: {error}")
         if "args" in w and not (isinstance(w["args"], list) and strings(w["args"])):
             probs.append(f"workers.{name}.args: expected a list of strings")
         if w.get("billing") not in (None, "metered", "subscription"):
@@ -4891,21 +4893,120 @@ def _reap(child, timeout):
         time.sleep(0.05)
 
 
+WATCHDOG_POLL_S = 5
+
+
+def watchdog_error(worker):
+    limits = worker.get("watchdog", {})
+    if not isinstance(limits, dict):
+        return "expected an object"
+    for key, value in limits.items():
+        if key not in ("timeoutSeconds", "maxToolCalls", "maxRepeatedCommands"):
+            return f"unknown key {key!r}"
+        if key != "timeoutSeconds" and worker.get("type") != "claude":
+            return f"{key} requires a claude worker"
+        if type(value) is not int or value < 1:
+            return f"{key}: expected a positive integer"
+
+
+class ToolWatch:
+    """Count distinct calls and compare completed Bash attempts without recording their contents."""
+    def __init__(self, limits):
+        self.max_calls = limits.get("maxToolCalls")
+        self.max_repeats = limits.get("maxRepeatedCommands")
+        self.cursor = {}
+        self.seen = set()
+        self.pending = None
+        self.previous = None
+        self.repeats = 0
+
+    def scan(self, path, *, final=False):
+        for line in _read_new_lines(path, self.cursor, final=final):
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            message = event.get("message") if isinstance(event, dict) else None
+            blocks = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                if event.get("type") == "assistant" and block.get("type") == "tool_use":
+                    call = block.get("id")
+                    if not isinstance(call, str) or not call or call in self.seen:
+                        continue
+                    self.seen.add(call)
+                    if self.max_calls and len(self.seen) > self.max_calls:
+                        return f"maxToolCalls exceeded ({self.max_calls})"
+                    if not self.max_repeats:
+                        continue
+                    data = block.get("input")
+                    cmd = data.get("command") if isinstance(data, dict) else None
+                    # A parallel call is not a retry of a completed command.
+                    bash = block.get("name") == "Bash" and isinstance(cmd, str) and cmd.strip()
+                    if self.pending or not bash:
+                        self.previous = None
+                    self.pending = (call, cmd) if bash else None
+                elif (event.get("type") == "user" and block.get("type") == "tool_result"
+                      and self.pending and block.get("tool_use_id") == self.pending[0]):
+                    result = json.dumps(block.get("content"), sort_keys=True)
+                    signature = (self.pending[1], bool(block.get("is_error")), hashlib.sha256(result.encode()).digest())
+                    self.pending = None
+                    self.repeats = self.repeats + 1 if signature == self.previous else 1
+                    self.previous = signature
+                    if self.max_repeats and self.repeats >= self.max_repeats:
+                        return f"maxRepeatedCommands reached ({self.max_repeats} identical Bash calls and results)"
+
+
+def wait_worker(child, task, limits):
+    if not limits:
+        return child.wait()
+    start = time.monotonic()
+    timeout = limits.get("timeoutSeconds")
+    tools = ToolWatch(limits) if "maxToolCalls" in limits or "maxRepeatedCommands" in limits else None
+    while True:
+        remaining = timeout - (time.monotonic() - start) if timeout else WATCHDOG_POLL_S
+        try:
+            child.wait(timeout=min(WATCHDOG_POLL_S, max(0, remaining)))
+        except subprocess.TimeoutExpired:
+            pass
+        done = child.returncode is not None
+        if timeout and not done and time.monotonic() - start >= timeout:
+            reason = f"timeoutSeconds reached ({timeout}s)"
+        elif tools:
+            reason = tools.scan(os.path.join(task, "stream.jsonl"), final=done)
+        else:
+            reason = None
+        if reason:
+            if not done:
+                stop_tree(child)
+            append_meta(task, watchdog=reason)
+            return 124
+        if done:
+            return child.returncode
+
+
+def stop_tree(child):
+    # Stop the whole tree the worker or check started (a test runner, a `sleep &`), not just the shell on top.
+    tree = [child.pid] + descendants(child.pid)
+    for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        for pid in tree:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        if _reap(child, wait):
+            break
+
+
 def on_stop(task, cfg=None):
     """If the runner is told to stop, queued or running, stop the worker and still record a final status:
     `canceled: …` when `muster.py cancel` asked for it, `failed: interrupted` otherwise."""
     def stop(signum, _frame):
         if _child is not None:
-            # Stop the whole tree the worker or check started (a test runner, a `sleep &`), not just the shell on top.
-            tree = [_child.pid] + descendants(_child.pid)
-            for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
-                for pid in tree:
-                    try:
-                        os.kill(pid, sig)
-                    except OSError:
-                        pass
-                if _reap(_child, wait):
-                    break
+            stop_tree(_child)
         reason = read_meta(task).get("canceled")
         if reason is None:
             append_meta(task, failure="interrupted")
@@ -4980,7 +5081,7 @@ def supervise(task, cmd, *, ctx_watch=None, deadline_at=None, deadline_hit=None,
         t_dl.start()
         threads.append(t_dl)
     try:
-        return _child.wait()
+        return wait_worker(_child, task, ctx_watch[1].get("watchdog") if ctx_watch else None)
     finally:
         stop.set()
         for th in threads:
@@ -5404,6 +5505,8 @@ def run(cfg, names, task, cwd, after=(), priority=0, check=None, retry_of=None, 
     for name in names:
         if name not in cfg["workers"]:
             sys.exit(f"muster: unknown worker {name!r} (known: {', '.join(cfg['workers'])})")
+        if error := watchdog_error(cfg["workers"][name]):
+            sys.exit(f"muster: workers.{name}.watchdog: {error}")
         kind = cfg["workers"][name].get("type")
         if kind not in TYPES:
             sys.exit(f"muster: worker {name!r} has unknown type {kind!r} ({', '.join(TYPES)})")
@@ -5802,6 +5905,12 @@ def _run_detached(cfg, names, task, cwd, runs, prompt, after, priority, check, r
     if rc != 0 and check:
         append_meta(task, check="skipped: the worker failed")
         log_event(task, "check", cfg=cfg, result="skipped", exit=None, minutes=0.0)
+    if rc == 124 and (limit := read_meta(task).get("watchdog")):
+        reason = f"watchdog: {limit}"
+        log_path = os.path.join(task, "stream.jsonl" if kind in STREAM_TYPES else "log.txt")
+        append_meta(task, last_error=reason, log_path=os.path.abspath(log_path), failure="task")
+        finish(task, rc, f"failed: {reason}", cfg=cfg)
+        return rc
     if stopped:
         reason = f"worker reported {stopped}"
         if check:
