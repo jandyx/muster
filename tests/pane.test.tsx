@@ -25,7 +25,7 @@ const files: Record<string, string> = {
   [`${R}/20261105-1130-x/B/status`]: 'running\n',
   [`${R}/20261105-1130-x/B/meta`]: 'worker=deepseek\ntype=claude\ncwd=/x\nsession=S1\nstarted=2026-11-05 11:30:00\n',
 }
-const dir = (name: string) => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })
+const dir = (name: string) => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })
 const PANE = {
   plugin: 'muster', component: 'Pane', requestId: 'muster',
   props: { title: 'Muster', isFocused: false, bodyColumns: 50, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} },
@@ -39,13 +39,13 @@ test('the pane shows each task of the newest run', { timeoutMs: 30_000 }, async 
   on('fs.list', (_, e: any) => ({
     value: e.path === R ? [dir('20261101-0900-old'), dir('20261104-0800-foreign'), dir('20261105-1130-x')] : e.path.endsWith('-x') ? [dir('A'), dir('B'), dir('G'), dir('L'), dir('P'), dir('notes')] : e.path.endsWith('-old') ? [dir('Z')] : e.path.endsWith('-foreign') ? [dir('F')] : [],
   }))
-  on('fs.read', (_, e: any) => (e.path in files ? { value: files[e.path] } : { deny: 'ENOENT' }))
+  on('fs.read', (_, e: any) => (e.path in files ? { value: files[e.path]! } : { deny: 'ENOENT' }))
   on('clock.every', () => ({ value: undefined }))
   on('clock.now', () => ({ value: new Date('2026-11-05T11:32:00').getTime() }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   on('session.id', () => ({ value: 'S1' }))
-  on('process.run', (_, e: any) => ({ value: { exitCode: e.argv?.[2] === '4242' ? 1 : 0, stdout: '', stderr: '' } }))
+  on('process.run', (_, e: any) => ({ value: processReport('', e.argv[2] === '4242' ? 1 : 0) }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -105,13 +105,13 @@ test('the band above the prompt colors each running run', async ($, on) => {
   on('env.get', (_, e: any) => ({ value: e.name === 'HOME' ? '/h' : 'S1' }))
   on('fs.exists', () => ({ value: true }))
   on('fs.list', (_, e: any) => ({ value: e.path === R ? [dir('20261105-1130-x')] : e.path.endsWith('-x') ? [dir('A'), dir('B'), dir('G'), dir('L')] : [] }))
-  on('fs.read', (_, e: any) => (e.path in files ? { value: files[e.path] } : { deny: 'ENOENT' }))
+  on('fs.read', (_, e: any) => (e.path in files ? { value: files[e.path]! } : { deny: 'ENOENT' }))
   on('clock.every', () => ({ value: undefined }))
   on('clock.now', () => ({ value: new Date('2026-11-05T11:32:00').getTime() }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   on('session.id', () => ({ value: 'S1' }))
-  on('process.run', (_, e: any) => ({ value: { exitCode: e.argv?.[2] === '4242' ? 1 : 0, stdout: '', stderr: '' } }))
+  on('process.run', (_, e: any) => ({ value: processReport('', e.argv[2] === '4242' ? 1 : 0) }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.render', ($, e) => {
     const { Text } = $.ui.resolve(e)
@@ -150,11 +150,11 @@ test('a muster prompt opens the pane; other prompts do not', async ($, on) => {
   await clock.settle()
   expect(registered).toContain('muster-stats')
 
-  await $.prompt.submit({ text: 'fix the login bug' })
+  await $.prompt.submit({ text: 'fix the login bug', wait: false, origin: { kind: 'composer' } })
   await $.prompt.submit({ text: '/muster-stats', wait: false, origin: { kind: 'composer' } })
   expect(opened).toEqual([])
-  await $.prompt.submit({ text: '/muster profile the slowest tests' })
-  await $.prompt.submit({ text: 'muster: audit the serial group' })
+  await $.prompt.submit({ text: '/muster profile the slowest tests', wait: false, origin: { kind: 'composer' } })
+  await $.prompt.submit({ text: 'muster: audit the serial group', wait: false, origin: { kind: 'composer' } })
   expect(opened).toEqual(['muster', 'muster'])
 })
 
@@ -1746,22 +1746,22 @@ test('the first /muster of a session toasts once when a newer release tag is out
   on('process.run', (_: any, e: any) => {
     expect(e.argv.slice(0, 2)).toEqual(['git', 'ls-remote'])
     runs++
-    return { value: { stdout: 'a\trefs/tags/v0.9.0\nb\trefs/tags/v0.10.2\nc\trefs/tags/v0.10.10\nd\trefs/tags/v1.0.0-rc\n', stderr: '', exitCode: 0 } }
+    return { value: processReport('a\trefs/tags/v0.9.0\nb\trefs/tags/v0.10.2\nc\trefs/tags/v0.10.10\nd\trefs/tags/v1.0.0-rc\n') }
   })
   on('ui.toast', (_: any, e: any) => {
     toasts.push(JSON.stringify(e))
     return { value: undefined }
   })
-  const settle = () => new Promise(r => setTimeout(r, 20))
-  await $.prompt.submit({ text: 'fix the retry logic', origin: { kind: 'composer' } } as any)
-  await settle()
+  const clock = mock.clock(on)
+  await $.prompt.submit({ text: 'fix the retry logic', wait: false, origin: { kind: 'composer' } })
+  await clock.settle()
   expect(runs).toBe(0)
-  await $.prompt.submit({ text: '/muster fix it', origin: { kind: 'composer' } } as any)
-  await settle()
+  await $.prompt.submit({ text: '/muster fix it', wait: false, origin: { kind: 'composer' } })
+  await clock.settle()
   expect(toasts).toHaveLength(1)
   expect(toasts[0]).toContain('muster 0.10.10 is out (you have 0.10.2)')
-  await $.prompt.submit({ text: 'muster: and the docs', origin: { kind: 'composer' } } as any)
-  await settle()
+  await $.prompt.submit({ text: 'muster: and the docs', wait: false, origin: { kind: 'composer' } })
+  await clock.settle()
   expect(runs).toBe(1)
   expect(toasts).toHaveLength(1)
 })

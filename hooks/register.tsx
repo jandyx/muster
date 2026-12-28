@@ -221,7 +221,7 @@ const attemptOf = (id: string) => {
   return { work: m ? m[1]! : id, round: m ? Number(m[2]) : 1 }
 }
 const lineage = (runs: Run[]) => {
-  const byKey = new Map(runs.flatMap(r => r.tasks.map(t => [`${r.name}/${t.id}`, t] as const)))
+  const byKey = new Map<string, Task>(runs.flatMap(r => r.tasks.map(t => [`${r.name}/${t.id}`, t] as const)))
   const runOf = new Map(runs.flatMap(r => r.tasks.map(t => [t, r.name] as const)))
   // `seen` stops at a link that loops back, which hand-edited meta could hold.
   const trace = (t: Task, seen: Set<Task>): { work: string; round: number } => {
