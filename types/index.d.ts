@@ -88,6 +88,8 @@ export type AutoState = {
 }
 export type AutoDecision = {
   kind: 'decision'
+  decision_id?: string
+  by?: 'agent' | 'user'
   goal_id: string
   at: string
   task?: string
@@ -96,12 +98,20 @@ export type AutoDecision = {
   why: string
   alternatives?: string
   risk?: string
+  outcome?: {
+    at: string
+    action: string
+    result: string
+    status?: 'succeeded' | 'failed' | 'unverified'
+    evidence?: string
+  }
 }
 export type AutoGoal = {
   state: AutoState
   path: string
   title: string
   decisions: (AutoDecision | null)[]
+  decisionNotes: string[]
   summary: string
 }
 // One worktree a session's tasks ran in, from `muster.py worktrees <session>`. `removed`: the folder is gone.

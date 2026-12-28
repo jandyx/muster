@@ -70,10 +70,9 @@ One explicitly activated mode, scoped to one goal in a Claude Code session, in w
 - `auto start` removes `<runsDir>/.off-<session>` (auto implies muster is on) and writes the goal files (below).
 - Scope is the Claude Code session id. Compaction and `claude --resume` keep an active goal (state on disk);
   a new session, `--fork-session` or `/clear` does not inherit it. `classic.SessionStart` on compaction
-  injects the Auto reminder when either this session has tasks or its `state.json` is active, and always when
-  the state is active: it names the goal id, the absolute `goal.md` path, `muster.py auto status <session>`,
-  and asks Claude to re-read them and continue the Auto rules. When the session has a terminal auto state, the
-  same hook states that the old auto instructions no longer apply.
+  and resume reminds Claude of the matching active goal ID, the absolute `goal.md` path and
+  `muster.py auto status <session> --json`. Reconcile pending outcomes against evidence without repeating
+  work. An ended or revoked goal conveys no authority.
 - Revocation: whenever auto stops for any reason (`off`, `session.stop`, abort, limit, end), the model must be
   told old authority is void. `/muster-auto off` returns it as `CommandRunResult.context`; limit refusals carry
   it in the refusal line (below); on `session.stop` / `turn.complete` with `reason: 'aborted'` the hook records
@@ -91,7 +90,7 @@ principle 4); writes are hardened (below), not moved to SQLite.
 |---|---|---|
 | `goal.md` | Claude, installed atomically by `auto start --goal-file` | Goal card: Objective; numbered Acceptance items (runnable commands preferred, each verifiable from evidence); Scope (repos, dirs, files, base branch); Forbidden; Limits (deadline, max tasks, optional token budget); Assumptions; the original user request quoted verbatim |
 | `state.json` | `muster.py auto` / `muster.py run` only | Machine state, pane reads |
-| `decisions.jsonl` | `muster.py auto decide` only (atomic append) | Key decisions, one JSON object per line |
+| `decisions.jsonl` | `muster.py auto decide` and `auto outcome` (atomic append) | Decisions and outcomes, one JSON object per line |
 | `summary.md` | Claude, installed atomically by `auto end --summary-file` | Closing summary (reason, per-item evidence, cost, tokens, what is left) |
 
 `state.json` fields:
@@ -137,6 +136,13 @@ principle 4); writes are hardened (below), not moved to SQLite.
   "<run>/<task>","question":"…","choice":"…","why":"…","alternatives":"…","risk":"…"}`; `task` may be empty
   for goal-level decisions. Only decisions that would have gone to `decision.md`, or that change goal, scope,
   retry/escalation, approach or stop state, are logged; mechanical retries stay in task `meta` and events.
+  New entries carry a `decision_id`. Attributed decisions use `by` set to `agent` or `user` and require the current
+  goal ID, question and choice. Older records without an actor stay unattributed.
+  A later `{"kind":"outcome","goal_id":"...","decision_id":"...","at":"...","action":"...","result":"..."}`
+  links the observed action and result to the choice. The optional `status` field is `succeeded`, `failed` or
+  `unverified`. Success and failure require nonblank `evidence`. Only valid decisions count toward totals.
+  Parse newline-terminated entries in order. A torn tail is isolated on the next append. Invalid or duplicate
+  outcomes and outcomes without a prior matching choice cannot satisfy a pending decision.
   A malformed line is shown as corrupt, never silently dropped with the rest of the history.
 - **Write rules** (all under the existing `<runsDir>/.lock`, same `fcntl.flock` pattern as worker
   selection): `state.json` and `summary.md` are written to a temp file, fsynced and `os.replace`d;
@@ -160,18 +166,21 @@ principle 4); writes are hardened (below), not moved to SQLite.
   deadline, a non-empty goal file and a non-negative accepted-total; initializes `acceptance_done` to 0 and
   `cycle_at` to 0; archives the previous goal if any; writes `goal.md` and `state.json` (`status: active`);
   removes `.off-<session>`; inserts/updates the ledger row (below). Refuses while another goal is active.
-- `auto cycle <session> progress|verified_wait|no_progress [--blocker <key>] [--acceptance K]` updates
+- `auto cycle <session> progress|verified_wait|no_progress [--goal-id ID] [--blocker <key>] [--acceptance K]` updates
   `last_cycle_kind`, `cycle_at` (epoch now, every call), `blocker_key`, `blocker_streak`, `no_progress`:
   `progress` resets `no_progress` and clears a matching blocker streak; a new `blocker_key` resets the streak
   but never resets `no_progress`; `verified_wait` touches neither; `--acceptance K` sets `acceptance_done`
   (0 ≤ K ≤ `acceptance_total`, refused otherwise). The skill calls it once per loop cycle so the three-strike
   rules and acceptance progress survive compaction.
-- `auto decide <session> [--task T] --question … --choice … --why … --alternatives … [--risk …]` atomic
-  append to `decisions.jsonl`. Optional fields may be omitted; `why` is required.
+- `auto decide <session> [--goal-id ID] [--by agent|user] [--task T] --question … --choice … --why … --alternatives … [--risk …]` atomic
+  append to `decisions.jsonl`. Requires `why` and, for attributed choices, `goal-id`, `question` and `choice`. Prints the decision ID.
+- `auto outcome <session> <decision-id> [--goal-id ID] --action ... --result ... [--status ...] [--evidence ...]` appends one outcome for a decision of the active goal.
+  `auto status <session> --json` lists attributed decision IDs without outcomes in `pending_decisions`.
 - `auto status <session> [--json]` prints state, remaining time, remaining new tasks, attempts used, tokens
   used (and remaining budget if set). Read-only; computes live values without writing state.
-- `auto end <session> complete|blocked|stopped --reason "<one line>" [--summary-file <path>]` refuses limit
-  statuses and refuses overwriting a `*_limited` state; `auto end complete` also refuses while
+- `auto end <session> complete|blocked|stopped [--goal-id ID] --reason "<one line>" [--summary-file <path>]` refuses limit
+  statuses and refuses overwriting a `*_limited` state. Completion also requires a readable log and an outcome
+  for each attributed decision. Stops, blocks and expiry remain available. `auto end complete` refuses while
   `acceptance_total > 0` and `acceptance_done < acceptance_total` (update via `auto cycle --acceptance` only
   after verifying, or end `blocked`); writes `summary.md`, `ended`, `ended_at`, `end_reason`; cancels every
   queued or running task of this goal (existing `muster.py cancel`, confirming they left `running`/`queued`);
@@ -266,8 +275,8 @@ The skill's Auto section overrides these interactive rules while a goal is activ
 | `decision.md` for choices only the user can settle | Only items needing user authorization go to `decision.md`; engineering choices go to `auto decide`. A blocker before any task exists is a goal-level `blocked_reason`, not a fake task |
 | Learn from misses edits routing preamble | Defer until the user returns; include the proposal in the summary |
 
-Hard gates (stop as `blocked`, log a decision, write `decision.md` when a task dir exists, and never work
-around them indirectly — Codex's rejection rule):
+Hard gates require a logged stop as `blocked`. Write `decision.md` only when a task needs user authorization.
+Never bypass these gates indirectly.
 
 - push, force-push, open or edit a pull request, deploy, publish, change remote resources;
 - delete unmerged or dirty work, run folders, branches, or anything `clean` lists as manual; no global
@@ -285,19 +294,19 @@ around them indirectly — Codex's rejection rule):
 
 - `classic.Stop` keeps its `stop_hook_active` guard and downstream `preventContinuation` respect. While the
   session's goal is active it lets the turn end when any wait source exists: any `background_tasks` entry
-  (`shell`, `subagent`, `workflow`, `monitor`), `session_crons`, or an active queued/running task of this
-  session; otherwise it blocks once (joined with the existing waiting-tasks reminder) telling Claude to
+  (`shell`, `subagent`, `workflow`, `monitor`), `session_crons`, or a queued/running task of this
+  session and goal. Otherwise it blocks once (joined with the existing waiting-tasks reminder) telling Claude to
   continue the Auto loop or to end the goal first. It re-reads `state.json` from disk, not the cached atom.
 - On the main loop's `turn.complete` with `reason: 'answer'` (the model chose to finish a turn), when the
-  goal is still active, it is not a limit end, no background task or task of the session is in flight, and no
+  goal is still active, it is not a limit end, no background task or task of this goal is in flight, and no
   other wake source is pending, the pane submits one wake-up prompt through `$.prompt.submit` asynchronously
   (handling `{drop}` and errors). It first re-reads `state.json` and re-checks the goal id; the prompt names
-  the goal, `auto status`, and asks to continue or end with a reason. Dedup by goal id and cycle/progress
+  the goal, `auto status <session> --json`, and asks to continue or end with a reason. Dedup by goal id and cycle/progress
   generation: at most one pending wake-up per goal, and at most two consecutive wake-ups with no new accepted
   work or new task started. No wake-up on `aborted`, `refusal`, `error`, subagent completion, or when a
   background task exists. No wall-clock timer drives continuation.
 - `session.stop` (the user pressed Stop) or `turn.complete` with `reason: 'aborted'` immediately revokes:
-  call `auto end stopped --reason "interrupted by user"` (which cancels that goal's workers) and inject the
+  call `auto end <session> stopped --goal-id <id> --reason "interrupted by user"` (which cancels that goal's workers) and inject the
   revocation context. Old reminders (stall, finished task, Stop) check the goal state and do not tell Claude
   to rerun work of an ended goal.
 - If the user sends a message mid-run, answer or apply it and resume the Auto loop unless the user changes
@@ -368,16 +377,19 @@ what Claude may decide inside the goal's scope, not what it may do outside it.
     subscription).
   - `no-progress` / `blocker`: dim at 0, normal at 1, `warning` at 2 (one away from blocked); `cycle:` dim;
     `decisions` label dim, count normal.
-  - `∞ Auto decisions · N` fold header bold with `∞` in `claude`; entry time and run/task dim, `choice`
-    normal, `why` dim. The ended `Summary:` uses the final status color (`success`, `error`, `warning`,
+  - `∞ Auto decisions · N` fold header bold with `∞` in `claude`; time, actor and choice bold, reason dim.
+    Outcome marks use the theme status colors. The ended `Result:` uses the final status color (`success`, `error`, `warning`,
     `subtle`).
 - **Auto decisions**: a foldable section below To decide (user items first): `▾ ∞ Auto decisions · N`, fold key
-  `auto/decisions`, included in Expand all / Collapse all; each entry shows time, run/task, choice and one-line
-  why; the ended summary (`summary.md`) is shown beneath. Reads `state.json`, `goal.md`, `decisions.jsonl` and
-  `summary.md` from the existing poll; the pane renders even when there are no runs or agents yet (early-return
-  condition includes no active/ended auto state).
+  `auto/decisions`, included in Expand all / Collapse all; each entry previews time, actor, choice and reason.
+  Show actor and outcome totals. Show the first five choices in priority order (failed, pending, unverified,
+  succeeded with risk, then other successes), with a fold for the rest. Keep expanded rows bound to the choice
+  when priorities change. Expanded details include evidence and task references scoped to session and goal.
+  The closing result is limited to two lines. Keep summary notes folded beside logged choices. Without valid
+  choices, preview two notes without counting or attributing them. Show answered inbox items under Decided
+  even when To decide is empty. Replies to Auto tasks or during Auto record the answer only.
 - **Also**: `/muster-panel` text rows include auto status so a pane-less surface still shows it; new pane atom
-  `auto` (`shape: 'auto-1'`) in `types/index.d.ts`; `Task` gains `goalId` (from `meta`'s `goal_id`) so the
+  `auto` (`shape: 'auto-3'`) in `types/index.d.ts`; `Task` gains `goalId` (from `meta`'s `goal_id`) so the
   `runs` atom shape bumps `runs-19` → `runs-20`; `foldsAtom` gains a key only (no shape change).
   README's "last 30 runs" note is corrected to match the actual unlimited session run listing.
 - Because the main pane gains rows, `assets/screenshot.html` is updated and `assets/screenshot.png` re-rendered
@@ -482,7 +494,7 @@ a decision; a `Resting` zero-token claim this harness cannot make.
   wake-up; Stop hook sources and state re-read; compaction reminder; state/decisions/summary reads; band
   prefix; pane header, decisions fold, empty-state fix, session-change clearing, `/muster-panel` text rows;
   `loadRuns()` dot-dir filter.
-- `types/index.d.ts`: auto state/decision types, new `auto` atom shape `auto-1`, `Task.goalId` with the
+- `types/index.d.ts`: auto state/decision types, new `auto` atom shape `auto-3`, `Task.goalId` with the
   `runs-19` → `runs-20` shape bump. Host-generated `.claude-plugin/types/claude-code/index.d.ts` is not
   edited.
 - `README.md`, `docs/design.md`, `docs/how-it-works.md`, `docs/safety.md`, `docs/stats.md`, `docs/README.md`,

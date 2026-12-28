@@ -3847,6 +3847,9 @@ class Ledger(unittest.TestCase):
             gid, = self.goal_rows(ledger)
             self.assertEqual(self.goal_rows(ledger)[gid], ("active", None, 1, {}))
             self.assertEqual(M.auto_decide(cfg, "s", why="Private decision"), 0)
+            decision, = M.read_auto_decisions(str(runs), "s")
+            self.assertEqual(M.auto_outcome(cfg, "s", decision["decision_id"], action="Private action",
+                                            result="Private result"), 0)
             with (runs / ".auto-s" / "decisions.jsonl").open("a") as f:
                 f.write("broken\n" + json.dumps({"kind": "summary", "goal_id": gid}) + "\n")
                 f.write(json.dumps({"kind": "decision", "goal_id": "other"}) + "\n")
@@ -5989,6 +5992,120 @@ class AutoMode(unittest.TestCase):
             self.assertEqual(st_res.returncode, 0, st_res.stderr)
             st_json = json.loads(st_res.stdout)
             self.assertEqual((st_json["decisions"], st_json["decisions_corrupt"]), (2, 1))
+            self.assertEqual(st_json["pending_decisions"], [])
+            self.assertNotIn("by", entries[0])
+
+    def test_auto_outcomes_link_once_to_an_active_goal_and_keep_status_private(self):
+        with tempfile.TemporaryDirectory() as d:
+            runs, cfg = self._base_cfg(d)
+            goal = self._make_goal(d)
+            start = self._env_cli(cfg, "auto", "start", "s", "--goal-file", str(goal))
+            gid = self._parse_goal_id(start.stdout)
+            decide = ("auto", "decide", "s", "--why", "Private reason", "--goal-id", gid)
+            for args in [("--by", "other"), ("--by", "agent", "--choice", "switch"),
+                         ("--by", "user", "--question", "switch?", "--choice", " ")]:
+                self.assertNotEqual(self._env_cli(cfg, *decide, *args).returncode, 0)
+            ids = []
+            for actor in ("agent", "user"):
+                r = self._env_cli(cfg, *decide, "--by", actor, "--question", "Private question",
+                                  "--choice", "Private choice")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                ids.append(re.search(r"^decision_id=(\S+)$", r.stdout, re.M).group(1))
+            self.assertNotEqual(*ids)
+            outcome = ("auto", "outcome", "s", ids[0], "--action", "Private action", "--result", "Private result")
+            for args in [outcome[:-2], (*outcome[:-1], "  "), (*outcome[:3], "unknown", *outcome[4:])]:
+                self.assertNotEqual(self._env_cli(cfg, *args).returncode, 0)
+            r = self._env_cli(cfg, *outcome)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotEqual(self._env_cli(cfg, *outcome).returncode, 0)
+            first, second, recorded = M.read_auto_decisions(str(runs), "s")
+            self.assertEqual((first["by"], second["by"]), ("agent", "user"))
+            self.assertEqual((recorded["kind"], recorded["decision_id"], recorded["goal_id"]),
+                             ("outcome", ids[0], gid))
+            self.assertEqual((recorded["action"], recorded["result"]), ("Private action", "Private result"))
+            status = self._env_cli(cfg, "auto", "status", "s", "--json")
+            self.assertNotIn("Private", status.stdout)
+            data = json.loads(status.stdout)
+            self.assertEqual((data["decisions"], data["pending_decisions"]), (2, [ids[1]]))
+            self.assertIn("pending decisions: 1", self._env_cli(cfg, "auto", "status", "s").stdout)
+            self.assertNotEqual(self._env_cli(cfg, "auto", "end", "s", "complete", "--reason", "done").returncode, 0)
+            self.assertEqual(self._env_cli(cfg, "auto", "end", "s", "blocked", "--reason", "blocked").returncode, 0)
+            late = (*outcome[:3], ids[1], *outcome[4:])
+            self.assertNotEqual(self._env_cli(cfg, *late).returncode, 0)
+            self.assertEqual(self._env_cli(cfg, "auto", "start", "s", "--goal-file", str(goal)).returncode, 0)
+            self.assertNotEqual(self._env_cli(cfg, *late).returncode, 0)
+            self.assertEqual(M.read_auto_decisions(str(runs), "s"), [])
+
+    def test_auto_writes_check_goal_and_decision_task_before_mutating(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            runs, cfg = self._base_cfg(d)
+            self.assertEqual(M.auto_start(cfg, "s", self._make_goal(d)), 0)
+            state = runs / ".auto-s" / "state.json"
+            original = state.read_bytes()
+            gid = json.loads(original)["id"]
+            choose = ["decide", "s", "--by", "agent", "--why", "stall", "--question", "retry?", "--choice", "switch"]
+            self.assertEqual(M._auto_cli(cfg, choose), 1)
+            task = self._make_task(runs, "a", "run")
+            for bad in ("../secret", "run/../a", "run", "/run/a", ".auto-s/a", "run\\a/a"):
+                self.assertEqual(M._auto_cli(cfg, choose + ["--goal-id", gid, "--task", bad]), 1)
+            (runs / "link").symlink_to(runs / "run")
+            self.assertEqual(M._auto_cli(cfg, choose + ["--goal-id", gid, "--task", "link/a"]), 1)
+            for session, goal in (("s", "other"), ("other", gid)):
+                (task / "meta").write_text(f"session={session}\ngoal_id={goal}\n")
+                self.assertEqual(M._auto_cli(cfg, choose + ["--goal-id", gid, "--task", "run/a"]), 1)
+            self.assertEqual(M.read_auto_decisions(str(runs), "s"), [])
+            (task / "meta").write_text(f"session=s\ngoal_id={gid}\n")
+            self.assertEqual(M._auto_cli(cfg, choose + ["--goal-id", gid, "--task", "run/a"]), 0)
+            entry, = M.read_auto_decisions(str(runs), "s")
+            outcome = ["outcome", "s", entry["decision_id"], "--action", "switch", "--result", "passed"]
+            (runs / ".off-s").touch()
+            for args in (choose, outcome, ["cycle", "s", "progress"], ["end", "s", "stopped", "--reason", "stop"]):
+                self.assertEqual(M._auto_cli(cfg, args + ["--goal-id", "old"]), 1)
+                self.assertEqual(state.read_bytes(), original)
+            (runs / ".off-s").unlink()
+            self.assertEqual(M._auto_cli(cfg, ["cycle", "s", "progress", "--goal-id", gid]), 0)
+            for extra in (["--status", "other"], ["--status", "failed"], ["--status", "succeeded", "--evidence", " "]):
+                self.assertEqual(M._auto_cli(cfg, outcome + extra), 1)
+            self.assertEqual(M._auto_cli(cfg, outcome + ["--goal-id", gid, "--status", "succeeded", "--evidence", "check.txt"]), 0)
+            record = M.read_auto_decisions(str(runs), "s")[-1]
+            self.assertEqual((record["status"], record["evidence"]), ("succeeded", "check.txt"))
+            self.assertEqual(M._auto_cli(cfg, ["end", "s", "complete", "--reason", "done", "--goal-id", gid]), 0)
+
+    def test_auto_invalid_outcomes_and_partial_tail_do_not_close_decisions(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            runs, cfg = self._base_cfg(d)
+            self.assertEqual(M.auto_start(cfg, "s", self._make_goal(d)), 0)
+            gid = M.load_auto_state(str(runs), "s")[0]["id"]
+            path = runs / ".auto-s" / "decisions.jsonl"
+            choice = dict(kind="decision", goal_id=gid, at="12:30", decision_id="one", by="agent",
+                          question="retry?", choice="switch", why="stall")
+            outcome = dict(kind="outcome", goal_id=gid, at="12:31", decision_id="one", action="switched", result="ok")
+            rows = [outcome, {**choice, "goal_id": "other"}, {**choice, "why": ""}, {**choice, "by": "other"},
+                    {**choice, "task": []}, choice, choice, {**outcome, "goal_id": "other"},
+                    {**outcome, "status": "failed"}, {**outcome, "result": " "}, {**outcome, "at": ""},
+                    {**outcome, "status": "invalid"}, outcome]
+            path.write_text("\n".join(map(json.dumps, rows)))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(M.auto_status(cfg, "s", as_json=True), 0)
+            data = json.loads(out.getvalue())
+            self.assertEqual((data["decisions"], data["decisions_corrupt"], data["pending_decisions"]),
+                             (1, len(rows) - 2, ["one"]))
+            self.assertEqual(M.auto_end(cfg, "s", "complete", reason="done"), 1)
+            self.assertEqual(M.auto_outcome(cfg, "s", "one", action="checked", result="unknown", status="unverified"), 0)
+            records = M.read_auto_decisions(str(runs), "s")
+            self.assertEqual([e["kind"] for e in records if e["kind"] != "corrupt"], ["decision", "outcome"])
+            self.assertEqual(records[-1]["status"], "unverified")
+            self.assertEqual(M.auto_end(cfg, "s", "complete", reason="done"), 0)
+            self.assertEqual(Ledger.goal_rows(cfg["ledger"])[gid][3]["decisions"], 1)
+
+    def test_auto_unreadable_log_refuses_writes_but_can_stop(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            runs, cfg = self._base_cfg(d)
+            self.assertEqual(M.auto_start(cfg, "s", self._make_goal(d)), 0)
+            (runs / ".auto-s" / "decisions.jsonl").mkdir()
+            self.assertEqual(M.auto_decide(cfg, "s", why="test"), 1)
+            self.assertEqual(M.auto_end(cfg, "s", "complete", reason="done"), 1)
+            self.assertEqual(M.auto_end(cfg, "s", "stopped", reason="stop"), 0)
 
     def test_auto_end_guards_summary_and_goal_scoped_cancel(self):
         with tempfile.TemporaryDirectory() as d:

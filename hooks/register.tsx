@@ -9,7 +9,7 @@ const POLL_MS = 5000
 
 // Change a tag when its value's fields change, so a reload declines old values.
 const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-21' })
-const autoAtom = atom({ plugin: 'muster', key: 'auto' } as const, null, { shape: 'auto-1' })
+const autoAtom = atom({ plugin: 'muster', key: 'auto' } as const, null, { shape: 'auto-3' })
 const STATS_TABLES = ['Repos', 'Workers', 'Models'] as const
 const statsAtom = atom({ plugin: 'muster', key: 'stats' } as const, null, { shape: 'stats-5' })
 // The session's own subagents (`$.agent.list()`), refreshed every poll. They are not Muster runs: no worker,
@@ -130,17 +130,82 @@ const parseAutoState = (text: string, session: string): AutoState | null => {
   }
 }
 
-const parseAutoDecisions = (text: string, id: string) =>
-  text.split('\n').slice(0, -1).map((line): AutoDecision | null => {
+const nonblank = (value: unknown) => typeof value === 'string' && value.trim() !== ''
+const parseAutoDecisions = (text: string, id: string) => {
+  const decisions: (AutoDecision | null)[] = []
+  const byId = new Map<string, AutoDecision>()
+  // Only a newline commits a row. A later outcome belongs to its decision, even across intervening choices.
+  for (const line of text.split('\n').slice(0, -1)) {
+    if (!line.trim()) continue
+    let d
     try {
-      const d: AutoDecision = JSON.parse(line)
-      if (d?.kind !== 'decision' || d.goal_id !== id || typeof d.at !== 'string' || typeof d.question !== 'string' ||
-          typeof d.choice !== 'string' || typeof d.why !== 'string' || (d.task !== undefined && typeof d.task !== 'string')) return null
-      return d
+      d = JSON.parse(line)
     } catch {
-      return null
+      decisions.push(null)
+      continue
     }
+    if (d?.goal_id !== id || !nonblank(d.at)) {
+      decisions.push(null)
+      continue
+    }
+    if (d.kind === 'outcome') {
+      const decision = byId.get(d.decision_id)
+      const { at, action, result, status, evidence } = d
+      const verified = status === 'succeeded' || status === 'failed'
+      if (!decision || decision.outcome || !nonblank(action) || !nonblank(result) ||
+          (status !== undefined && status !== 'unverified' && !verified) ||
+          ((verified || evidence !== undefined) && !nonblank(evidence))) {
+        decisions.push(null)
+        continue
+      }
+      decision.outcome = { at, action, result, status, evidence }
+      continue
+    }
+    if (d.kind !== 'decision' || typeof d.question !== 'string' || typeof d.choice !== 'string' || !nonblank(d.why) ||
+        [d.task, d.alternatives, d.risk].some(v => v !== undefined && typeof v !== 'string') ||
+        (d.decision_id !== undefined && (!nonblank(d.decision_id) || byId.has(d.decision_id))) ||
+        (d.by !== undefined && (!['agent', 'user'].includes(d.by) || !d.decision_id || !d.question.trim() || !d.choice.trim()))) {
+      decisions.push(null)
+      continue
+    }
+    const decision: AutoDecision = { ...d, outcome: undefined }
+    decisions.push(decision)
+    if (decision.decision_id) byId.set(decision.decision_id, decision)
+  }
+  return decisions
+}
+
+const DECISION_PREVIEW = 5
+const decisionStates = {
+  failed: { mark: '✗', color: 'error', order: 0 },
+  pending: { mark: '○', color: 'warning', order: 1 },
+  unverified: { mark: '?', color: 'warning', order: 2 },
+  succeeded: { mark: '✓', color: 'success', order: 4 },
+} as const
+
+const decisionHistory = (auto: AutoGoal) => {
+  const actors = { Agent: 0, User: 0, Unattributed: 0 }
+  const counts = { succeeded: 0, failed: 0, pending: 0, unverified: 0 }
+  const rows = auto.decisions.flatMap((d, index) => {
+    if (!d) return []
+    const actor = d.by === 'agent' ? 'Agent' : d.by === 'user' ? 'User' : 'Unattributed'
+    const pending = !d.outcome && d.by && auto.state.status === 'active'
+    const status = d.outcome?.status ?? (pending ? 'pending' : 'unverified')
+    actors[actor]++
+    counts[status]++
+    const { mark, color, order } = decisionStates[status]
+    const priority = status === 'succeeded' && d.risk?.trim() ? 3 : order
+    return [{ d, index, actor, status, mark, color, priority }]
   })
+  const totals = (values: Record<string, number>) => Object.entries(values)
+    .filter(([, count]) => count > 0).map(([name, count]) => `${count} ${name}`).join(' · ')
+  return {
+    rows: rows.sort((a, b) => a.priority - b.priority),
+    actors: totals(actors), outcomes: totals(counts),
+    corrupt: auto.decisions.length - rows.length,
+  }
+}
+
 // Queued tasks in the order they will start: ready before waiting on a dependency, then higher priority,
 // then first queued; tasks without a runner yet go last.
 const startOrder = (a: Task, b: Task) => {
@@ -530,6 +595,33 @@ const failureLine = (log: string) =>
     .replace(/\s+/g, ' ')
     .slice(0, 300)
 
+const reportSummary = (report: string) => {
+  // Skip headings and the routine DONE status, keeping concerns and blockers.
+  const first = report.split('\n')
+    .filter(line => !/^\s*#/.test(line) && !/^\W*Status\W*:\W*DONE\W*$/i.test(line))
+    .map(line => line.replace(/^[>*\-\s]+/, '').trim())
+    .find(Boolean) ?? ''
+  return first
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // [report.md](/long/path) -> report.md
+    .replace(/[`*]/g, '') // underscores stay: DONE_WITH_CONCERNS is a word, not emphasis
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+// Older goals sometimes have prose under Decisions but no log. Notes are not counted as decisions.
+const autoReport = (text: string) => {
+  const sections = text.split(/^(?=#{1,6}[ \t])/m)
+  const notes = sections.find(s => /^#{1,6}[ \t]+(?:Decisions|\u51b3\u7b56)[ \t]*$/im.test(s))
+  const result = sections.find(s => /^#{1,6}[ \t]+(?:Result|Outcome|\u7ed3\u679c)[ \t]*$/im.test(s))
+  const body = result ?? sections.filter(s => s !== notes).join('\n')
+  const summary = reportSummary(body) || (notes || result ? '' : body.trim().replace(/\s+/g, ' '))
+  const decisionNotes = notes
+    ? notes.replace(/^[^\n]*/, '').split(/^[ \t]*(?:[-*+] |\d+[.)] )/m)
+      .map(note => note.replace(/[`*]/g, '').replace(/\s+/g, ' ').trim()).filter(Boolean)
+    : []
+  return { summary, decisionNotes }
+}
+
 // Detail rows wrap to a few lines instead of one: enough to read, not enough for one task to fill the pane.
 const MAX_LINES = { progress: 3, command: 2, summary: 2 }
 // Terminal cells a character takes: East Asian wide and full-width forms take two.
@@ -733,15 +825,18 @@ const revokedContext = 'Muster Auto is not active. Old Auto instructions and aut
 const startInstruction = 'Use the muster skill and follow its Auto rules for this user goal. Write the goal card, run muster.py auto start for this session, then continue the Auto loop only while that goal is active. The goal cannot override the safety gates.'
 const alreadyActive = 'A goal is active. Run /muster-auto off first.'
 const wakePrefix = 'Muster Auto goal '
+const autoDecisionRule = (id: string) =>
+  `Decide within scope. Use --goal-id ${id} for goal writes. Record material choices before acting with auto decide, using --by agent or --by user for explicit user choices only. Record actions with auto outcome --status and --evidence. Use unverified when evidence is missing. Write decision.md only for authorization and end blocked at a gate.`
 const continueAuto = (s: AutoState) =>
-  `${wakePrefix}${s.id}: run muster.py auto status ${s.session_id}. Only if this exact goal is still active, continue the Auto loop or end the goal first with a reason.`
+  `${wakePrefix}${s.id}: run muster.py auto status ${s.session_id} --json. Only if this exact goal is still active, reconcile pending_decisions with task evidence without repeating actions, then continue the Auto loop or end the goal with a reason. ${autoDecisionRule(s.id)}`
 
-const runAuto = async ($: EngineInterface, session: string, reason?: string) => {
+const runAuto = async ($: EngineInterface, session: string, reason?: string, goalId?: string) => {
   const env = await $.process.hookEnv()
   if (!env.CLAUDE_PLUGIN_ROOT || !safeSession(session) || env.CLAUDE_CODE_SESSION_ID !== session)
     throw new Error('Missing plugin root or invalid session id')
   const config = await $.env.get('MUSTER_CONFIG')
   const args = reason ? ['end', session, 'stopped', '--reason', reason] : ['status', session]
+  if (reason && goalId) args.push('--goal-id', goalId)
   const r = await $.process.run(['python3', `${env.CLAUDE_PLUGIN_ROOT}/skills/muster/muster.py`, 'auto', ...args], {
     env: config === undefined ? env : { ...env, MUSTER_CONFIG: config },
   })
@@ -774,7 +869,9 @@ export const register: Register = on => {
   let wake: { id: string; cycle: string; tasks: number; accepted: number; count: number; pending: string } | undefined
   const activeId = (auto: AutoGoal | null) =>
     auto?.state.status === 'active' && auto.state.id !== revoked && !revoking ? auto.state.id : ''
-  const remindable = (t: Task, id: string) => !t.autoRefused && (!t.goalId || t.goalId === id)
+  // Scope before grouping retries so an unrelated attempt cannot hide work or inherit Auto authority.
+  const reminderRuns = (runs: Run[], session: string, goal: string) =>
+    runs.map(r => ({ ...r, tasks: r.tasks.filter(t => t.session === session && !t.autoRefused && t.goalId === goal) }))
 
   on('session.start', async ($, e, next) => {
     // A refused registration must not end this hook here: the poller and the pane hooks below would never be set up.
@@ -832,7 +929,9 @@ export const register: Register = on => {
         ? await Promise.all([readText(`${dir}/decisions.jsonl`), readText(`${dir}/summary.md`)])
         : ['', '']
       const path = `${dir.startsWith('/') ? dir : e.cwd + '/' + dir}/goal.md`
-      return { state, path, title: titleOf(goal, state.id), decisions: parseAutoDecisions(log, state.id), summary: summary.trim() }
+      const decisions = parseAutoDecisions(log, state.id)
+      const report = autoReport(state.status === 'active' ? '' : summary)
+      return { state, path, title: titleOf(goal, state.id), decisions, ...report }
     }
 
     // Branch of a worktree or repo, read from .git without running git.
@@ -888,14 +987,7 @@ export const register: Register = on => {
           const kv = Object.fromEntries(
             meta.split('\n').filter(l => l.includes('=')).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]),
           )
-          // The report opens with `Status: DONE` by rule, which says nothing; other statuses (concerns, blocked) stay.
-          const first = result.split('\n').filter(l => !/^\s*#/.test(l) && !/^\W*Status\W*:\W*DONE\W*$/i.test(l)).map(l => l.replace(/^[>*\-\s]+/, '').trim()).find(Boolean) ?? ''
-          const tidy = first
-            .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // [report.md](/long/path) -> report.md
-            .replace(/`?(\/[^\s`]+\/)([^\s`/]+)`?/g, '$2') // /abs/path/report.md -> report.md
-            .replace(/[`*]/g, '') // underscores stay: DONE_WITH_CONCERNS is a word, not emphasis
-            .replace(/\s+/g, ' ')
-            .trim()
+          const tidy = reportSummary(result)
           const branch = await readBranch(kv.cwd)
           // A runner that died without writing its final status (killed, crashed, machine slept) leaves `running`
           // behind; muster.py records its pid, so a dead pid means the task is lost, not running.
@@ -1131,7 +1223,7 @@ export const register: Register = on => {
         if (fresh.length) await update($, notifiedAtom, old => [...old, ...fresh.map(({ r, t }) => key(r, t))].slice(-500))
       }
 
-      if (sessionId !== '') await nudge(all, activeId(auto))
+      if (sessionId !== '') await nudge(all, session, activeId(auto))
 
       const active = shown.filter(r => r.tasks.some(isActive))
       const unseen = active.filter(r => !opened.has(r.name))
@@ -1140,9 +1232,10 @@ export const register: Register = on => {
         void $.ui.open({ id: PANE, title: TITLE }).catch(() => {})
       }
     }
-    const nudge = async (runs: Run[], goal: string) => {
+    const nudge = async (all: Run[], session: string, goal: string) => {
+      const runs = reminderRuns(all, session, goal)
       const attempts = lineage(runs)
-      const mine = runs.flatMap(r => r.tasks.filter(t => t.session === sessionId && remindable(t, goal)).map(t => ({ r, t })))
+      const mine = runs.flatMap(r => r.tasks.map(t => ({ r, t })))
       const silent = mine.filter(({ t }) => isRunning(t) && t.phase === '' && t.logMs > 0)
       const waiting = mine.filter(({ t }) => attempts.latest.has(t) && (needsReview(t) || isFailed(t)) && t.finishedMs > 0)
       if (silent.length === 0 && waiting.length === 0) return
@@ -1156,7 +1249,7 @@ export const register: Register = on => {
           round >= 2 ? ' This is the third notice for this silence: unless you can name the command still running and why it takes this long, cancel it now.' : ''
         notices.push([
           `${r.name}/${t.id}@${t.logMs}#${round}`,
-          `Muster: task ${r.name}/${t.id} ("${t.title}") on ${t.worker} has written nothing to its log for ${fmtElapsed(now - t.logMs)} (${t.logPath}). Read the log tail and check whether its process is still doing work. If a command you expect to take this long is running, say so in one line and leave it; otherwise cancel it with \`muster.py cancel\` and relaunch it or ask the user.${last}`,
+          `Muster: task ${r.name}/${t.id} ("${t.title}") on ${t.worker} has written nothing to its log for ${fmtElapsed(now - t.logMs)} (${t.logPath}). Read the log tail and check whether its process is still doing work. If a command you expect to take this long is running, say so in one line and leave it; otherwise cancel it with \`muster.py cancel\`${t.goalId ? ' and follow the Auto retry limits.' : ' and relaunch it or ask the user.'}${last}`,
         ])
       }
       for (const { r, t } of waiting) {
@@ -1169,8 +1262,10 @@ export const register: Register = on => {
       const fresh = notices.filter(([key]) => !sent.has(key))
       if (fresh.length === 0) return
       await update($, nudgedAtom, old => [...old, ...fresh.map(([key]) => key)].slice(-500))
-      if (goal && activeId(await readAuto(sessionId)) !== goal) return
-      const text = `${fresh.map(([, line]) => line).join('\n\n')}\n\nAnswer in the language the user writes in, not the language of this notice.`
+      if (activeId(await readAuto(session)) !== goal || session !== sessionId) return
+      const lines = fresh.map(([, line]) => line)
+      if (goal) lines.push(autoDecisionRule(goal))
+      const text = `${lines.join('\n\n')}\n\nAnswer in the language the user writes in, not the language of this notice.`
       if (turn) turn.queued = true
       void $.prompt.submit({ text }).then(r => {
         if (r.drop !== undefined) $.ui.toast(`Muster reminder dropped: ${r.drop}`)
@@ -1186,7 +1281,7 @@ export const register: Register = on => {
         if (!explicit && (auto?.state.status !== 'active' || auto.state.id === revoked || (goal && goal !== auto.state.id))) return ''
         revoked = auto?.state.id ?? ''
         if (!explicit) revokeNext = session
-        const text = await runAuto($, session, reason)
+        const text = await runAuto($, session, reason, auto?.state.id)
         const ended = await readAuto(session, true)
         if (session === sessionId) await update($, autoAtom, () => ended?.state.status === 'active' ? null : ended)
         return text || 'Muster Auto stopped.'
@@ -1288,13 +1383,13 @@ export const register: Register = on => {
     if (!id || (current.goal && current.goal !== id) || wake?.pending) return result
 
     await refreshRuns()
-    const tasks = (await read($, runsAtom)).flatMap(r => r.tasks).filter(t => t.session === session)
+    const tasks = reminderRuns(await read($, runsAtom), session, id).flatMap(r => r.tasks)
     if (tasks.some(isActive) || (await read($, agentsAtom)).some(isAgentActive)) return result
     const auto = await readAuto(session)
     if (!auto || activeId(auto) !== id || await $.session.id() !== session || current !== turn || current.queued || wake?.pending) return result
 
     const s = auto.state
-    const accepted = tasks.filter(t => t.goalId === id && isDone(t)).length + s.acceptance_done
+    const accepted = tasks.filter(isDone).length + s.acceptance_done
     const cycle = [s.cycle_at, s.last_cycle_kind, s.no_progress, s.tasks_started, accepted].join('/')
     if (!wake || wake.id !== id || s.tasks_started > wake.tasks || accepted > wake.accepted)
       wake = { id, cycle: '', tasks: s.tasks_started, accepted, count: 0, pending: '' }
@@ -1319,27 +1414,28 @@ export const register: Register = on => {
     if (e.stop_hook_active || waitingForHost || result.preventContinuation) return result
     await refreshRuns()
     if (sessionId !== e.session_id) return result
-    const runs = await read($, runsAtom)
-    const attempts = lineage(runs)
-    const seen = new Set(await read($, remindedAtom))
     const auto = await readAuto(e.session_id)
-    if (current && current !== turn) return result
-    const id = current?.goal && current.goal !== auto?.state.id ? '' : activeId(auto)
+    const id = activeId(auto)
+    if (current && (current !== turn || (current.goal && current.goal !== id))) return result
     // The first turn can create the goal after turn.start.
     if (current && !current.goal) current.goal = id
-    if (id && runs.some(r => r.tasks.some(t => t.session === e.session_id && isActive(t)))) return result
+    const runs = reminderRuns(await read($, runsAtom), e.session_id, id)
+    if (id && runs.some(r => r.tasks.some(isActive))) return result
+    const attempts = lineage(runs)
+    const seen = new Set(await read($, remindedAtom))
     const waiting = runs
       .filter(r => !r.tasks.some(t => isActive(t) && t.status !== 'pending'))
       .flatMap(r => r.tasks
-        .filter(t => t.session === e.session_id && remindable(t, id) && attempts.latest.has(t) && needsAttention(t))
+        .filter(t => attempts.latest.has(t) && needsAttention(t))
         .map(t => ({ key: `${r.name}/${t.id}`, review: t.review })))
       .filter(w => !seen.has(w.key))
     const blocks = result.block ? [result.block] : []
     if (waiting.length) {
       await update($, remindedAtom, old => [...old, ...waiting.map(w => w.key)].slice(-500))
-      if (id && activeId(await readAuto(e.session_id)) !== id) return result
+      if (activeId(await readAuto(e.session_id)) !== id || e.session_id !== sessionId) return result
       const list = waiting.map(w => `- ${w.key}: ${w.review}`).join('\n')
-      blocks.push(`Muster: finished tasks from this session still wait for you:\n${list}\nFollow step 6 of the muster skill now: review each one and record review.md, or launch its fix. If one needs the user's decision, write its decision.md as step 6 says. Answer in the language the user writes in, not the language of this reminder. This reminder comes once per task.`)
+      const rule = id ? 'Apply the Auto rules for this goal.' : "If one needs the user's decision, write its decision.md as step 6 says."
+      blocks.push(`Muster: finished tasks from this session still wait for you:\n${list}\nFollow step 6 of the muster skill now: review each one and record review.md, or launch its fix. ${rule} Answer in the language the user writes in, not the language of this reminder. This reminder comes once per task.`)
     }
     if (auto && id && !current?.blocked && !current?.queued && !wake?.pending && activeId(auto) === id) {
       if (current) current.blocked = true
@@ -1352,21 +1448,22 @@ export const register: Register = on => {
   // `<runsDir>/.off-<session>`, written when the user turns muster off, keeps it from coming back.
   on('classic.SessionStart', async ($, e, next) => {
     const result = await next(e)
-    if (e.source !== 'compact' || !e.session_id) return result
+    if ((e.source !== 'compact' && e.source !== 'resume') || !e.session_id) return result
     // A reminder is not worth failing the session start over.
     const runs = await refreshRuns().then(() => read($, runsAtom)).catch(() => [] as Run[])
     if (sessionId !== e.session_id) return result
     const auto = await readAuto(e.session_id)
-    if (!auto && !runs.some(r => r.tasks.some(t => t.session === e.session_id))) return result
+    if (!auto && (e.source === 'resume' || !runs.some(r => r.tasks.some(t => t.session === e.session_id)))) return result
+    const off = await stickyOff(e.session_id)
     // The summary tends to retell the user in English, which pulled answers into English after a compaction.
-    const said = lastSaid === '' ? '' : ` The user's last own message began: "${lastSaid}".`
+    const said = e.source === 'resume' || lastSaid === '' ? '' : ` The user's last own message began: "${lastSaid}".`
     const texts = [
       `Answer in the language the user writes in, not the language of this summary, worker reports or muster's reminders.${said}`,
-      ...((await stickyOff(e.session_id))
+      ...(off || e.source === 'resume'
         ? []
         : ['Muster is active in this session: the user asked for it before the conversation was compacted. Keep routing implementation work through the muster skill as its "Staying on" section says, until the user says to stop.']),
     ]
-    if (auto) texts.push(activeId(auto)
+    if (auto) texts.push(!off && activeId(auto)
       ? `Re-read ${auto.path} and follow the muster skill's Auto rules. ${continueAuto(auto.state)}`
       : revokedContext)
     return { ...result, additionalContext: [...(result.additionalContext ?? []), ...texts] }
@@ -1617,6 +1714,9 @@ export const register: Register = on => {
     const now = await $.clock.now()
     const auto = await read($, autoAtom)
     const info = auto && autoInfo(auto, runs, agents, now)
+    const history = auto && decisionHistory(auto)
+    const decisionCount = history?.rows.length ?? 0
+    const fromSummary = !decisionCount && !!auto?.decisionNotes.length
     const AutoHeader = () => {
       if (!auto || !info) return null
       const s = auto.state
@@ -1645,7 +1745,7 @@ export const register: Register = on => {
             {info.metered && info.subscription && ' + '}
             {info.subscription && priced(usage.equiv, 'subscription')}
             {!info.metered && !info.subscription && '-'}
-            {' · '}{auto.decisions.length}<Text dimColor> decisions</Text>
+            {' · '}{fromSummary ? <Text dimColor>decisions in summary</Text> : <Text>{decisionCount} decisions</Text>}
             {s.no_progress > 0 && <Text color={s.no_progress >= 2 ? 'warning' : undefined}> · no-progress {s.no_progress}/3</Text>}
             {s.blocker_streak > 0 && <Text color={s.blocker_streak >= 2 ? 'warning' : undefined}> · blocker {s.blocker_key} ×{s.blocker_streak}/3</Text>}
             {s.last_cycle_kind && s.cycle_at > 0 && <Text dimColor> · cycle: {s.last_cycle_kind} {autoTime(now - s.cycle_at * 1000)} ago</Text>}
@@ -1743,9 +1843,14 @@ export const register: Register = on => {
     const isFolded = (run: Run) => folds[run.name] ?? !isOpen(run, attempts)
     const isAgentsFolded = folds.agents ?? !agents.some(isAgentActive)
     const isFinishedAgentsFolded = folds['agents/finished'] ?? true
-    const isInboxFolded = folds.inbox ?? false
     const isDecidedFolded = folds['inbox/decided'] ?? true
     const autoFolded = folds['auto/decisions'] ?? false
+    const moreKey = `auto/more/${auto?.state.id}`
+    const moreFolded = folds[moreKey] ?? true
+    const notesKey = `auto/notes/${auto?.state.id}`
+    const notesFolded = folds[notesKey] ?? true
+    const notesPreview = fromSummary ? 2 : 0
+    const decisionKey = (d: AutoDecision, index: number) => `auto/decision/${auto?.state.id}/${d.decision_id ?? 'row-' + index}`
     const finishedAgents = agents.filter(isAgentFinished)
     const keys = [
       ...runs.flatMap(r => [r.name, ...SECTIONS.map(([label]) => `${r.name}/${label}`)]),
@@ -1753,11 +1858,14 @@ export const register: Register = on => {
       'inbox',
       'inbox/decided',
       'auto/decisions',
+      ...(auto ? [moreKey, notesKey] : []),
+      ...(history?.rows.map(row => decisionKey(row.d, row.index)) ?? []),
     ]
     const setAll = (folded: boolean) => () => void update($, foldsAtom, old => ({ ...old, ...Object.fromEntries(keys.map(k => [k, folded])) }))
     const toggle = (run: Run) => () => void update($, foldsAtom, old => ({ ...old, [run.name]: !isFolded(run) }))
     // Room for a detail line: the body less its 4-cell indent and the 2-cell marker.
-    const detailWidth = (e.props.bodyColumns ?? 80) - 6
+    const bodyWidth = e.props.bodyColumns ?? 80
+    const detailWidth = bodyWidth - 6
     const Worker = (w: string) => <Text bold color={workerColor(w)}>{w}</Text>
     const Tok = (n: number) => <Text bold>{fmtTokens(n)}</Text>
     const Usd = (usd: number, billing: string) => <Text bold color={usdColor(billing)}>{fmtUsd(usd, billing)}</Text>
@@ -1839,6 +1947,7 @@ export const register: Register = on => {
     // fills the prompt box for the user's own answer.
     const sent = await read($, sentAtom)
     const inbox = inboxOf(runs, attempts, sent)
+    const isInboxFolded = inbox.length > 0 && (folds.inbox ?? false)
     const decided = decidedOf(runs, sent)
     const record = (id: string, label: string | undefined) =>
       update($, sentAtom, old => Object.fromEntries([...Object.entries(old).filter(([k]) => k !== id), ...(label === undefined ? [] : [[id, label]])].slice(-50)))
@@ -1862,9 +1971,13 @@ export const register: Register = on => {
       const said = sent[id]
       const lines = (text: string, max: number, lead = '     ') => wrapCells(text, detailWidth - 1, max).map(line => <Text>{lead}{line}</Text>)
       // Self-contained, so a session that has not loaded the muster skill still knows where the answer goes.
-      const ask = `Muster decision for ${key}, "${d.question}"`
+      const origin = t.goalId ? `Auto goal ${t.goalId}` : 'Interactive task'
+      const recordOnly = !!t.goalId || !!activeId(auto)
+      const scope = recordOnly ? ` (${origin}. Record only. Do not start or resume a goal, act under another goal, or bypass approval gates.)` : ''
+      const ask = `Muster decision for ${key}, "${d.question}"${scope}`
       const names = choiceNames(d.options, detailWidth - 1)
-      const after = (n: string) => ` (Append "Decided: ${n}" to that task's decision.md in the muster runsDir, then carry it out as step 6 of the muster skill says. The pane wrote this message in English; reply in the language of my own earlier messages.)`
+      const nextStep = recordOnly ? '' : ', then carry it out as step 6 of the muster skill says'
+      const after = (n: string) => ` (Append "Decided: ${n}" to that task's decision.md in the muster runsDir${nextStep}. The pane wrote this message in English; reply in the language of my own earlier messages.)`
       return (
         <Box flexDirection="column" marginTop={1}>
           <Text bold color="warning">{'  '}{d.question}</Text>
@@ -1892,6 +2005,43 @@ export const register: Register = on => {
             ))
           )}
           <Text dimColor>{'     '}{key}{branchNote(t)}</Text>
+        </Box>
+      )
+    }
+    const AutoDecisionRow = ({ d, index, actor, status, mark, color }: ReturnType<typeof decisionHistory>['rows'][number]) => {
+      const key = decisionKey(d, index)
+      const folded = folds[key] ?? true
+      const choice = d.choice.replace(/\s+/g, ' ').trim() || 'Choice not recorded'
+      const title = `${d.at.slice(11, 16)} · ${actor} · ${choice}`
+      const preview = (label: string, value: string) =>
+        wrapCells(`${label}: ${value.replace(/\s+/g, ' ')}`, bodyWidth - 4, 2).map(line => <Text dimColor>{'    '}{line}</Text>)
+      const details = () => {
+        const runName = d.task?.split('/')[0]
+        const run = runs.find(r => r.name === runName)
+        const task = run?.tasks.find(t => `${run.name}/${t.id}` === d.task &&
+          t.goalId === d.goal_id && t.session === auto?.state.session_id)
+        const review = task?.review
+        const fields = [
+          ['Question', d.question], ['Choice', choice], ['Why', d.why], ['Alternatives', d.alternatives],
+          ['Risk', d.risk], ['Action', d.outcome?.action], ['Status', status], ['Outcome', d.outcome?.result || 'Not recorded'],
+          ['Evidence', d.outcome?.evidence], ['Task', d.task], ['Task status', task?.status],
+          ['Review', review && review !== 'needs review' ? `${d.task}/review.md · ${review}` : review],
+          ['Check', task?.checkTiming && `${d.task}/check.txt`], ['Log', task?.logPath],
+          ['Decided', d.at], ['Outcome logged', d.outcome?.at],
+        ]
+        return fields.map(([label, value]) => value && (
+          <Text>{'    '}<Text dimColor>{label}: </Text>{value.replace(/\s+/g, ' ')}</Text>
+        ))
+      }
+      return (
+        <Box flexDirection="column">
+          <Button key={key} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [key]: !folded }))}>
+            <Text bold>{'  '}{folded ? '▸' : '▾'} <Text color={color}>{mark}</Text> {wrapCells(title, detailWidth, 1)[0]}</Text>
+          </Button>
+          {folded && preview('Why', d.why)}
+          {folded && d.risk?.trim() && preview('Risk', d.risk)}
+          {folded && d.outcome && status !== 'succeeded' && preview('Outcome', d.outcome.result)}
+          {!folded && details()}
         </Box>
       )
     }
@@ -1941,9 +2091,9 @@ export const register: Register = on => {
         {runs.length > 0 && SessionHeader()}
         {(inbox.length > 0 || decided.length > 0) && (
           <Box flexDirection="column" marginBottom={1}>
-            <Button key="inbox" plain onPress={() => void update($, foldsAtom, old => ({ ...old, inbox: !isInboxFolded }))}>
+            {inbox.length > 0 && <Button key="inbox" plain onPress={() => void update($, foldsAtom, old => ({ ...old, inbox: !isInboxFolded }))}>
               {isInboxFolded ? '▸' : '▾'} <Text bold>⚖️ To decide · {inbox.length}</Text>
-            </Button>
+            </Button>}
             {!isInboxFolded && inbox.map(InboxRow)}
             {!isInboxFolded && decided.length > 0 && (
               <Box marginTop={1}>
@@ -1955,18 +2105,34 @@ export const register: Register = on => {
             {!isInboxFolded && !isDecidedFolded && decided.map(DecidedRow)}
           </Box>
         )}
-        {auto && info && (
+        {auto && info && history && (
           <Box flexDirection="column" marginBottom={1}>
             <Button key="auto/decisions" plain onPress={() => void update($, foldsAtom, old => ({ ...old, 'auto/decisions': !autoFolded }))}>
-              <Text bold>{autoFolded ? '▸' : '▾'} <Text color="claude">∞</Text> Auto decisions · {auto.decisions.length}</Text>
+              <Text bold>{autoFolded ? '▸' : '▾'} <Text color="claude">∞</Text> Auto decisions · {fromSummary ? 'from summary' : decisionCount}</Text>
             </Button>
-            {!autoFolded && auto.decisions.map(d => d ? (
-              <Text>
-                <Text dimColor>{'  '}{d.at.slice(11, 16)} {d.task || ''} </Text>{d.choice}
-                <Text dimColor> · {d.why.replace(/\s+/g, ' ')}</Text>
-              </Text>
-            ) : <Text color="warning">{'  '}corrupt decision in decisions.jsonl</Text>)}
-            {!info.active && auto.summary && <Text color={info.color}>Summary: {auto.summary}</Text>}
+            {!autoFolded && decisionCount > 0 && <Text dimColor>{'  '}{history.actors} · {history.outcomes}</Text>}
+            {!autoFolded && history.corrupt > 0 && (
+              <Text color="warning">{'  '}{history.corrupt} corrupt decision log {history.corrupt === 1 ? 'row' : 'rows'}</Text>
+            )}
+            {!autoFolded && history.rows.slice(0, DECISION_PREVIEW).map(AutoDecisionRow)}
+            {!autoFolded && decisionCount > DECISION_PREVIEW && (
+              <Button key={moreKey} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [moreKey]: !moreFolded }))}>
+                <Text dimColor>{'  '}{moreFolded ? '▸' : '▾'} More decisions · {decisionCount - DECISION_PREVIEW}</Text>
+              </Button>
+            )}
+            {!autoFolded && !moreFolded && history.rows.slice(DECISION_PREVIEW).map(AutoDecisionRow)}
+            {!autoFolded && auto.decisionNotes.length > notesPreview && (
+              <Button key={notesKey} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [notesKey]: !notesFolded }))}>
+                <Text dimColor>{'  '}{notesFolded ? '▸' : '▾'} Summary notes · {auto.decisionNotes.length}</Text>
+              </Button>
+            )}
+            {!autoFolded && auto.decisionNotes.slice(0, notesFolded ? notesPreview : undefined).map(note =>
+              notesFolded ? wrapCells(note, bodyWidth - 4, 4).map((line, i) => <Text>{i ? '    ' : '  • '}{line}</Text>)
+                : <Text>{'  • '}{note}</Text>)}
+            {!autoFolded && !info.active && auto.summary &&
+              wrapCells(`Result: ${auto.summary}`, bodyWidth, MAX_LINES.summary).map(line => (
+                <Text color={info.color}>{line}</Text>
+              ))}
           </Box>
         )}
         {agents.length > 0 && (

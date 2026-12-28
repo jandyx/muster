@@ -55,19 +55,25 @@ python3 $MUSTER auto status <session> [--json]
 
 Pass the number of acceptance items. Honor the user's time and task limits. Use positive limits and a future deadline. Report the resolved local deadline and runner-generated `goal_id` (`YYYYMMDD-HHMMSS-<4hex>`). Start installs `goal.md`, clears `.off-<session>` and archives a previous ended goal under `history/<old id>/`. Never edit `state.json` or `decisions.jsonl` directly.
 
-After compaction or `claude --resume`, re-read the absolute `goal.md` path in the reminder and run `auto status`, even before the first task. Continue only the matching active id with its original deadline. Missing or invalid state, an unknown version or a missing card gives no authority. A new session, `--fork-session` or `/clear` inherits nothing. Ignore stale reminders.
+After compaction or `claude --resume`, re-read the absolute `goal.md` path in the reminder and run `auto status <session> --json`, even before the first task. Continue only the matching active id with its original deadline. Missing or invalid state, an unknown version or a missing card gives no authority. A new session, `--fork-session` or `/clear` inherits nothing. Ignore stale reminders.
 
 ### Authority and decisions
 
 Answer questions and apply steering, then continue. A progress question leaves the goal active. Respect a change of direction, pause or cancellation immediately. Never substitute a different goal. On `stop auto`, end `stopped` and return to ordinary muster. `/muster-auto off` (also `/muster-auto stop`) works mid-turn. Stop or an aborted turn also revokes authority and stops this goal's workers. For "stop using muster", end `stopped` and also write `<runsDir>/.off-<session>` as in [Staying on](#staying-on). Every end, including a limit, voids all earlier auto instructions.
 
-Make engineering decisions inside scope. Record what would otherwise need a decision, changes to the goal or scope within authorization, approach, retry or escalation strategy, and reasons to stop. Leave mechanical retries in task metadata and events. Omit `--task` for a goal-level decision.
+Resolve in-scope engineering choices without waiting for the user. For decisions a person would otherwise make, including changes of approach, scope within authorization, worker handoffs, retry strategy, escalation or stopping, keep a record in the user's language. Leave mechanical retries in task metadata and events.
+
+1. Before acting, record the question, chosen action and the concrete evidence or constraint behind it. Include alternatives and risk where relevant. Use `--by agent` when deciding on the user's behalf. Use `--by user` only for an explicit choice from the user during this active goal, never for assumed consent. Omit `--task` for goal-level decisions. Use the original `--goal-id` for every decision, outcome, cycle and end. If it no longer matches, stop handling that goal. Save the returned `decision_id` before acting.
+2. After the action, record what actually happened once. Use `--status succeeded` or `--status failed` with `--evidence` naming a check and output, a task artifact or other verifiable reference. Use `--status unverified` if evidence is unavailable or the action was withheld. Explain why. Never claim a proposed step ran. Keep secrets out of all entries.
 
 ```text
-python3 $MUSTER auto decide <session> [--task <run>/<task>] --question "..." --choice "..." --why "..." --alternatives "..." [--risk "..."]
+python3 $MUSTER auto decide <session> --goal-id <id> --by agent|user [--task <run>/<task>] --question "..." --choice "..." --why "..." [--alternatives "..."] [--risk "..."]
+python3 $MUSTER auto outcome <session> <decision-id> --goal-id <id> --action "..." --result "..." --status succeeded|failed|unverified [--evidence "..."]
 ```
 
-**Hard gates.** Stop at the gate, log the decision and end `blocked`. For user authorization, write `decision.md` if the task exists. Otherwise record a goal-level `blocked_reason` in the reason and summary, without inventing a task. Never work around a gate indirectly. Apply these rules to worker briefs and check commands too:
+After resuming and before closing, check `pending_decisions` in `auto status <session> --json` against this goal's `decisions.jsonl` and task evidence. While this exact goal is active, fill in missing outcomes supported by evidence. If work is still running, leave its outcome pending. Before completion, record any unresolved outcome as unverified and explain the gap in the report. The runner refuses completion while an attributed choice lacks an outcome. An unverified acceptance item still blocks completion. Never repeat an action to reconstruct its record, delay cancellation or write to an ended goal.
+
+**Hard gates.** Stop at the gate. Log the decision to stop, what was withheld and why, then end `blocked` without waiting. Before ending, write `decision.md` only for a task requiring user authorization. Otherwise record a goal-level `blocked_reason` in the reason and summary, without inventing a task. Never work around a gate indirectly. Apply these rules to worker briefs and check commands too:
 
 - No push, force-push, opening or editing pull requests, deploy, publish or remote-resource change.
 - No deletion of unmerged or dirty work, run folders, branches or anything marked manual. No global `clean --apply`. Only remove this goal's merged, clean, non-slot worktrees with `clean --apply --only <worktree>` after checking ignored files for loss.
@@ -87,7 +93,7 @@ python3 $MUSTER auto decide <session> [--task <run>/<task>] --question "..." --c
 6. **Record once per active cycle** with the verified count K (0 through the declared total), then apply all three brakes. Use `progress` for new accepted work or decisive new evidence. Otherwise use `no_progress` unless the wait is verified. Name a recurring blocker with a stable key.
 
    ```text
-   python3 $MUSTER auto cycle <session> progress|verified_wait|no_progress [--blocker <key>] [--acceptance K]
+   python3 $MUSTER auto cycle <session> progress|verified_wait|no_progress --goal-id <id> [--blocker <key>] [--acceptance K]
    ```
 
    - **One piece, three failed rounds** (first run plus two fixes, whatever the task names). No fourth identical round. Log the blocker, keep the piece open and continue independent work. End `blocked` if it prevents acceptance. Never write `Verdict: User override` or move open Critical or Important findings to `Follow-ups:` to approve work.
@@ -104,10 +110,10 @@ The default deadline is 8 hours from start. It applies through queues, retries, 
 
 **Refusal comes first.** On `MUSTER_AUTO_REFUSED` (exit 3), never retry as provider, infrastructure or fix work, or fall back to ordinary muster. Read `auto status`, write the closing summary and report. Only the runner sets `time_limited`, `task_limited` or `budget_limited`. A limit refusal already ended the goal. Never overwrite that outcome or end a different goal. Refused tasks from ended or replaced goals stay refused on `run`, `wait` and `recheck`. A missing id can instead report `status=active`, which grants no permission to retry the refused launch.
 
-For an active goal you are ending, write the summary to a temporary file and use:
+For an active goal you are ending, start the summary with `## Result` and one concise sentence in the user’s language. Under `## Decisions`, recap material choices, reasons, actions and outcomes from the log. Keep the verification details in separate sections. Write the summary to a temporary file and use:
 
 ```text
-python3 $MUSTER auto end <session> complete|blocked|stopped --reason "<one line>" --summary-file <path>
+python3 $MUSTER auto end <session> complete|blocked|stopped --goal-id <id> --reason "<one line>" --summary-file <path>
 ```
 
 The runner installs `summary.md` and cancels this goal's queued and running tasks. Confirm they left those states. Report the outcome and reason, each numbered item's command/output or check/file evidence, local merges, worker tokens recorded and cost (mark partial totals `≥` or unreadable usage `unknown`), decisions and anything left for the user. If already terminal, give the summary in the report without calling `auto end` again.
@@ -219,7 +225,7 @@ In auto, use these steps inside [Each cycle](#each-cycle). Its order, isolation,
      - <choice>: <what happens if picked>
      Recommend: <which, and why>
      ```
-     No task ids or internal names without a few words saying what they are; eight lines at most. The pane shows it at the top with a button per option. A message `Muster decision for <run>/<task>, "<question>": option N, …` is the user's answer: append `Decided: <answer>` to that `decision.md`, then carry it out.
+     No task ids or internal names without a few words saying what they are; eight lines at most. The pane shows it at the top with a button per option. For a `Muster decision for <run>/<task>` reply, append `Decided: <answer>` to the original task's `decision.md`. If the reply says `Record only`, belongs to an Auto task or arrives during Auto, do not act on it or restart the old goal. Otherwise carry out the interactive choice.
    **Learn from misses.** The same kind of miss caught twice in one project: propose one line for that project's `routing[].preamble` and add it once the user agrees. Drop preamble lines that no longer fire.
 7. **Report** as below. In auto, use the goal summary and respect the hard gates even if asked to push or clean. Name what you merged (`Merged:`), what `clean --apply --only` removed or kept for each merged non-slot worktree, and what still waits on the user, such as a push. Commit outside a merge, push and open pull requests only when asked. Asked what can be cleaned up: show `python3 $MUSTER clean` (it lists candidates and slot states and deletes nothing); `python3 $MUSTER clean --apply` trims logs and work files the pane does not read from runs untouched for 14+ days, and removes only merged, clean non-slot worktrees and merged `muster/*` branches (never slot worktrees); anything else stays manual so remove only what the user picks. Never delete a run folder: a session that returns to it shows its tasks from there, and they are gone for good. Asked how tiers perform: run `python3 $MUSTER stats` (add `--days N` to bound it) and report rates and costs with the row's `settled` count. Report `open` separately and keep any `≥` on partially priced costs. Use `--by repo,type` with `--since` and `--until` to compare periods by repository and worker type. When the user asks to see stats, suggest `/muster-stats` in Claude Code. It opens on Overview. `1`–`4` select tabs, `a`/`w`/`m` select date ranges (Tab and Shift+Tab also work), ↑/↓ scroll, and Esc returns to the prompt.
 

@@ -1421,7 +1421,7 @@ test('a decided question leaves the inbox and stays in its Decided history', asy
   t['/h/.muster/runs/20261123-1100-inbox/ask/decision.md'] += 'Decided: option 2\n'
   await mountWith($, on, t)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /To decide/ }))?.text).toMatch(/To decide · 0/)
+  expect(await ui.find({ text: /To decide/ })).toBeUndefined()
   expect(await ui.find({ type: 'Button', text: /Keep the doc name|Option 1/ })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /Decided ·/ }))?.text).toMatch(/▸ Decided · 1/)
   expect(await ui.find({ type: 'Text', text: /Which name/ })).toBeUndefined()
@@ -1903,7 +1903,7 @@ test('only a user can revoke auto with the immediate off command', async ($, on)
   for (const origin of nonUserOrigins) await $.command.run({ ...stop, origin })
   expect(calls).toEqual([])
   const result = await $.command.run(stop)
-  expect(calls).toEqual([['python3', '/plugin/skills/muster/muster.py', 'auto', 'end', 'S1', 'stopped', '--reason', 'user ran /muster-auto off']])
+  expect(calls).toEqual([['python3', '/plugin/skills/muster/muster.py', 'auto', 'end', 'S1', 'stopped', '--reason', 'user ran /muster-auto off', '--goal-id', autoId]])
   expect(result.text).toMatch(/stop|off/i)
   expect(result.context?.join()).toMatch(/no longer|revok|not active/i)
 })
@@ -1928,21 +1928,34 @@ test('the auto prefix appends context to unchanged composer and bridge prompts o
   expect(opened).toEqual(['muster', 'muster'])
 })
 
-test('compaction restores a taskless goal from disk and revokes its instructions after it ends', async ($, on) => {
+test('resume and compaction restore only the current active goal and reconcile missing outcomes', async ($, on) => {
   const files = autoFiles()
   on('classic.SessionStart', () => ({ additionalContext: ['prior context'] }))
   on('prompt.submit', (_, e) => e)
   await mountAuto($, on, files)
   await $.prompt.submit({ text: 'continue verifying', wait: false, origin: { kind: 'composer' } })
-  const compact = async () => (await $.classic.SessionStart({ source: 'compact', session_id: 'S1' })).additionalContext?.join('\n')
-  const active = await compact()
+  const context = async (source: 'compact' | 'resume', session = 'S1') =>
+    (await $.classic.SessionStart({ source, session_id: session })).additionalContext?.join('\n')
+  const active = await context('compact')
   expect(active).toContain('prior context')
   expect(active).toContain('continue verifying')
   expect(active).toContain(autoId)
   expect(active).toContain(`${autoDir}/goal.md`)
-  expect(active).toContain('muster.py auto status S1')
+  expect(active).toContain('muster.py auto status S1 --json')
+  expect(active).toContain('auto decide')
+  expect(active).toContain('auto outcome')
+  const resumed = await context('resume')
+  expect(resumed).toContain(`${autoDir}/goal.md`)
+  expect(resumed).toContain('pending_decisions')
+  expect(resumed).toContain(`--goal-id ${autoId}`)
+  expect(resumed).not.toContain('continue verifying')
+  expect(await context('resume', 'S2')).toBe('prior context')
+  files[`${R}/.off-S1`] = ''
+  expect(await context('resume')).not.toContain('auto status')
+  delete files[`${R}/.off-S1`]
   Object.assign(files, autoFiles({ status: 'blocked', ended_at: autoStart + 900 }))
-  expect(await compact()).toMatch(/no longer|revok|not active/i)
+  expect(await context('compact')).toMatch(/no longer|revok|not active/i)
+  expect(await context('resume')).not.toContain('auto status')
 })
 
 const stopping = { session_id: 'S1', stop_hook_active: false }
@@ -1951,8 +1964,15 @@ const autoWaits = [
   { session_crons: [{ id: 'wake', schedule: '0 9 * * *', recurring: true, prompt: 'check' }] },
 ]
 
-test('Stop joins Auto and waiting work once, preserving the lower block and stop guards', async ($, on) => {
-  const files = { ...autoFiles(), ...waitingTree() }
+test('Stop scopes Auto reviews to this goal and defers interactive reviews until it ends', async ($, on) => {
+  const files = {
+    ...autoFiles(), ...waitingTree(),
+    ...tree(R, { mix: {
+      review: task('done', `changes=1 file\ngoal_id=${autoId}\n`),
+      'review-r2': task('running'),
+      previous: task('done', 'changes=1 file\ngoal_id=older\n'),
+    } }),
+  }
   let prevent = true
   on('classic.Stop', () => prevent ? { preventContinuation: true } : { block: 'lower block' })
   await mountAuto($, on, files)
@@ -1960,11 +1980,54 @@ test('Stop joins Auto and waiting work once, preserving the lower block and stop
   prevent = false
   const joined = (await $.classic.Stop(stopping)).block
   expect(joined).toContain('lower block')
-  expect(joined).toContain('20261119-1000-wait/rev')
-  expect(joined).toMatch(/auto/i)
+  expect(joined).toContain('mix/review')
+  expect(joined).not.toMatch(/20261119-1000-wait|previous|review-r2/)
+  expect(joined).toContain('only for authorization')
+  expect(joined).not.toContain("If one needs the user's decision")
   expect((await $.classic.Stop({ ...stopping, stop_hook_active: true })).block).toBe('lower block')
   Object.assign(files, autoFiles({ status: 'stopped' }))
+  expect((await $.classic.Stop(stopping)).block).toContain('20261119-1000-wait/rev')
   expect((await $.classic.Stop(stopping)).block).toBe('lower block')
+})
+
+test('a stalled Auto task prompts an in-scope decision, not a request for user input', async ($, on) => {
+  const notices = capturePrompts(on)
+  on('fs.stat', () => ({ value: { kind: 'file', size: 0, isLink: false, mtimeMs: autoStart * 1000 } }))
+  await mountAuto($, on, {
+    ...autoFiles(),
+    ...tree(R, { run: { job: task('running', `goal_id=${autoId}\npid=0\n`), manual: task('running') } }),
+  })
+  expect(notices).toHaveLength(1)
+  expect(notices[0]).toContain('auto decide')
+  expect(notices[0]).toContain('auto outcome')
+  expect(notices[0]).toContain(`--goal-id ${autoId}`)
+  expect(notices[0]).not.toContain('run/manual')
+  expect(notices[0]).not.toContain('ask the user')
+})
+
+test('answering an unrelated inbox item during Auto cannot direct work under the active goal', async ($, on) => {
+  const submitted = capturePrompts(on)
+  const filled: string[] = []
+  on('prompt.fill', (_, e) => {
+    filled.push(e.text)
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  const files = { ...autoFiles(), ...inboxTree(), ...tree(R, { earlier: { job: task('failed', 'goal_id=old-goal\n') } }) }
+  files[`${R}/earlier/job/decision.md`] = 'Question: Publish?\nOptions:\n- Publish\n- Skip'
+  await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ text: /To decide · 2/ })).toBeDefined()
+  await ui.press({ key: 'other:earlier/job' })
+  await ui.press({ key: 'decide:earlier/job:1' })
+  await ui.press({ key: 'decide:20261123-1100-inbox/ask:1' })
+  expect(filled[0]).toContain('old-goal')
+  expect(submitted[0]).toContain('old-goal')
+  expect(submitted).toHaveLength(2)
+  for (const reply of [...submitted, ...filled]) {
+    expect(reply).toContain('Record only')
+    expect(reply).not.toContain('carry it out')
+  }
+  await ui.unmount()
 })
 
 test('an ended goal and a limit refusal cannot trigger stall, rerun or review reminders', async ($, on) => {
@@ -2047,8 +2110,10 @@ test('a queued user prompt takes precedence and a late wake cannot outlive a sto
   expect(user.context?.join()).toContain('no longer apply')
 })
 
-test('queued and running session tasks allow Stop and suppress wake-ups, as does a live agent on answer', async ($, on) => {
-  const files = { ...autoFiles(), ...tree(R, { run: { job: task('queued') } }) }
+test('only tasks of the active goal suppress its wake-up, as does a live agent on answer', async ($, on) => {
+  const files = { ...autoFiles(), ...tree(R, { run: {
+    job: task('queued', `goal_id=${autoId}\n`), manual: task('running'), stale: task('queued', 'goal_id=older\n'),
+  } }) }
   const { start, prompts, agents } = await mountAutoTurns($, on, files)
   for (const status of ['queued', 'running']) {
     files[`${R}/run/job/status`] = status
@@ -2081,6 +2146,7 @@ test('an answer never wakes a replacement or limited goal, nor can an agent, ref
   await aborted('aborted')
   expect(commands).toEqual([])
   Object.assign(files, autoFiles({ id: '20261105-113000-b4a2' }))
+  expect((await $.classic.Stop(stopping)).block).toBeUndefined()
   await main()
   const complete = await start()
   Object.assign(files, autoFiles({ id: '20261105-113000-b4a2', status: 'budget_limited' }))
@@ -2162,7 +2228,7 @@ for (const action of ['session.stop', 'aborted']) {
     } else {
       await complete('aborted')
     }
-    expect(commands).toEqual([['auto', 'end', 'S1', 'stopped', '--reason', 'interrupted by user']])
+    expect(commands).toEqual([['auto', 'end', 'S1', 'stopped', '--reason', 'interrupted by user', '--goal-id', autoId]])
     expect((await $.classic.Stop(stopping)).block).toBeUndefined()
     if (action === 'session.stop') await complete()
     expect(prompts).toEqual([])
@@ -2219,7 +2285,7 @@ test('the shaped runs and auto atoms skip hidden runs and keep goal ids only on 
   }
   await mountAuto($, on, files)
   expect(shapes.runs).toBe('runs-21')
-  expect(shapes.auto).toBe('auto-1')
+  expect(shapes.auto).toBe('auto-3')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ text: /hidden/ })).toBeUndefined()
   expect(await ui.find({ text: /1 runs · 2 tasks/ })).toBeDefined()
@@ -2305,14 +2371,179 @@ test('the decision history follows the inbox, folds and keeps corrupt lines sepa
   await mountAuto($, on, files)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const buttons = (await ui.findAll({ type: 'Button' })).map(b => b.text).join('\n')
-  expect(buttons).toMatch(/To decide · 1[\s\S]*▾ ∞ Auto decisions · 3/)
-  expect(await ui.find({ text: /11:24 run\/job Split work · Isolate failures/ })).toBeDefined()
+  expect(buttons).toMatch(/To decide · 1[\s\S]*▾ ∞ Auto decisions · 2/)
+  expect(await ui.find({ text: /11:24.*Split work/ })).toBeDefined()
+  expect(await ui.find({ text: /Why: Isolate failures/ })).toBeDefined()
   expect(await ui.find({ text: /corrupt decision/ })).toBeDefined()
   expect(await ui.find({ text: /Verify again/ })).toBeDefined()
   for (const [key, open] of [['auto/decisions', false], ['expand-all', true], ['collapse-all', false], ['auto/decisions', true]] as const) {
     await ui.press({ key })
     expect(!!await ui.find({ text: /Verify again/ })).toBe(open)
   }
+  await ui.unmount()
+})
+
+test('Auto keeps the choice and reason visible and unfolds the matching action without adding an inbox item', async ($, on) => {
+  const entry = {
+    kind: 'decision', goal_id: autoId, at: '2026-11-05T11:24:00+08:00', task: 'run/check', decision_id: 'first',
+    by: 'agent', question: 'How to recover?', choice: 'Switch workers', why: 'Repeated timeouts',
+    alternatives: 'Retry unchanged', risk: 'Extra setup time',
+  }
+  const second = { ...entry, decision_id: 'second', by: 'user', choice: 'Keep the scope' }
+  const outcome = {
+    kind: 'outcome', goal_id: autoId, at: '2026-11-05T11:28:00+08:00', decision_id: 'first',
+    action: 'Reran the failed check', result: 'All 12 checks passed',
+  }
+  const files = autoFiles()
+  const log = `${autoDir}/decisions.jsonl`
+  files[log] = [entry, second].map(row => JSON.stringify(row) + '\n').join('')
+  const clock = await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ text: /To decide/ })).toBeUndefined()
+  expect(await ui.find({ text: /Agent.*Switch workers/ })).toBeDefined()
+  expect(await ui.find({ text: /User.*Keep the scope/ })).toBeDefined()
+  expect(await ui.find({ text: /Why: Repeated timeouts/ })).toBeDefined()
+  expect(await ui.find({ text: /How to recover/ })).toBeUndefined()
+  await ui.press({ key: `auto/decision/${autoId}/first` })
+  expect(await ui.find({ text: /Outcome: Not recorded/ })).toBeDefined()
+  files[log] += JSON.stringify(outcome) + '\n'
+  Object.assign(files, autoFiles({ status: 'complete', ended_at: autoStart + 1800 }))
+  files[`${autoDir}/summary.md`] = '## Result\nRelease verified\n## Decisions\n- Duplicate note'
+  await clock.advance(5000)
+  expect(await ui.find({ text: /Auto decisions · 2/ })).toBeDefined()
+  for (const text of [/How to recover/, /run\/check/, /Retry unchanged/, /Extra setup time/, /Action: Reran/, /Outcome: All 12/, /11:28/])
+    expect(await ui.find({ text })).toBeDefined()
+  expect(await ui.find({ text: /Duplicate note|Not recorded|corrupt decision/ })).toBeUndefined()
+  await ui.press({ key: `auto/notes/${autoId}` })
+  expect(await ui.find({ text: /Duplicate note/ })).toBeDefined()
+  await ui.press({ key: `auto/decision/${autoId}/first` })
+  await ui.press({ key: `auto/decision/${autoId}/second` })
+  expect(await ui.find({ text: /Outcome: Not recorded/ })).toBeDefined()
+  expect(await ui.find({ text: /2 unverified/ })).toBeDefined()
+  expect(await ui.find({ text: /Action: Reran/ })).toBeUndefined()
+  await ui.press({ key: 'collapse-all' })
+  expect(await ui.find({ text: /Keep the scope|Release verified/ })).toBeUndefined()
+  await ui.press({ key: 'expand-all' })
+  expect(await ui.find({ text: /All 12 checks/ })).toBeDefined()
+  files[log] += JSON.stringify({ ...outcome, decision_id: 'second', goal_id: 'other', result: 'Wrong goal' }) + '\n'
+  await clock.advance(5000)
+  expect(await ui.find({ text: /Wrong goal/ })).toBeUndefined()
+  expect(await ui.find({ text: /corrupt decision/ })).toBeDefined()
+  expect(await ui.find({ text: /Auto decisions · 2/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('ended goals show decision notes from the report without guessing a count or an actor', async ($, on) => {
+  const files = autoFiles({ status: 'complete', ended_at: autoStart + 188 })
+  files[`${autoDir}/summary.md`] = [
+    '# Goal', '## Result', 'Checks passed', '## Evidence', 'Detailed evidence',
+    '## Decisions', '- Changed workers after a loop', '- Verified the retry', '## Usage', 'Private usage',
+  ].join('\n')
+  await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ text: /Auto decisions · from summary/ })).toBeDefined()
+  expect(await ui.find({ text: /Changed workers after a loop/ })).toBeDefined()
+  expect(await ui.find({ text: /Verified the retry/ })).toBeDefined()
+  expect(await ui.find({ text: /Result: Checks passed/ })).toBeDefined()
+  expect(await ui.find({ text: /Private usage|Detailed evidence|0 decisions|To decide|Agent ·/ })).toBeUndefined()
+  await ui.press({ key: 'auto/decisions' })
+  expect(await ui.find({ text: /Changed workers|Checks passed/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Auto prioritizes exceptions, preserves evidence and matches task files to the same goal', async ($, on) => {
+  const base = { goal_id: autoId, at: '2026-11-05T11:24:00+08:00' }
+  const decision = { ...base, kind: 'decision', by: 'agent', question: 'How?', why: 'Time limit' }
+  const outcome = { ...base, kind: 'outcome', action: 'Run checks', result: '12 passed', status: 'succeeded', evidence: 'npm test' }
+  const records = [
+    { ...decision, decision_id: 'a', choice: 'Use cache', task: 'run/old' },
+    { ...outcome, decision_id: 'a' },
+    { ...decision, decision_id: 'b', choice: 'Retry once', task: 'run/check', by: 'user' },
+    { ...outcome, decision_id: 'b', status: 'failed', result: 'Timeout', evidence: 'run/check/check.txt' },
+    { ...decision, decision_id: 'c', choice: 'Split work' },
+    { ...outcome, decision_id: 'c', evidence: '' },
+    { ...decision, decision_id: 'd', choice: 'Change tier', risk: 'Cost', task: 'run/build' },
+    { ...outcome, decision_id: 'd' },
+    { ...decision, decision_id: 'e', choice: 'Switch worker' },
+    { ...outcome, decision_id: 'e', status: 'unverified', result: 'Canceled before verification' },
+  ]
+  const files = {
+    ...autoFiles(), ...tree(R, { run: {
+      check: task('failed: done check failed', `goal_id=${autoId}\nlog_path=/h/errors/check.txt\n`),
+      build: task('done', `goal_id=${autoId}\nchanges=1 file\ncheck_timing={"wait_ms":0,"run_ms":1000}\n`),
+      old: task('failed', 'goal_id=old\nlog_path=/h/other/old.log\n'),
+    } }),
+    [`${R}/run/build/review.md`]: 'Verdict: Approved\n',
+    [`${autoDir}/decisions.jsonl`]: records.map(row => JSON.stringify(row) + '\n').join(''),
+  }
+  const clock = await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const buttons = async () => (await ui.findAll({ type: 'Button' })).map(b => b.text).join('\n')
+  expect(await buttons()).toMatch(/Retry once[\s\S]*Split work[\s\S]*Switch worker[\s\S]*Change tier[\s\S]*Use cache/)
+  expect(await ui.find({ text: /4 Agent · 1 User/ })).toBeDefined()
+  expect(await ui.find({ text: /2 succeeded.*1 failed.*1 pending.*1 unverified/ })).toBeDefined()
+  expect(await ui.find({ text: /corrupt decision/ })).toBeDefined()
+  expect(await ui.find({ text: /Outcome: Timeout/ })).toBeDefined()
+  expect(await ui.find({ text: /Risk: Cost/ })).toBeDefined()
+  await ui.press({ key: `auto/decision/${autoId}/b` })
+  expect(await ui.find({ text: /Evidence: run\/check\/check.txt/ })).toBeDefined()
+  expect(await ui.find({ text: /Log: \/h\/errors\/check.txt/ })).toBeDefined()
+  await ui.press({ key: `auto/decision/${autoId}/a` })
+  expect(await ui.find({ text: /Log: \/h\/other/ })).toBeUndefined()
+  await ui.press({ key: `auto/decision/${autoId}/d` })
+  expect(await ui.find({ text: /Review: run\/build\/review.md · reviewed/ })).toBeDefined()
+  expect(await ui.find({ text: /Check: run\/build\/check.txt/ })).toBeDefined()
+  files[`${autoDir}/decisions.jsonl`] += JSON.stringify({ ...outcome, decision_id: 'c' }) + '\n'
+  await clock.advance(5000)
+  expect(await ui.find({ text: /3 succeeded.*1 failed.*1 unverified/ })).toBeDefined()
+  expect(await ui.find({ text: /Evidence: run\/check\/check.txt/ })).toBeDefined()
+  files[`${autoDir}/decisions.jsonl`] += JSON.stringify({ ...decision, decision_id: 'f', choice: 'Await confirmation' }) + '\n'
+  await clock.advance(5000)
+  expect(await buttons()).toMatch(/Await confirmation[\s\S]*More decisions · 1/)
+  expect(await buttons()).not.toContain('Split work')
+  await ui.press({ key: `auto/more/${autoId}` })
+  expect(await buttons()).toContain('Split work')
+  await ui.unmount()
+})
+
+test('Auto keeps paths intact and limits the initial report notes', async ($, on) => {
+  const files = autoFiles({ status: 'complete', ended_at: autoStart + 100 })
+  const result = 'See src/core/parser.ts on feature/fix/parser at https://example.com/a/b'
+  const notes = Array.from({ length: 25 }, (_, i) => `- Note ${i + 1}`)
+  files[`${autoDir}/summary.md`] = ['## Result', result, '## Decisions', ...notes].join('\n')
+  await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: 100 } })
+  expect((await ui.find({ text: /^Result:/ }))?.text).toBe(`Result: ${result}`)
+  expect(await ui.find({ text: /Note 25/ })).toBeUndefined()
+  await ui.press({ key: `auto/notes/${autoId}` })
+  expect(await ui.find({ text: /Note 25/ })).toBeDefined()
+  await ui.press({ key: 'collapse-all' })
+  expect(await ui.find({ text: /Note 25|Result:/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Auto previews the result in two rows and folds it even with no decisions', async ($, on) => {
+  const files = autoFiles({ status: 'complete', ended_at: autoStart + 188, end_reason: 'Verified' })
+  files[`${autoDir}/summary.md`] = [
+    '# Auto goal summary', '', '## Result', '**Release verified.** ' + 'All checks passed. '.repeat(10),
+    '## Evidence', 'Full report',
+  ].join('\n')
+  await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const preview = async () => (await ui.findAll({ type: 'Text', text: /Result:|checks passed/ })).map(row => row.text)
+  const rows = await preview()
+  expect(rows).toHaveLength(2)
+  expect(rows[0]).toMatch(/^Result: Release verified\./)
+  expect(rows[1]).toMatch(/…$/)
+  for (const row of rows) expect(row.length).toBeLessThanOrEqual(PANE.props.bodyColumns)
+  expect(await ui.find({ text: /Auto goal summary|Full report|##/ })).toBeUndefined()
+  await ui.press({ key: 'auto/decisions' })
+  expect(await ui.find({ type: 'Button', text: /^▸ ∞ Auto decisions · 0$/ })).toBeDefined()
+  expect(await preview()).toEqual([])
+  await ui.press({ key: 'expand-all' })
+  expect(await preview()).toEqual(rows)
+  await ui.press({ key: 'collapse-all' })
+  expect(await preview()).toEqual([])
   await ui.unmount()
 })
 
@@ -2337,7 +2568,7 @@ test('ending hides the band prefix and freezes elapsed time and outcome colors e
     expect((await ui.find({ text: new RegExp(`^${word}$`) }))?.props.color).toBe(color)
     expect((await ui.find({ text: /^⏱ 3m08s$/ }))?.props.color).toBe('subtle')
     expect(await ui.find({ text: /left \(until/ })).toBeUndefined()
-    expect((await ui.find({ text: /^Summary: All work accounted for$/ }))?.props.color).toBe(color)
+    expect((await ui.find({ text: /^Result: All work accounted for$/ }))?.props.color).toBe(color)
   }
   await band.unmount()
   await ui.unmount()
