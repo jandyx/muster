@@ -204,7 +204,7 @@ declare module 'claude-code' {
       nudged: Shaped<string[]>
       sent: Shaped<Record<string, string>>
       folds: Shaped<Record<string, boolean>>
-      worktrees: Shaped<{ checkedMs: number; items: Worktree[] } | null>
+      worktrees: Shaped<{ checkedMs: number; items: Worktree[]; disk: Disk | null } | null>
       workers: Shaped<{ checkedMs: number; refreshing?: boolean; items: WorkerQuota[] } | null>
     }
   }
