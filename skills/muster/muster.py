@@ -49,12 +49,16 @@
                                               start a managed auto goal for <session>, archiving any ended goal
                                               (--budget-tokens is a pre-launch gate on recorded worker tokens, not
                                               an absolute ceiling)
-    muster.py auto cycle <session> progress|verified_wait|no_progress [--blocker KEY] [--acceptance K]
+    muster.py auto cycle <session> progress|verified_wait|no_progress [--goal-id ID] [--blocker KEY] [--acceptance K]
                                               record one auto loop cycle, update streaks and acceptance progress
-    muster.py auto decide <session> [--task T] [--question Q] [--choice C] --why W [--alternatives A] [--risk R]
-                                              atomically append one decision entry to decisions.jsonl
+    muster.py auto decide <session> [--goal-id ID] [--by agent|user] [--task T] [--question Q] [--choice C] --why W
+                                              [--alternatives A] [--risk R]
+                                              record a decision and print decision_id (with --by, supply goal id, question and choice)
+    muster.py auto outcome <session> <decision-id> [--goal-id ID] --action TEXT --result TEXT
+                                              [--status succeeded|failed|unverified] [--evidence TEXT]
+                                              append the action and observed result to the active goal's decision log
     muster.py auto status <session> [--json]  read-only live status (remaining time, tasks, attempts, worker tokens)
-    muster.py auto end <session> complete|blocked|stopped --reason TEXT [--summary-file PATH]
+    muster.py auto end <session> complete|blocked|stopped [--goal-id ID] --reason TEXT [--summary-file PATH]
                                               end an active auto goal and cancel its queued/running tasks (refuses
                                               runner-owned limit statuses and overwriting *_limited states)
     muster.py workers [--worker NAME] [--json] [--refresh]
@@ -3026,8 +3030,8 @@ def _auto_snapshot(st, directory, pieces, attempts, saved):
     """Outcomes follow the first counted attempt. Starts and usage follow each worker launch."""
     data = {field: sum(r[field] for r in pieces)
             for field in ("settled", "accepted", "open", "first_pass", "blocked", "check_failed")}
-    entries = _read_decisions_file(os.path.join(directory, "decisions.jsonl"))
-    data["decisions"] = sum(e.get("kind") == "decision" and e.get("goal_id") == st["id"] for e in entries)
+    entries = _read_decisions_file(os.path.join(directory, "decisions.jsonl"), st["id"])
+    data["decisions"] = sum(e["kind"] == "decision" for e in entries)
     tokens_in, tokens_out, usd, priced, complete = _auto_attempt_usage(attempts)
     # Subtract surviving attempts from each saved aggregate. Their usage follows their own goal.
     recorded = len(attempts)
@@ -3581,8 +3585,12 @@ def _append_jsonl_line(path, obj):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o666)
+    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o666)
     try:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            # Never commit a torn row, even if its JSON happened to be complete.
+            line = b"!\n" + line
         view = memoryview(line)
         written = 0
         while written < len(line):
@@ -3630,7 +3638,7 @@ def _validate_auto_state_dict(st, session=None):
     return None
 
 
-def load_auto_state(runs, session):
+def load_auto_state(runs, session, goal_id=None):
     """Return (state_dict, None) if valid, (None, None) if no auto dir exists, or (None, error) if broken."""
     if not _valid_session_id(session):
         return None, f"invalid session id {session!r}"
@@ -3649,6 +3657,8 @@ def load_auto_state(runs, session):
     why = _validate_auto_state_dict(st, session=session)
     if why:
         return None, f"invalid {sp}: {why}"
+    if goal_id is not None and st["id"] != goal_id:
+        return None, "auto goal id does not match the current goal"
     if not os.path.isfile(gp):
         return None, f"missing {gp}"
     try:
@@ -3822,37 +3832,81 @@ def auto_goal_usage(runs, goal_id):
 
 
 def read_auto_decisions(runs, session):
-    """Read `decisions.jsonl`, preserving valid entries and marking malformed lines as corrupt."""
-    try:
-        path = auto_decisions_path(runs, session)
-    except ValueError:
+    """Return committed entries for the current goal, flagging invalid rows."""
+    st, _ = load_auto_state(runs, session)
+    if st is None:
         return []
-    return _read_decisions_file(path)
+    return _read_decisions_file(auto_decisions_path(runs, session), st["id"])
 
 
-def _read_decisions_file(path):
+def _nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _valid_auto_entry(row, goal_id):
+    if not isinstance(row, dict) or row.get("goal_id") != goal_id or not _nonblank(row.get("at")):
+        return False
+    if "decision_id" in row and not _nonblank(row["decision_id"]):
+        return False
+    if row.get("kind") == "decision":
+        if not all(isinstance(row.get(k), str) for k in ("question", "choice")) or not _nonblank(row.get("why")):
+            return False
+        if not all(isinstance(row.get(k, ""), str) for k in ("task", "alternatives", "risk")):
+            return False
+        return "by" not in row or (row["by"] in ("agent", "user") and "decision_id" in row
+                                   and _nonblank(row["question"]) and _nonblank(row["choice"]))
+    if row.get("kind") != "outcome" or "decision_id" not in row:
+        return False
+    if not _nonblank(row.get("action")) or not _nonblank(row.get("result")):
+        return False
+    if "evidence" in row and not _nonblank(row["evidence"]):
+        return False
+    if "status" not in row or row["status"] == "unverified":
+        return True
+    return row["status"] in ("succeeded", "failed") and "evidence" in row
+
+
+def _read_decisions_file(path, goal_id, *, strict=False):
     entries = []
-    if not os.path.isfile(path):
-        return entries
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise OSError("decision log is not a regular file")
+        with open(path, "rb") as f:
             lines = f.readlines()
+    except FileNotFoundError:
+        return []
     except OSError:
-        return entries
+        if strict:
+            raise
+        return [{"kind": "corrupt", "line": 0}]
+    seen, finished = set(), set()
     for lineno, raw in enumerate(lines, 1):
-        s = raw.strip()
-        if not s:
+        if not raw.endswith(b"\n"):
+            break
+        if not raw.strip():
             continue
         try:
-            obj = json.loads(s)
-        except ValueError:
-            entries.append({"kind": "corrupt", "line": lineno, "raw": short(s, 200)})
-            continue
-        if not isinstance(obj, dict):
-            entries.append({"kind": "corrupt", "line": lineno, "raw": short(s, 200)})
-            continue
-        entries.append(obj)
+            row = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            row = None
+        if _valid_auto_entry(row, goal_id):
+            key = row.get("decision_id")
+            if row["kind"] == "decision" and (key is None or key not in seen):
+                seen.add(key)
+                entries.append(row)
+                continue
+            if row["kind"] == "outcome" and key in seen and key not in finished:
+                finished.add(key)
+                entries.append(row)
+                continue
+        entries.append({"kind": "corrupt", "line": lineno})
     return entries
+
+
+def _pending_decisions(entries):
+    finished = {e["decision_id"] for e in entries if e["kind"] == "outcome"}
+    return [e["decision_id"] for e in entries if e["kind"] == "decision" and "by" in e
+            and e["decision_id"] not in finished]
 
 
 def _flip_auto_terminal_locked(runs, session, st, new_status, reason, now_ts=None):
@@ -4082,7 +4136,7 @@ def auto_start(cfg, session, goal_file, *, title=None, hours=None, until=None,
     return 0
 
 
-def auto_cycle(cfg, session, kind, *, blocker=None, acceptance=None, now_ts=None):
+def auto_cycle(cfg, session, kind, *, blocker=None, acceptance=None, goal_id=None, now_ts=None):
     if not _valid_session_id(session):
         print(f"muster: invalid session id {session!r}", file=sys.stderr)
         return 1
@@ -4098,11 +4152,11 @@ def auto_cycle(cfg, session, kind, *, blocker=None, acceptance=None, now_ts=None
     if acceptance is not None and (type(acceptance) is not int or acceptance < 0):
         print(f"muster: --acceptance must be a non-negative integer, got {acceptance!r}", file=sys.stderr)
         return 1
-    ts = time.time() if now_ts is None else float(now_ts)
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
     cancel_id, cancel_reason = None, ""
     with _runs_lock(runs):
-        st, err = load_auto_state(runs, session)
+        ts = time.time() if now_ts is None else float(now_ts)
+        st, err = load_auto_state(runs, session, goal_id)
         if st is None:
             print(f"muster: {err or f'no auto goal for session {session}'}", file=sys.stderr)
             return 1
@@ -4157,18 +4211,70 @@ def auto_cycle(cfg, session, kind, *, blocker=None, acceptance=None, now_ts=None
     return 0
 
 
-def auto_decide(cfg, session, *, why, question="", choice="", alternatives="", risk="", task="", now_ts=None):
+def auto_decide(cfg, session, *, why, question="", choice="", alternatives="", risk="", task="", by=None,
+                goal_id=None, now_ts=None):
+    if not _nonblank(why):
+        print("muster: --why is required and must not be empty", file=sys.stderr)
+        return 1
+    entry = {
+        "kind": "decision", "decision_id": os.urandom(8).hex(), "task": task or "",
+        "question": question or "", "choice": choice or "", "why": why.strip(),
+        "alternatives": alternatives or "", "risk": risk or "",
+    }
+    if by is not None:
+        if not _nonblank(goal_id):
+            print("muster: --by requires --goal-id", file=sys.stderr)
+            return 1
+        if by not in ("agent", "user"):
+            print("muster: --by must be agent or user", file=sys.stderr)
+            return 1
+        if not _nonblank(question) or not _nonblank(choice):
+            print("muster: --by requires a nonempty --question and --choice", file=sys.stderr)
+            return 1
+        entry["by"] = by
+    return _append_auto_entry(cfg, session, entry, goal_id, now_ts)
+
+
+def auto_outcome(cfg, session, decision_id, *, action, result, goal_id=None, status=None, evidence=None, now_ts=None):
+    if not all(map(_nonblank, (decision_id, action, result))):
+        print("muster: auto outcome requires a decision id, --action and --result", file=sys.stderr)
+        return 1
+    entry = {"kind": "outcome", "decision_id": decision_id, "action": action.strip(), "result": result.strip()}
+    if status is not None:
+        entry["status"] = status
+    if evidence is not None:
+        entry["evidence"] = evidence
+    return _append_auto_entry(cfg, session, entry, goal_id, now_ts)
+
+
+def _decision_task_matches(runs, task, session, goal_id):
+    parts = task.split("/")
+    if len(parts) != 2 or any(not _valid_session_id(part) or part.startswith(".") for part in parts):
+        return False
+    directory = os.path.join(os.path.realpath(runs), task)
+    meta = os.path.join(directory, "meta")
+    if os.path.realpath(meta) != meta:
+        return False
+    try:
+        if not stat.S_ISREG(os.lstat(meta).st_mode):
+            return False
+    except FileNotFoundError:
+        return True  # A decision can precede dispatch.
+    except OSError:
+        return False
+    fields = read_meta(directory)
+    return fields.get("session") == session and fields.get("goal_id") == goal_id
+
+
+def _append_auto_entry(cfg, session, entry, goal_id, now_ts):
     if not _valid_session_id(session):
         print(f"muster: invalid session id {session!r}", file=sys.stderr)
         return 1
-    if not isinstance(why, str) or not why.strip():
-        print("muster: --why is required and must not be empty", file=sys.stderr)
-        return 1
-    ts = time.time() if now_ts is None else float(now_ts)
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
     cancel_id, cancel_reason = None, ""
     with _runs_lock(runs):
-        st, err = load_auto_state(runs, session)
+        ts = time.time() if now_ts is None else float(now_ts)
+        st, err = load_auto_state(runs, session, goal_id)
         if st is None:
             print(f"muster: {err or f'no auto goal for session {session}'}", file=sys.stderr)
             return 1
@@ -4178,32 +4284,36 @@ def auto_decide(cfg, session, *, why, question="", choice="", alternatives="", r
         elif st["status"] == AUTO_ACTIVE and ts >= st["deadline_at"]:
             _flip_auto_terminal_locked(runs, session, st, "time_limited", "deadline reached", now_ts=ts)
             cancel_id, cancel_reason = st["id"], "auto deadline"
-        if st["status"] != AUTO_ACTIVE:
-            end_st = st["status"]
-            gid = st["id"]
-        else:
-            at_str = datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
-            entry = {
-                "kind": "decision",
-                "goal_id": st["id"],
-                "at": at_str,
-                "task": task or "",
-                "question": question or "",
-                "choice": choice or "",
-                "why": why.strip(),
-                "alternatives": alternatives or "",
-                "risk": risk or "",
-            }
-            _append_jsonl_line(auto_decisions_path(runs, session), entry)
-            end_st = None
-            gid = st["id"]
+        gid = st["id"]
+        if st["status"] == AUTO_ACTIVE:
+            entry["goal_id"] = gid
+            entry["at"] = datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+            if not _valid_auto_entry(entry, gid):
+                print("muster: invalid decision or outcome. Use succeeded or failed with --evidence, or unverified.",
+                      file=sys.stderr)
+                return 1
+            if "by" in entry and entry["task"] and not _decision_task_matches(runs, entry["task"], session, gid):
+                print("muster: invalid --task or task belongs to a different session or goal", file=sys.stderr)
+                return 1
+            path = auto_decisions_path(runs, session)
+            try:
+                entries = _read_decisions_file(path, gid, strict=True)
+                linked = [e["kind"] for e in entries if e.get("decision_id") == entry["decision_id"]]
+                if linked != (["decision"] if entry["kind"] == "outcome" else []):
+                    print("muster: unknown decision or duplicate decision or outcome for this goal", file=sys.stderr)
+                    return 1
+                _append_jsonl_line(path, entry)
+            except OSError as e:
+                print(f"muster: cannot update decision log: {e}", file=sys.stderr)
+                return 1
     if cancel_id:
         _cancel_goal_tasks(runs, cancel_id, cancel_reason, cfg=cfg)
         _record_auto_ledger(cfg)
-    if end_st is not None:
-        print(f"muster: auto goal {gid} is {end_st}, not active", file=sys.stderr)
+    if st["status"] != AUTO_ACTIVE:
+        print(f"muster: auto goal {gid} is {st['status']}, not active", file=sys.stderr)
         return 1
-    print(f"decision recorded for {gid}")
+    print(f"{entry['kind']} recorded for {gid}")
+    print(f"decision_id={entry['decision_id']}")
     return 0
 
 
@@ -4238,9 +4348,9 @@ def auto_status(cfg, session, *, as_json=False, now_ts=None):
     usage = auto_goal_usage(runs, st["id"])
     budget_tokens = st["budget_tokens"]
     budget_remaining = max(0, budget_tokens - usage["tokens_used"]) if budget_tokens is not None else None
-    raw_decisions = read_auto_decisions(runs, session)
-    decisions_valid = [e for e in raw_decisions if e.get("kind") != "corrupt"
-                       and (not e.get("goal_id") or e.get("goal_id") == st["id"])]
+    raw_decisions = _read_decisions_file(auto_decisions_path(runs, session), st["id"])
+    decisions_valid = [e for e in raw_decisions if e["kind"] == "decision"]
+    pending = _pending_decisions(raw_decisions)
     decisions_corrupt = [e for e in raw_decisions if e.get("kind") == "corrupt"]
     title = st.get("title") or _goal_title(auto_goal_path(runs, session))
     payload = {
@@ -4279,6 +4389,7 @@ def auto_status(cfg, session, *, as_json=False, now_ts=None):
         "blocker_streak": st["blocker_streak"],
         "no_progress": st["no_progress"],
         "decisions": len(decisions_valid),
+        "pending_decisions": pending,
         "decisions_corrupt": len(decisions_corrupt),
         "ended": st["ended"],
         "ended_at": st["ended_at"],
@@ -4308,12 +4419,13 @@ def auto_status(cfg, session, *, as_json=False, now_ts=None):
     cycle_part = st["last_cycle_kind"] or "-"
     blocker_part = f"{st['blocker_key']} ({st['blocker_streak']}/3)" if st["blocker_key"] else "none"
     dec_part = f"{len(decisions_valid)}" + (f" ({len(decisions_corrupt)} corrupt)" if decisions_corrupt else "")
-    lines.append(f"cycle: {cycle_part} · no-progress: {st['no_progress']}/3 · blocker: {blocker_part} · decisions: {dec_part}")
+    lines.append(f"cycle: {cycle_part} · no-progress: {st['no_progress']}/3 · blocker: {blocker_part} · decisions: {dec_part}"
+                 f" · pending decisions: {len(pending)}")
     print("\n".join(lines))
     return 0
 
 
-def auto_end(cfg, session, target_status, *, reason, summary_file=None, now_ts=None):
+def auto_end(cfg, session, target_status, *, reason, summary_file=None, goal_id=None, now_ts=None):
     if not _valid_session_id(session):
         print(f"muster: invalid session id {session!r}", file=sys.stderr)
         return 1
@@ -4340,12 +4452,12 @@ def auto_end(cfg, session, target_status, *, reason, summary_file=None, now_ts=N
         except OSError as e:
             print(f"muster: cannot read --summary-file {summary_file}: {e}", file=sys.stderr)
             return 1
-    ts = time.time() if now_ts is None else float(now_ts)
     runs = expand(cfg.get("runsDir", "~/.muster/runs"))
     expired_id = None
     ended_id = None
     with _runs_lock(runs):
-        st, err = load_auto_state(runs, session)
+        ts = time.time() if now_ts is None else float(now_ts)
+        st, err = load_auto_state(runs, session, goal_id)
         if st is None:
             print(f"muster: {err or f'no auto goal for session {session}'}", file=sys.stderr)
             return 1
@@ -4365,6 +4477,15 @@ def auto_end(cfg, session, target_status, *, reason, summary_file=None, now_ts=N
                       f"({st['acceptance_done']}/{st['acceptance_total']}); verify and update via auto cycle --acceptance, or end blocked",
                       file=sys.stderr)
                 return 1
+            if target_status == "complete":
+                try:
+                    entries = _read_decisions_file(auto_decisions_path(runs, session), st["id"], strict=True)
+                except OSError as e:
+                    print(f"muster: cannot verify decision log: {e}", file=sys.stderr)
+                    return 1
+                if _pending_decisions(entries):
+                    print("muster: pending decisions require auto outcome before completion", file=sys.stderr)
+                    return 1
             if summary_bytes is not None:
                 _atomic_write_bytes(auto_summary_path(runs, session), summary_bytes)
             _flip_auto_terminal_locked(runs, session, st, target_status, clean_reason, now_ts=ts)
@@ -4455,7 +4576,7 @@ def _auto_cli(cfg, args):
             print("muster: auto cycle: missing cycle kind (progress|verified_wait|no_progress)", file=sys.stderr)
             return 1
         kind = rest[0]
-        opts, err = _parse_cli_opts(rest[1:], ("--blocker", "--acceptance"))
+        opts, err = _parse_cli_opts(rest[1:], ("--goal-id", "--blocker", "--acceptance"))
         if err:
             print(f"muster: auto cycle: {err}", file=sys.stderr)
             return 1
@@ -4463,15 +4584,28 @@ def _auto_cli(cfg, args):
         if err:
             print(f"muster: auto cycle: {err}", file=sys.stderr)
             return 1
-        return auto_cycle(cfg, session, kind, blocker=opts.get("--blocker"), acceptance=acceptance)
+        return auto_cycle(cfg, session, kind, blocker=opts.get("--blocker"), acceptance=acceptance,
+                          goal_id=opts.get("--goal-id"))
     if sub == "decide":
-        opts, err = _parse_cli_opts(rest, ("--task", "--question", "--choice", "--why", "--alternatives", "--risk"))
+        opts, err = _parse_cli_opts(rest, ("--goal-id", "--by", "--task", "--question", "--choice", "--why",
+                                           "--alternatives", "--risk"))
         if err:
             print(f"muster: auto decide: {err}", file=sys.stderr)
             return 1
         return auto_decide(cfg, session, why=opts.get("--why", ""), question=opts.get("--question", ""),
                            choice=opts.get("--choice", ""), alternatives=opts.get("--alternatives", ""),
-                           risk=opts.get("--risk", ""), task=opts.get("--task", ""))
+                           risk=opts.get("--risk", ""), task=opts.get("--task", ""), by=opts.get("--by"),
+                           goal_id=opts.get("--goal-id"))
+    if sub == "outcome":
+        if not rest:
+            print("muster: auto outcome: missing decision id", file=sys.stderr)
+            return 1
+        opts, err = _parse_cli_opts(rest[1:], ("--goal-id", "--action", "--result", "--status", "--evidence"))
+        if err:
+            print(f"muster: auto outcome: {err}", file=sys.stderr)
+            return 1
+        return auto_outcome(cfg, session, rest[0], action=opts.get("--action"), result=opts.get("--result"),
+                            goal_id=opts.get("--goal-id"), status=opts.get("--status"), evidence=opts.get("--evidence"))
     if sub == "status":
         opts, err = _parse_cli_opts(rest, (), ("--json",))
         if err:
@@ -4483,12 +4617,12 @@ def _auto_cli(cfg, args):
             print("muster: auto end: missing status (complete|blocked|stopped)", file=sys.stderr)
             return 1
         target_status = rest[0]
-        opts, err = _parse_cli_opts(rest[1:], ("--reason", "--summary-file"))
+        opts, err = _parse_cli_opts(rest[1:], ("--goal-id", "--reason", "--summary-file"))
         if err:
             print(f"muster: auto end: {err}", file=sys.stderr)
             return 1
         return auto_end(cfg, session, target_status, reason=opts.get("--reason", ""),
-                        summary_file=opts.get("--summary-file"))
+                        summary_file=opts.get("--summary-file"), goal_id=opts.get("--goal-id"))
     sys.exit(__doc__)
 
 

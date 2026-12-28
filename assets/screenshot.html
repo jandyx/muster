@@ -14,10 +14,11 @@
   .bar { height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 16px; background: #1f2030; border-bottom: 1px solid var(--line); }
   .dot { width: 12px; height: 12px; border-radius: 50%; }
   .title { flex: 1; text-align: center; color: var(--dim); font-size: 13px; margin-right: 60px; }
-  .body { display: grid; grid-template-columns: 1fr 836px; height: 1402px; }
+  .body { display: grid; grid-template-columns: 1fr 836px; height: 1447px; }
   .left { padding: 20px 26px; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
   .right { padding: 14px 20px; background: var(--win); overflow: hidden; }
   .grow { flex: 1; }
+  .later { margin: 40px 0 0; padding: 16px 20px; border: 1px solid var(--line); border-radius: 6px; }
   .dim { color: var(--dim); } .b { font-weight: 700; } .g { color: var(--green); } .y { color: var(--yellow); }
   .r { color: var(--red); } .c { color: var(--cyan); } .w1 { color: var(--w1); font-weight: 700; } .w2 { color: var(--w2); font-weight: 700; }
   .w3 { color: var(--w3); font-weight: 700; } .sub { color: var(--usd-sub); font-weight: 700; } .bill { color: var(--usd-bill); font-weight: 700; }
@@ -60,6 +61,36 @@
       <div style="margin-top:10px"><span class="g">●</span> <span class="dim">Background task finished:</span> A · codex-work · done · <span class="g">check pass</span></div>
       <div><span class="bullet">●</span> A's diff touches tests <span class="dim">(tests_touched: tests/registry.test.ts)</span>, so a fresh reviewer is reading all of it <span class="dim">(4 files +210 -38)</span> before A counts as done.</div>
       <div class="dim" style="margin-left:18px">Waiting on C and the review. <span class="c">/muster-panel</span> shows both.</div>
+      <pre class="later"><span class="dim">Muster pane after completion</span>
+
+<span class="b">∞ Auto mode</span> · <span class="g b">Goal met</span> · <span class="dim">⏱ 18m</span>
+  Profile and tier the test suite
+
+<span class="b">▾ <span class="auto">∞</span> Auto decisions · 2</span>
+  <span class="dim">2 Agent · 2 succeeded</span>
+  <span class="b">▾ <span class="g">✓</span> 16:41 · Agent · Follow imports across packages</span>
+    <span class="dim">Question: </span>Which tests should run when a shared fixture changes?
+    <span class="dim">Choice: </span>Follow imports across packages
+    <span class="dim">Why: </span>A shared fixture can change tests outside its own package.
+    <span class="dim">Alternatives: </span>Run only the edited package or run every suite.
+    <span class="dim">Risk: </span>Dynamic imports can hide a dependency.
+    <span class="dim">Action: </span>Added an import graph and a fallback for dynamic imports.
+    <span class="dim">Status: </span>succeeded
+    <span class="dim">Outcome: </span>All 12 selection tests passed, including the shared fixture case.
+    <span class="dim">Evidence: </span>npm test -- tests/affected (12/12)
+    <span class="dim">Task: </span>20261117-1635-test-tiering/c
+    <span class="dim">Task status: </span>done
+    <span class="dim">Review: </span>20261117-1635-test-tiering/c/review.md · reviewed
+    <span class="dim">Check: </span>20261117-1635-test-tiering/c/check.txt
+    <span class="dim">Decided: </span>2026-11-17T16:41:00+00:00
+    <span class="dim">Outcome logged: </span>2026-11-17T16:53:00+00:00
+  <span class="b">▸ <span class="g">✓</span> 16:36 · Agent · Use recorded timings</span>
+    <span class="dim">Why: The last full run covered every suite on the same machine.</span>
+  <span class="dim">▸ Summary notes · 2</span>
+<span class="g">Result: Verified all three checks. The 20 slowest tests now have tier assignments, and
+test-affected follows shared fixtures across packages. Registry checks passed on the full…</span>
+
+▸ 20261117-1635-test-tiering <span class="dim">3 done</span></pre>
       <div class="grow"></div>
       <pre><span class="auto">∞ auto</span> <span class="c b">⇉ muster </span><span class="g">━━━</span><span class="dim">────── 1/3 </span><span class="y">… test-affected command</span> <span class="w3">deepseek</span><span class="dim"> 6m02s  </span><span class="g">✓1 </span><span class="y">1 unreviewed </span><span class="dim">· /muster-panel</span></pre>
     </div>
@@ -84,10 +115,12 @@
 <span class="dim">  </span><span class="w3">deepseek  </span>  <span class="w3" style="font-weight:400">━━</span><span class="dim">────────   10%  93 tok/s  88% cached</span>
 
 <span class="b">▾ <span class="auto">∞</span> Auto decisions · 2</span>
-  <span class="dim">16:36  20261117-1635-test-tiering/b</span>  Use recorded timings
-    <span class="dim">The last full run covered every suite on the same machine.</span>
-  <span class="dim">16:41  20261117-1635-test-tiering/c</span>  Follow imports across packages
-    <span class="dim">A shared fixture can change tests outside its own package.</span>
+  <span class="dim">2 Agent · 1 succeeded · 1 pending</span>
+  <span class="b">▸ <span class="y">○</span> 16:41 · Agent · Follow imports across packages</span>
+    <span class="dim">Why: A shared fixture can change tests outside its own package.</span>
+    <span class="dim">Risk: Dynamic imports can hide a dependency.</span>
+  <span class="b">▸ <span class="g">✓</span> 16:36 · Agent · Use recorded timings</span>
+    <span class="dim">Why: The last full run covered every suite on the same machine.</span>
 
 ▾ Claude agents <span class="dim">1 running · 0 done · 0 failed</span>
 
