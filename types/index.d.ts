@@ -192,9 +192,12 @@ export type Agent = {
   name?: string
 }
 
+export type ThemeState = { applied: string; preview: string | null }
+
 declare module 'claude-code' {
   interface PluginState {
     'muster': {
+      theme: Shaped<ThemeState>
       runs: Shaped<Run[]>
       auto: Shaped<AutoGoal | null>
       stats: Shaped<StatsState | null>

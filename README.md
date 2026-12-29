@@ -123,6 +123,7 @@ Install and configure Muster (https://github.com/jandyx/muster) for me:
 ```jsonc
 {
   "runsDir": "~/.muster/runs",                 // where every run is recorded
+  "theme": "default",                         // built-in or custom theme ID
   "workers": {
     "codex":      { "type": "codex",  "codexHome": "~/.codex" },
     "codex-work": { "type": "codex",  "codexHome": "~/.codex-homes/work", "args": ["-m", "gpt-6-astra"] },
@@ -283,6 +284,57 @@ Run `/muster-panel` to open the pane and give it keyboard focus, even with no ta
 
 **Want the pane on the right?** [Claude Code places the pane](https://code.claude.com/docs/en/plugins/mods/interface) beside the conversation in a wide fullscreen terminal, or above the prompt otherwise. Maximizing the window alone does not switch renderers. Run `/tui` to check the mode. If it says classic, run [`/tui fullscreen`](https://code.claude.com/docs/en/fullscreen), then reopen `/muster-panel` after the session reloads.
 
+### Choose a theme
+
+Run `/muster-theme` without arguments or select **Theme** in the pane. The dot marks the applied theme. Move the arrow with ↑ or ↓ to preview a different one. Press Enter to apply or Esc to cancel. You can also click a name, then **Apply** or **Cancel**. Closing the pane discards a preview.
+
+Preview changes the pane, the band above the prompt and `/muster-stats` together. The chooser includes sample statuses even before the first run. To skip the chooser, run `/muster-theme light`, `/muster-theme dark`, `/muster-theme default` or supply a custom theme ID.
+
+**Default** uses blue for Running, amber for Needs review and purple for To decide. **Light** and **Dark** adjust accents, secondary text and worker colors for light and dark backgrounds. Claude Code and your terminal supply the actual colors and background. Switching a Muster theme leaves the rest of Claude Code unchanged.
+
+Applying a theme lasts for this session. Set the top-level `"theme": "dark"` in `~/.muster/config.json` or the file named by `MUSTER_CONFIG` to choose the startup theme. Missing or invalid selections fall back to `default`.
+
+### Add a custom theme
+
+Add a `themes` object alongside `workers` in your config. Each entry inherits a built-in palette and overrides only the roles you specify. For example, these top-level fields add **ocean** to the chooser and select it at startup.
+
+```json
+{
+  "theme": "ocean",
+  "themes": {
+    "ocean": {
+      "extends": "dark",
+      "tokens": {
+        "running": "ide",
+        "needsReview": "claude",
+        "toDecide": "permission"
+      }
+    }
+  }
+}
+```
+
+Start a new session after editing the file. Preview **ocean** from the list or apply it with `/muster-theme ocean`. The [example config](examples/config.example.json) includes this palette and keeps `default` selected. Muster skips invalid entries independently. Run `python3 <plugin>/skills/muster/muster.py doctor` to see which entries need attention.
+
+| Field | Contract |
+|---|---|
+| Theme ID | 1–32 lowercase ASCII letters, digits or hyphens, starting with a letter. Built-in IDs and `constructor` are reserved. |
+| `extends` | Optional. Choose `default`, `light` or `dark`. Omit it to inherit `default`. |
+| `tokens` | Map the roles below to named colors. After inheritance, use distinct keys for `running`, `queued`, `needsReview` and `toDecide`. |
+| `workers` | Optional array of eight distinct named colors, in slot order. The same worker uses the same slot across views. |
+
+Supply at least one token override or a worker palette. The three fields above are the only ones accepted inside a definition.
+
+| Role | Tokens |
+|---|---|
+| Text and controls | `plain`, `text`, `muted`, `inactive`, `selected`, `brand` |
+| Tasks and agents | `running`, `queued`, `failed`, `needsFixes`, `needsReview`, `done` |
+| Inbox and Auto | `toDecide`, `decided`, `auto`, `waiting` |
+| Health and limits | `positive`, `caution`, `critical` |
+| Prices and stats | `metered`, `subscription`, `statsAccent`, `statsHighlight` |
+
+Allowed color names are `text`, `inverseText`, `inactive`, `subtle`, `suggestion`, `remember`, `success`, `error`, `warning`, `merged`, `claude`, `permission`, `planMode`, `autoAccept`, `promptBorder`, `bashBorder`, `ide`, `cyan`, `red` and `green`. Host themes may draw different keys alike. Check the preview on your terminal. Custom themes contain only data. Raw RGB, hex, escape sequences and scripts are unsupported.
+
 ### Reading quota
 
 Press `r` to refresh all workers. The pane also refreshes every five minutes. These two rows show different units:
@@ -320,6 +372,7 @@ Above the runs, **Claude agents** lists the subagents this Claude Code session s
 | Key | Does |
 |---|---|
 | `/muster-panel` | open and focus the pane |
+| `/muster-theme [name]` | preview themes, or apply a named theme directly |
 | `ctrl+x`, then `tab` | move focus between the band and the pane |
 | `↑` `↓` | scroll |
 | `tab` · `enter` | move between runs · fold or unfold one |

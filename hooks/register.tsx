@@ -1,13 +1,15 @@
 import { atom, read, update } from 'claude-code'
 import type { CommandSpec, EngineInterface, PromptOrigin, Register } from 'claude-code'
+import { themeCatalog, themeKey, themeLabel, themes, workerStyle, type Tone } from './theme'
 
-import type { Agent, AutoDecision, AutoGoal, AutoState, Decision, Run, StatsState, StatsTable, StatsView, Task, TaskCtx, Usage, WorkerBalance, WorkerQuota, WorkerWindow, Worktree, Disk } from '../types'
+import type { ThemeState, Agent, AutoDecision, AutoGoal, AutoState, Decision, Run, StatsState, StatsTable, StatsView, Task, TaskCtx, Usage, WorkerBalance, WorkerQuota, WorkerWindow, Worktree, Disk } from '../types'
 
 const PANE = 'muster'
 const TITLE = 'Muster'
 const POLL_MS = 5000
 
 // Change a tag when its value's fields change, so a reload declines old values.
+const themeAtom = atom({ plugin: 'muster', key: 'theme' } as const, { applied: 'default', preview: null }, { shape: 'theme-2' })
 const runsAtom = atom({ plugin: 'muster', key: 'runs' } as const, [], { shape: 'runs-21' })
 const autoAtom = atom({ plugin: 'muster', key: 'auto' } as const, null, { shape: 'auto-3' })
 const STATS_TABLES = ['Repos', 'Workers', 'Models'] as const
@@ -104,12 +106,12 @@ const isQueued = (t: Task) => !isRunning(t) && !isFinished(t)
 const isActive = (t: Task) => isRunning(t) || isQueued(t)
 const safeSession = (id: string) => !!id && !/[\\/]/.test(id) && !id.includes('..')
 const autoOutcomes = {
-  complete: ['Goal met', 'success'],
-  blocked: ['Needs you', 'error'],
-  time_limited: ['Time reached', 'warning'],
-  task_limited: ['Task limit reached', 'warning'],
-  budget_limited: ['Budget reached', 'error'],
-  stopped: ['Stopped', 'subtle'],
+  complete: ['Goal met', 'positive'],
+  blocked: ['Needs you', 'critical'],
+  time_limited: ['Time reached', 'caution'],
+  task_limited: ['Task limit reached', 'caution'],
+  budget_limited: ['Budget reached', 'critical'],
+  stopped: ['Stopped', 'inactive'],
 } as const
 
 const parseAutoState = (text: string, session: string): AutoState | null => {
@@ -177,10 +179,10 @@ const parseAutoDecisions = (text: string, id: string) => {
 
 const DECISION_PREVIEW = 5
 const decisionStates = {
-  failed: { mark: '✗', color: 'error', order: 0 },
-  pending: { mark: '○', color: 'warning', order: 1 },
-  unverified: { mark: '?', color: 'warning', order: 2 },
-  succeeded: { mark: '✓', color: 'success', order: 4 },
+  failed: { mark: '✗', tone: 'critical', order: 0 },
+  pending: { mark: '○', tone: 'caution', order: 1 },
+  unverified: { mark: '?', tone: 'caution', order: 2 },
+  succeeded: { mark: '✓', tone: 'positive', order: 4 },
 } as const
 
 const decisionHistory = (auto: AutoGoal) => {
@@ -193,9 +195,9 @@ const decisionHistory = (auto: AutoGoal) => {
     const status = d.outcome?.status ?? (pending ? 'pending' : 'unverified')
     actors[actor]++
     counts[status]++
-    const { mark, color, order } = decisionStates[status]
+    const { mark, tone, order } = decisionStates[status]
     const priority = status === 'succeeded' && d.risk?.trim() ? 3 : order
-    return [{ d, index, actor, status, mark, color, priority }]
+    return [{ d, index, actor, status, mark, tone, priority }]
   })
   const totals = (values: Record<string, number>) => Object.entries(values)
     .filter(([, count]) => count > 0).map(([name, count]) => `${count} ${name}`).join(' · ')
@@ -290,20 +292,21 @@ const inboxOf = (runs: Run[], attempts: Lineage, sent: Record<string, string>): 
   decisionsOf(runs, sent).filter(i => i.decision.decided === '' && attempts.latest.has(i.task))
 // Answered questions, from every attempt: a rerun does not erase what the user chose.
 const decidedOf = (runs: Run[], sent: Record<string, string>) => decisionsOf(runs, sent).filter(i => i.decision.decided !== '')
+
 // Pane sections inside a run, in display order; a task falls into the first whose test it passes.
-const SECTIONS: [string, string | undefined, (t: Task) => boolean][] = [
-  ['Running', 'yellow', isRunning],
-  ['Queued', 'cyan', isQueued],
-  ['Failed', 'red', isFailed],
-  ['Needs fixes', 'error', needsFixes],
-  ['Needs review', 'warning', needsReview],
-  ['Canceled', undefined, isCanceled],
-  ['Done', 'green', () => true],
+const SECTIONS: [string, Tone, (t: Task) => boolean][] = [
+  ['Running', 'running', isRunning],
+  ['Queued', 'queued', isQueued],
+  ['Failed', 'failed', isFailed],
+  ['Needs fixes', 'needsFixes', needsFixes],
+  ['Needs review', 'needsReview', needsReview],
+  ['Canceled', 'plain', isCanceled],
+  ['Done', 'done', () => true],
   // Filled from retriedAttempts, which needs the whole run; folded until opened.
-  ['Retried', undefined, () => false],
+  ['Retried', 'plain', () => false],
 ]
+const sectionFor = (t: Task) => SECTIONS.find(([, , test]) => test(t))!
 const mark = (t: Task) => (needsFixes(t) ? '!' : needsReview(t) ? '◇' : t.status === 'done' ? '✓' : isRunning(t) ? '…' : isFailed(t) ? '✗' : isCanceled(t) ? '⊘' : '○')
-const markColor = (t: Task) => (needsFixes(t) ? 'error' : needsReview(t) ? 'warning' : t.status === 'done' ? 'green' : isRunning(t) ? 'yellow' : isFailed(t) ? 'red' : isQueued(t) ? 'cyan' : undefined)
 
 // A subagent's lifecycle: the engine reports `running`, `completed`, `failed`, `killed`, and its own
 // waiting states. A waiting one is still active, so it stays in the pane.
@@ -311,8 +314,12 @@ const isAgentRunning = (a: Agent) => a.status === 'running'
 const isAgentFinished = (a: Agent) => a.status === 'completed' || a.status === 'failed' || a.status === 'killed'
 const isAgentActive = (a: Agent) => !isAgentFinished(a)
 const agentMark = (a: Agent) => (a.status === 'completed' ? '✓' : isAgentRunning(a) ? '…' : a.status === 'failed' ? '✗' : a.status === 'killed' ? '⊘' : '○')
-const agentColor = (a: Agent) =>
-  a.status === 'completed' ? 'green' : isAgentRunning(a) ? 'yellow' : a.status === 'failed' ? 'red' : isAgentActive(a) ? 'cyan' : undefined
+const agentTone = (a: Agent) => {
+  if (a.status === 'completed') return 'done'
+  if (isAgentRunning(a)) return 'running'
+  if (a.status === 'failed') return 'failed'
+  return isAgentActive(a) ? 'queued' : 'plain'
+}
 const countAgents = (as: Agent[]) => {
   const n = (test: (a: Agent) => boolean) => as.filter(test).length
   const extra = [[n(a => isAgentActive(a) && !isAgentRunning(a)), 'waiting'], [n(a => a.status === 'killed'), 'stopped']]
@@ -346,15 +353,7 @@ function parseCheckTiming(value: string | undefined): { waitMs: number; runMs: n
 // A worktree branch named after its task (`muster/<id>`, muster.py's default) only repeats the id.
 const branchNote = (t: Task) => (t.branch && t.branch !== `muster/${t.id}` ? ` · ⎇ ${t.branch}` : '')
 
-// Worker colors are theme keys, so they follow the person's light/dark theme.
-// Each worker name hashes to one theme key, so a worker keeps its color across runs and sessions.
-const WORKER_COLORS = ['merged', 'suggestion', 'claude', 'planMode', 'autoAccept', 'ide', 'remember', 'permission']
-const workerColor = (w: string) => {
-  let h = 0
-  for (const ch of w) h = (h * 31 + ch.charCodeAt(0)) >>> 0
-  return WORKER_COLORS[h % WORKER_COLORS.length]!
-}
-const usdColor = (billing: string) => (billing === 'metered' ? 'success' : 'permission')
+const priceTone = (billing: string) => billing === 'metered' ? 'metered' : 'subscription'
 
 const fmtTokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`)
 // "$" is billed money (DeepSeek); "≈$" is the API-equivalent of a ChatGPT-subscription Codex run.
@@ -730,7 +729,7 @@ const autoTime = (ms: number) => {
   return `${Math.floor(ms / 3600000)}h ${Math.floor(ms / 60000) % 60}m`
 }
 const autoTokens = (n: number) => fmtTokens(n).replace(/(\.\d)0M$/, '$1M').replace('.0M', 'M')
-const limitColor = (n: number, max: number) => n >= max ? 'error' : n >= max * 0.8 ? 'warning' : undefined
+const limitTone = (n: number, max: number): Tone | undefined => n >= max ? 'critical' : n >= max * 0.8 ? 'caution' : undefined
 const autoInfo = (auto: AutoGoal, runs: Run[], agents: Agent[], now: number) => {
   const s = auto.state
   const tasks = runs.flatMap(r => r.tasks).filter(t => t.session === s.session_id && t.goalId === s.id)
@@ -739,25 +738,25 @@ const autoInfo = (auto: AutoGoal, runs: Run[], agents: Agent[], now: number) => 
   const partial = usage.count < tasks.length
   const priced = tasks.filter(t => t.usage && t.usage.usd !== null)
   const active = s.status === 'active'
-  const [word, color] = s.status !== 'active' ? autoOutcomes[s.status]
-    : s.last_cycle_kind === 'verified_wait' ? ['Waiting', 'suggestion']
-    : tasks.some(isActive) || agents.some(isAgentActive) ? ['Pursuing', 'claude'] : ['Idle', 'warning']
+  const [word, tone]: readonly [string, Tone] = s.status !== 'active' ? autoOutcomes[s.status]
+    : s.last_cycle_kind === 'verified_wait' ? ['Waiting', 'waiting']
+    : tasks.some(isActive) || agents.some(isAgentActive) ? ['Pursuing', 'auto'] : ['Idle', 'caution']
   const remaining = s.deadline_at * 1000 - now
   const duration = (s.deadline_at - s.started_at) * 1000
   const elapsed = autoTime((active ? now : s.ended_at * 1000) - s.started_at * 1000)
-  const timeColor = !active ? 'subtle' : remaining <= 0 ? 'error' : remaining < duration * 0.2 ? 'warning' : 'text'
-  const taskColor = limitColor(s.tasks_started, s.max_tasks)
-  const budgetColor = s.budget_tokens ? limitColor(usage.tokens, s.budget_tokens) : undefined
+  const timeTone: Tone = !active ? 'inactive' : remaining <= 0 ? 'critical' : remaining < duration * 0.2 ? 'caution' : 'text'
+  const taskTone = limitTone(s.tasks_started, s.max_tasks)
+  const budgetTone = s.budget_tokens ? limitTone(usage.tokens, s.budget_tokens) : undefined
   return {
-    word, color, elapsed, active, timeColor, taskColor, usage,
+    word, tone, elapsed, active, timeTone, taskTone, usage,
     remaining: autoTime(remaining),
-    prefixColor: remaining <= duration * 0.2 || taskColor || budgetColor ? 'warning' : 'claude',
+    prefixTone: remaining <= duration * 0.2 || taskTone || budgetTone ? 'caution' : 'auto',
     tokens: unknown ? 'unknown' : `${partial ? '≥' : ''}${autoTokens(usage.tokens)}`,
-    tokenColor: budgetColor === 'error' && !unknown ? 'error' : unknown || partial ? 'warning' : budgetColor,
+    tokenTone: budgetTone === 'critical' && !unknown ? 'critical' : unknown || partial ? 'caution' : budgetTone,
     partialCost: priced.length < tasks.length,
     metered: priced.some(t => t.usage?.billing === 'metered'),
     subscription: priced.some(t => t.usage?.billing !== 'metered'),
-  }
+  } as const
 }
 
 const fmtShortDate = (epochSec: number) => {
@@ -792,7 +791,7 @@ const fmtBalance = (balance: WorkerBalance) => {
   return `${sign}${prefix}${amount}`
 }
 
-const balanceColor = (balance: WorkerBalance) => (!balance.available || balance.total <= 0 ? 'error' : balance.total < LOW_BALANCE ? 'warning' : 'success')
+const balanceTone = (balance: WorkerBalance) => (!balance.available || balance.total <= 0 ? 'critical' : balance.total < LOW_BALANCE ? 'caution' : 'positive')
 
 // Pane title: the prompt's first line, minus heading marks and a leading "Task:" label (full-width colon too).
 // Prompts should open with `# <short title>`; older ones drop straight into the rules block, so fall back to their
@@ -844,7 +843,18 @@ const runAuto = async ($: EngineInterface, session: string, reason?: string, goa
   return r.stdout.trim()
 }
 
+const openThemes = async ($: EngineInterface) => {
+  await update($, themeAtom, ({ applied }) => ({ applied, preview: applied }))
+  await $.ui.scroll({ in: PANE, to: 'start' }).catch(() => {})
+  const { applied } = await read($, themeAtom)
+  void $.ui.focus({ requestId: PANE, key: `theme:${applied}` }).catch(() => {})
+}
+const cancelTheme = ($: EngineInterface) =>
+  update($, themeAtom, state => state.preview ? { applied: state.applied, preview: null } : state)
+
 export const register: Register = on => {
+  let catalog = themeCatalog()
+  const currentColors = (state: ThemeState) => catalog.get(state.preview ?? state.applied) ?? themes.default
   let updateChecked = false
   let primed = false
   const opened = new Set<string>()
@@ -877,6 +887,7 @@ export const register: Register = on => {
     // A refused registration must not end this hook here: the poller and the pane hooks below would never be set up.
     const commands: CommandSpec[] = [
       { name: 'muster-panel', description: 'Open the Muster pane' },
+      { name: 'muster-theme', description: 'Preview or apply a Muster theme for this session', argumentHint: '[name]', immediate: true },
       { name: 'muster-auto', description: 'Start, inspect or stop a Muster Auto goal', argumentHint: '<goal> | status | off', immediate: true },
       { name: 'muster-stats', description: 'Open Muster stats' },
     ]
@@ -885,17 +896,18 @@ export const register: Register = on => {
     // runsDir comes from ~/.muster/config.json (MUSTER_CONFIG overrides the path); default ~/.muster/runs.
     const expand = (p: string) => p.replace(/^~(?=\/|$)/, home)
     const configPath = expand((await $.env.get('MUSTER_CONFIG')) ?? '~/.muster/config.json')
-    const config = await $.fs
+    const config: { runsDir?: string; theme?: unknown; themes?: unknown } = await $.fs
       .read(configPath)
       // `//` comments allowed, stripped outside strings: same pattern as JSON_COMMENT in muster.py.
       .then(
         t =>
-          JSON.parse((typeof t === 'string' ? t : '{}').replace(/"(?:\\.|[^"\\\n])*"|\/\/[^\n]*/g, m => (m[0] === '"' ? m : ''))) as {
-            runsDir?: string
-          },
-        () => ({}) as { runsDir?: string },
+          JSON.parse((typeof t === 'string' ? t : '{}').replace(/"(?:\\.|[^"\\\n])*"|\/\/[^\n]*/g, m => (m[0] === '"' ? m : ''))) ?? {},
+        () => ({}),
       )
-      .catch(() => ({}) as { runsDir?: string })
+      .catch(() => ({}))
+    catalog = themeCatalog(config.themes)
+    const applied = typeof config.theme === 'string' && catalog.has(config.theme) ? config.theme : 'default'
+    await update($, themeAtom, () => ({ applied, preview: null }))
     const root = expand(config.runsDir ?? '~/.muster/runs')
     // Runs are bound to the session that dispatched them (muster.py records it).
     // Unknown session id: show everything, as before.
@@ -1557,6 +1569,46 @@ export const register: Register = on => {
     return { text: [...metrics, range.usage, range.types, range.fun].filter(Boolean).join('\n') }
   })
 
+  on('command.run', { command: 'muster-theme' }, async ($, e) => {
+    const name = e.args.trim()
+    const usage = `Usage: /muster-theme ${[...catalog.keys()].join(' | ')}`
+    if (!name) {
+      const opened = await $.ui.open({ id: PANE, title: TITLE, focus: true })
+      if (!opened.isPlaced) return { text: usage }
+      await openThemes($)
+      return { text: `Muster theme: ${(await read($, themeAtom)).applied}. Preview in the pane.` }
+    }
+    if (!catalog.has(name)) return { text: usage }
+    await update($, themeAtom, () => ({ applied: name, preview: null }))
+    return { text: `Muster theme for this session: ${name}.` }
+  })
+
+  let focusedElement: string | undefined
+  on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    const result = await next(e)
+    if (result.deny) return result
+    focusedElement = e.element
+    if (e.origin.kind === 'person' && e.element?.startsWith('theme:')) {
+      const id = e.element.slice('theme:'.length)
+      if (catalog.has(id)) await update($, themeAtom, old => old.preview ? { ...old, preview: id } : old)
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
+  on('ui.key', { component: 'Pane', requestId: PANE, key: ['up', 'down', 'return', 'escape'] }, async ($, e, next) => {
+    const state = await read($, themeAtom)
+    const change = themeKey(state, e, [...catalog.keys()], focusedElement)
+    if (!change) return next(e)
+    await update($, themeAtom, () => change)
+    if (change.preview) void $.ui.focus({ requestId: PANE, key: `theme:${change.preview}` }).catch(() => {})
+    return {}
+  }).catch(($, e, next) => next(e))
+
+  on('ui.close', { id: PANE }, async ($, e, next) => {
+    await cancelTheme($)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on('command.run', { command: 'muster-panel' }, async $ => {
     // The command hands the pane the keyboard: ↑↓ scroll, Enter folds, Esc back to the prompt.
     await $.ui.open({ id: PANE, title: TITLE, focus: true })
@@ -1591,18 +1643,19 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: 'muster-stats' }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
+    const colors = currentColors(await read($, themeAtom))
     const state = await read($, statsAtom)
     if (!state) return <Box/>
-    if ('loading' in state) return <Box flexDirection="column"><Text dimColor>Loading stats…</Text></Box>
-    if ('error' in state) return <Box flexDirection="column"><Text color="error">{state.error}</Text></Box>
+    if ('loading' in state) return <Box flexDirection="column"><Text {...colors.muted}>Loading stats…</Text></Box>
+    if ('error' in state) return <Box flexDirection="column"><Text {...colors.critical}>{state.error}</Text></Box>
     const { view, tab } = state
     const { labels } = view
     const range = view.ranges[state.range]!
     const columns = e.props.bodyColumns
     const rangeLine = <Box flexDirection="row">{view.ranges.map((r, i) => [
-      i > 0 && <Text dimColor> · </Text>,
+      i > 0 && <Text {...colors.muted}> · </Text>,
       <Button plain key={`stats-range-${i}`} hotkey={r.hotkey} onPress={() => void update($, statsAtom, selectStats('range', i))}>
-        <Text bold={i === state.range} color={i === state.range ? 'claude' : undefined} dimColor={i !== state.range}>{r.name}</Text>
+        <Text bold={i === state.range} {...(i === state.range ? colors.statsAccent : colors.muted)}>{r.name}</Text>
       </Button>,
     ])}</Box>
     const overview = () => {
@@ -1615,14 +1668,14 @@ export const register: Register = on => {
         }
       }
       return <Box flexDirection="column">
-        <Text dimColor>{'    '}{months}</Text>
+        <Text {...colors.muted}>{'    '}{months}</Text>
         {labels.weekdays.map((label, weekday) => <Text>
-          <Text dimColor>{label.padEnd(4)}</Text>{weeks.map(week => {
+          <Text {...colors.muted}>{label.padEnd(4)}</Text>{weeks.map(week => {
             const level = view.days[week.days[weekday]!] ?? 0
-            return <Text color={level ? 'claude' : undefined} dimColor={!level}>{labels.shades[level]!.repeat(2)}</Text>
+            return <Text {...(level ? colors.statsAccent : colors.muted)}>{labels.shades[level]!.repeat(2)}</Text>
           })}
         </Text>)}
-        <Text dimColor>{labels.less} <Text color="claude">{[...labels.shades.slice(1)].join(' ')}</Text> {labels.more}</Text>
+        <Text {...colors.muted}>{labels.less} <Text {...colors.statsAccent}>{[...labels.shades.slice(1)].join(' ')}</Text> {labels.more}</Text>
         {rangeLine}
         {(() => {
           // Two columns sized to the longest left pair; one pair per line when both do not fit.
@@ -1631,17 +1684,17 @@ export const register: Register = on => {
           const rights = range.metrics.filter((_, i) => i % 2 === 1)
           const leftWidth = Math.max(0, ...lefts.map(pairWidth)) + 3
           const twoColumns = leftWidth + Math.max(0, ...rights.map(pairWidth)) <= columns
-          const pair = ([label, value]: [string, string]) => <Text>{label} <Text color="claude">{value}</Text></Text>
+          const pair = ([label, value]: [string, string]) => <Text>{label} <Text {...colors.statsAccent}>{value}</Text></Text>
           if (!twoColumns) return range.metrics.map(pair)
           return lefts.map((left, i) => <Box flexDirection="row">
             <Box width={leftWidth}>{pair(left)}</Box>
             {rights[i] && pair(rights[i]!)}
           </Box>)
         })()}
-        <Text dimColor>{range.usage}</Text>
+        <Text {...colors.muted}>{range.usage}</Text>
         {range.types && <Text>{range.types}</Text>}
-        <Text color="suggestion">{range.fun}</Text>
-        {view.legacy_note && <Text dimColor>{view.legacy_note}</Text>}
+        <Text {...colors.statsHighlight}>{range.fun}</Text>
+        {view.legacy_note && <Text {...colors.muted}>{view.legacy_note}</Text>}
       </Box>
     }
     const tableRows = () => {
@@ -1664,7 +1717,7 @@ export const register: Register = on => {
         widthsUsed[widthsUsed.indexOf(largest)] = largest - 1
         excess--
       }
-      const line = (fields: string[], row?: (typeof table.rows)[number]) => <Text wrap="clip" dimColor={!row}>{fields.map((field, i) => {
+      const line = (fields: string[], row?: (typeof table.rows)[number]) => <Text wrap="clip" {...(row ? colors.plain : colors.muted)}>{fields.map((field, i) => {
         const bar = row && i === rate ? ' ' + labels.shades[4]!.repeat(row.bar) + labels.shades[0]!.repeat(10 - row.bar) : ''
         const used = widthsUsed[i]!
         const pad = ' '.repeat(Math.max(0, used - width(field) - bar.length))
@@ -1678,27 +1731,27 @@ export const register: Register = on => {
           }
           content += '…' + ' '.repeat(Math.max(0, used - width(content) - 1))
         }
-        return <Text>{i > 0 && ' '}{!key && pad}<Text dimColor={row?.small && i === rate}>{content}</Text>{bar && <Text color="claude">{bar}</Text>}{key && pad}</Text>
+        return <Text>{i > 0 && ' '}{!key && pad}<Text {...(row?.small && i === rate ? colors.muted : colors.plain)}>{content}</Text>{bar && <Text {...colors.statsAccent}>{bar}</Text>}{key && pad}</Text>
       })}</Text>
       return <Box flexDirection="column">
         {rangeLine}
         {line(header)}
         {table.rows.map((row, i) => [
           row.section && row.section !== table.rows[i - 1]?.section &&
-            <Box marginTop={i > 0 ? 1 : 0}><Text bold color="suggestion">{row.section}</Text></Box>,
+            <Box marginTop={i > 0 ? 1 : 0}><Text bold {...colors.statsHighlight}>{row.section}</Text></Box>,
           line(row.cells, row),
         ])}
-        {table.has_small && range.sample_note && <Text dimColor>{range.sample_note}</Text>}
-        {table.note && <Text dimColor>{table.note}</Text>}
+        {table.has_small && range.sample_note && <Text {...colors.muted}>{range.sample_note}</Text>}
+        {table.note && <Text {...colors.muted}>{table.note}</Text>}
       </Box>
     }
     return <Box flexDirection="column">
       <Box flexDirection="row" gap={3}>{labels.tabs.map((name, i) =>
         <Button plain key={`stats-tab-${i}`} hotkey={String(i + 1)} autoFocus={i === tab || undefined} onPress={() => void update($, statsAtom, selectStats('tab', i))}>
-          <Text bold={i === tab} inverse={i === tab}>{name}</Text>
+          <Text bold={i === tab} {...(i === tab ? colors.selected : colors.plain)}>{name}</Text>
         </Button>)}</Box>
       {tab === 0 ? overview() : tableRows()}
-      <Text dimColor>{labels.pane_hint}</Text>
+      <Text {...colors.muted}>{labels.pane_hint}</Text>
     </Box>
   }).catch(($, e) => {
     const { Box } = $.ui.resolve(e)
@@ -1707,6 +1760,40 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)
+    const theme = await read($, themeAtom)
+    const { applied, preview } = theme
+    const colors = currentColors(theme)
+    const picker = preview ? (
+      <Box flexDirection="column" marginBottom={1}>
+        <Text bold>Choose a theme</Text>
+        {[...catalog.keys()].map(id => (
+          <Button plain key={`theme:${id}`} onPress={() => void update($, themeAtom, old => ({ ...old, preview: id }))}>
+            <Text bold={id === preview} {...(id === preview ? colors.selected : colors.plain)}>
+              {id === preview ? '› ' : '  '}{id === applied ? '●' : '○'} {themeLabel(id)}
+            </Text>
+          </Button>
+        ))}
+        <Box flexDirection="row" flexWrap="wrap" gap={2}>
+          <Text {...colors.running}>… Running</Text>
+          <Text {...colors.queued}>○ Queued</Text>
+          <Text {...colors.needsReview}>◇ Needs review</Text>
+          <Text {...colors.toDecide}>⚖ To decide</Text>
+        </Box>
+        <Box flexDirection="row" flexWrap="wrap" gap={2}>
+          <Text {...colors.auto}>∞ Auto</Text>
+          <Text {...colors.done}>✓ Done</Text>
+          <Text {...colors.failed}>✗ Failed</Text>
+          <Text {...colors.needsFixes}>! Needs fixes</Text>
+        </Box>
+        <Box flexDirection="row" flexWrap="wrap" gap={2}>
+          <Button key="apply-theme" onPress={() => void update($, themeAtom, () => ({ applied: preview, preview: null }))}>Apply</Button>
+          <Button key="cancel-theme" onPress={() => void cancelTheme($)}>Cancel</Button>
+        </Box>
+        {e.surface === 'terminal' && <Text {...colors.muted}>↑↓ preview · Enter apply · Esc cancel</Text>}
+      </Box>
+    ) : (
+      <Button key="theme" plain onPress={() => void openThemes($)}>Theme {themeLabel(applied)} ▾</Button>
+    )
     const runs = await read($, runsAtom)
     const agents = await read($, agentsAtom)
     const workers = await read($, workersAtom)
@@ -1720,35 +1807,35 @@ export const register: Register = on => {
     const AutoHeader = () => {
       if (!auto || !info) return null
       const s = auto.state
-      const { word, color, active, timeColor, usage, partialCost } = info
+      const { word, tone, active, timeTone, usage, partialCost } = info
       const maxAttempts = s.max_attempts ?? s.max_tasks * 3
-      const attemptsColor = limitColor(s.attempts_started, maxAttempts)
+      const attemptsTone = limitTone(s.attempts_started, maxAttempts)
       const priced = (usd: number, billing: string) =>
-        <Text color={partialCost ? 'warning' : usdColor(billing)}>{partialCost ? '≥' : ''}{fmtUsd(usd, billing)}</Text>
+        <Text {...colors[partialCost ? 'caution' : priceTone(billing)]}>{partialCost ? '≥' : ''}{fmtUsd(usd, billing)}</Text>
       return (
         <Box flexDirection="column" marginBottom={1}>
           <Text>
-            <Text bold>∞ Auto mode</Text> · <Text color={color} bold={color === 'claude' || (!active && s.status !== 'stopped')}>{word}</Text>
-            {' · '}<Text color={timeColor}>⏱ {info.elapsed}</Text>
+            <Text bold>∞ Auto mode</Text> · <Text {...colors[tone]} bold={active ? word === 'Pursuing' : s.status !== 'stopped'}>{word}</Text>
+            {' · '}<Text {...colors[timeTone]}>⏱ {info.elapsed}</Text>
           </Text>
           <Text>{'  '}{auto.title}</Text>
           <Text>
             {'  '}
-            {s.acceptance_total > 0 && <Text color={s.acceptance_done === s.acceptance_total ? 'success' : undefined}>Acceptance {s.acceptance_done}/{s.acceptance_total} · </Text>}
+            {s.acceptance_total > 0 && <Text {...(s.acceptance_done === s.acceptance_total ? colors.positive : colors.plain)}>Acceptance {s.acceptance_done}/{s.acceptance_total} · </Text>}
             {active
-              ? <Text color={timeColor}>{info.remaining} left (until {s.deadline.slice(11, 16)})</Text>
-              : <Text color={color}>{s.end_reason || word}</Text>}
-            {' · '}<Text color={info.taskColor}>{s.tasks_started}/{s.max_tasks} tasks</Text>
-            {' · '}<Text dimColor={!attemptsColor} color={attemptsColor}>attempts {s.attempts_started}/{maxAttempts}</Text>
-            {' · '}<Text color={info.tokenColor}>{info.tokens}{s.budget_tokens && `/${autoTokens(s.budget_tokens)}`} worker tokens</Text>
+              ? <Text {...colors[timeTone]}>{info.remaining} left (until {s.deadline.slice(11, 16)})</Text>
+              : <Text {...colors[tone]}>{s.end_reason || word}</Text>}
+            {' · '}<Text {...colors[info.taskTone ?? 'plain']}>{s.tasks_started}/{s.max_tasks} tasks</Text>
+            {' · '}<Text {...colors[attemptsTone ?? 'muted']}>attempts {s.attempts_started}/{maxAttempts}</Text>
+            {' · '}<Text {...colors[info.tokenTone ?? 'plain']}>{info.tokens}{s.budget_tokens && `/${autoTokens(s.budget_tokens)}`} worker tokens</Text>
             {' · '}{info.metered && priced(usage.billed, 'metered')}
             {info.metered && info.subscription && ' + '}
             {info.subscription && priced(usage.equiv, 'subscription')}
             {!info.metered && !info.subscription && '-'}
-            {' · '}{fromSummary ? <Text dimColor>decisions in summary</Text> : <Text>{decisionCount} decisions</Text>}
-            {s.no_progress > 0 && <Text color={s.no_progress >= 2 ? 'warning' : undefined}> · no-progress {s.no_progress}/3</Text>}
-            {s.blocker_streak > 0 && <Text color={s.blocker_streak >= 2 ? 'warning' : undefined}> · blocker {s.blocker_key} ×{s.blocker_streak}/3</Text>}
-            {s.last_cycle_kind && s.cycle_at > 0 && <Text dimColor> · cycle: {s.last_cycle_kind} {autoTime(now - s.cycle_at * 1000)} ago</Text>}
+            {' · '}{fromSummary ? <Text {...colors.muted}>decisions in summary</Text> : <Text>{decisionCount} decisions</Text>}
+            {s.no_progress > 0 && <Text {...(s.no_progress >= 2 ? colors.caution : colors.plain)}> · no-progress {s.no_progress}/3</Text>}
+            {s.blocker_streak > 0 && <Text {...(s.blocker_streak >= 2 ? colors.caution : colors.plain)}> · blocker {s.blocker_key} ×{s.blocker_streak}/3</Text>}
+            {s.last_cycle_kind && s.cycle_at > 0 && <Text {...colors.muted}> · cycle: {s.last_cycle_kind} {autoTime(now - s.cycle_at * 1000)} ago</Text>}
           </Text>
         </Box>
       )
@@ -1768,14 +1855,14 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column" marginBottom={1}>
           <Button key="workers" plain onPress={() => void update($, foldsAtom, old => ({ ...old, workers: !isWorkersFolded }))}>
-            <Text bold>{isWorkersFolded ? '▸' : '▾'} Quota</Text> <Text dimColor>· {statusNote}</Text>
+            <Text bold>{isWorkersFolded ? '▸' : '▾'} Quota</Text> <Text {...colors.muted}>· {statusNote}</Text>
           </Button>
           {!isWorkersFolded &&
             workers.items.map(w => {
               const isOut = w.out_until * 1000 > now
               if (isOut || w.left_percent !== null) {
                 const left = w.left_percent ?? 0
-                const barColor = isOut || (left <= 0 && !w.credits) ? 'error' : left <= LOW_QUOTA ? 'warning' : 'success'
+                const barTone = isOut || (left <= 0 && !w.credits) ? 'critical' : left <= LOW_QUOTA ? 'caution' : 'positive'
                 const bar = quotaBarParts(isOut ? 0 : left)
                 const windows = w.windows ?? []
                 const main = bottleneckWindow(windows)
@@ -1786,20 +1873,20 @@ export const register: Register = on => {
                 const creditNote = left <= 0 && w.credits ? ' (credits)' : ''
                 const reset = w.resets_at ? ` · ${resetLabel}resets ${fmtShortDate(w.resets_at)}` : ''
                 return (
-                  <Text dimColor>
+                  <Text {...colors.muted}>
                     {'  '}
-                    <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
+                    <Text {...workerStyle(colors, w.name)}>{w.name.padEnd(wWidth)}</Text>
                     {'  '}
-                    {bar.fill && <Text color={barColor}>{bar.fill}</Text>}
-                    {bar.rest && <Text dimColor>{bar.rest}</Text>}
+                    {bar.fill && <Text {...colors[barTone]}>{bar.fill}</Text>}
+                    {bar.rest && <Text {...colors.muted}>{bar.rest}</Text>}
                     {'  '}
                     {visible.map((win, i) => <Text>
                       {i > 0 && ' · '}
-                      <Text color={win === main ? barColor : undefined}>{win.label && win.label + ' '}{win.left_percent}%</Text>
+                      <Text {...(win === main ? colors[barTone] : colors.plain)}>{win.label && win.label + ' '}{win.left_percent}%</Text>
                     </Text>)}
-                    {!main && !isOut && <Text color={barColor}>{left}% left</Text>}
+                    {!main && !isOut && <Text {...colors[barTone]}>{left}% left</Text>}
                     {isOut ? (
-                      <Text>{main && ' · '}<Text color="error">OUT until {fmtShortDate(w.out_until)}</Text></Text>
+                      <Text>{main && ' · '}<Text {...colors.critical}>OUT until {fmtShortDate(w.out_until)}</Text></Text>
                     ) : creditNote + reset}
                   </Text>
                 )
@@ -1807,14 +1894,14 @@ export const register: Register = on => {
               const untracked = w.billing === 'metered' && !w.balance_provider
               const note = w.error ? `UNKNOWN · ${w.error}` : untracked ? 'metered' : 'UNKNOWN'
               return (
-                <Text dimColor>
+                <Text {...colors.muted}>
                   {'  '}
-                  <Text color={workerColor(w.name)}>{w.name.padEnd(wWidth)}</Text>
+                  <Text {...workerStyle(colors, w.name)}>{w.name.padEnd(wWidth)}</Text>
                   {' '.repeat(QUOTA_BAR + 4)}
                   {w.billing === 'metered' && w.balance ? (
-                    <Text>Balance <Text color={balanceColor(w.balance)}>{fmtBalance(w.balance)}</Text> · metered</Text>
+                    <Text>Balance <Text {...colors[balanceTone(w.balance)]}>{fmtBalance(w.balance)}</Text> · metered</Text>
                   ) : (
-                    <Text color={w.error ? 'warning' : undefined}>{note}</Text>
+                    <Text {...(w.error ? colors.caution : colors.plain)}>{note}</Text>
                   )}
                 </Text>
               )
@@ -1825,6 +1912,7 @@ export const register: Register = on => {
     if (!auto && runs.length === 0 && agents.length === 0) {
       return (
         <Box flexDirection="column">
+          {picker}
           {workers !== null && workers.items.length > 0 && (
             <Box flexDirection="column">
               <Box flexDirection="row" gap={2}>
@@ -1834,8 +1922,8 @@ export const register: Register = on => {
               {WorkersHeader()}
             </Box>
           )}
-          <Text dimColor>No Muster runs yet.</Text>
-          <Text dimColor>Tasks appear here when Claude dispatches work to your workers.</Text>
+          <Text {...colors.muted}>No Muster runs yet.</Text>
+          <Text {...colors.muted}>Tasks appear here when Claude dispatches work to your workers.</Text>
         </Box>
       )
     }
@@ -1866,16 +1954,16 @@ export const register: Register = on => {
     // Room for a detail line: the body less its 4-cell indent and the 2-cell marker.
     const bodyWidth = e.props.bodyColumns ?? 80
     const detailWidth = bodyWidth - 6
-    const Worker = (w: string) => <Text bold color={workerColor(w)}>{w}</Text>
+    const Worker = (w: string) => <Text bold {...workerStyle(colors, w)}>{w}</Text>
     const Tok = (n: number) => <Text bold>{fmtTokens(n)}</Text>
-    const Usd = (usd: number, billing: string) => <Text bold color={usdColor(billing)}>{fmtUsd(usd, billing)}</Text>
-    const Cached = (pct: number) => <Text color={pct < LOW_CACHED ? 'warning' : undefined}>{pct}% cached</Text>
-    const ctxPctColor = (pct: number) => (pct >= 80 ? 'error' : pct >= 60 ? 'warning' : undefined)
+    const Usd = (usd: number, billing: string) => <Text bold {...colors[priceTone(billing)]}>{fmtUsd(usd, billing)}</Text>
+    const Cached = (pct: number) => <Text {...(pct < LOW_CACHED ? colors.caution : colors.plain)}>{pct}% cached</Text>
+    const ctxPctTone = (pct: number) => pct >= 80 ? 'critical' : pct >= 60 ? 'caution' : 'plain'
     const SumLine = (tasks: Task[], lead: string, withCached = false) => {
       const s = sumUsage(tasks)
       if (s.count === 0) return null
       return (
-        <Text dimColor>
+        <Text {...colors.muted}>
           {lead}{Tok(s.tokens)} tokens
           {withCached && s.cached !== null && <Text> · {Cached(s.cached)}</Text>}
           {s.billed > 0 && <Text> · {Usd(s.billed, 'metered')} billed</Text>}
@@ -1903,18 +1991,20 @@ export const register: Register = on => {
       // Free space always shows; it turns warning under twice the runner's limit, error once tasks are held.
       const disk = worktrees?.disk
       const limit = disk ? disk.min_free_gb || 10 : 0
-      const low = disk && disk.free_gb < 2 * limit ? (disk.free_gb < limit ? 'error' : 'warning') : null
+      const held = disk && disk.free_gb < limit
+      const low = disk && disk.free_gb < 2 * limit
+      const diskStyle = held ? colors.critical : low ? colors.caution : colors.plain
       if (worktrees === null || (worktrees.items.length === 0 && !disk)) return null
       const here = worktrees.items.filter(w => w.state !== 'removed')
       const n = (state: Worktree['state']) => worktrees.items.filter(w => w.state === state).length
       const mb = here.reduce((a, w) => a + (w.mb ?? 0), 0)
       const parts = ([['in use', n('in use')], ['dirty', n('dirty')], ['unmerged', n('unmerged')], ['merged', n('merged')], ['unknown', n('unknown')], ['cleaned', n('removed')]] as const).filter(([, k]) => k > 0)
       return (
-        <Text dimColor>
+        <Text {...colors.muted}>
           {'  '}⎇ {here.length} worktrees
-          {parts.map(([label, k]) => <Text color={label === 'dirty' ? 'warning' : undefined}> · {k} {label}</Text>)}
-          {mb > 0 ? <Text color={low ?? undefined}> · {mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`}</Text> : ''}
-          {disk ? <Text color={low ?? undefined} bold={!!low}> · {disk.free_gb.toFixed(1)} GB free{low === 'error' ? ', new tasks held' : ''}</Text> : ''} · checked {fmtElapsed(now - worktrees.checkedMs)} ago
+          {parts.map(([label, k]) => <Text {...(label === 'dirty' ? colors.caution : colors.plain)}> · {k} {label}</Text>)}
+          {mb > 0 ? <Text {...diskStyle}> · {mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`}</Text> : ''}
+          {disk ? <Text {...diskStyle} bold={!!low}> · {disk.free_gb.toFixed(1)} GB free{held ? ', new tasks held' : ''}</Text> : ''} · checked {fmtElapsed(now - worktrees.checkedMs)} ago
         </Text>
       )
     }
@@ -1923,18 +2013,18 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column" marginBottom={1}>
           <Text>
-            <Text bold>Σ</Text> <Text dimColor>{runs.length} runs · {all.filter(t => attempts.latest.has(t)).length} tasks{retried > 0 ? ` · ${retried} retried` : ''}</Text>
+            <Text bold>Σ</Text> <Text {...colors.muted}>{runs.length} runs · {all.filter(t => attempts.latest.has(t)).length} tasks{retried > 0 ? ` · ${retried} retried` : ''}</Text>
           </Text>
           {SumLine(all, '  ', true)}
           {WorktreeLine()}
           {shareRows.length > 0 &&
             shareRows.map(r => (
-              <Text dimColor>
+              <Text {...colors.muted}>
                 {'  '}
-                {r.worker ? <Text color={workerColor(r.worker)}>{r.worker.padEnd(nameWidth)}</Text> : 'other'.padEnd(nameWidth)}
+                {r.worker ? <Text {...workerStyle(colors, r.worker)}>{r.worker.padEnd(nameWidth)}</Text> : 'other'.padEnd(nameWidth)}
                 {'  '}
-                <Text color={r.worker ? workerColor(r.worker) : undefined}>{r.bar}</Text>
-                <Text dimColor>{'─'.repeat(QUOTA_BAR - r.bar.length)}</Text>
+                <Text {...(r.worker ? workerStyle(colors, r.worker) : colors.plain)}>{r.bar}</Text>
+                <Text {...colors.muted}>{'─'.repeat(QUOTA_BAR - r.bar.length)}</Text>
                 {'  '}{String(r.pct).padStart(3)}%
                 {tpsWidth > 0 && (r.tps === null ? ' '.repeat(tpsWidth + 8) : `  ${String(r.tps).padStart(tpsWidth)} tok/s`)}
                 {r.cached !== null && <Text>  {Cached(r.cached)}</Text>}
@@ -1980,12 +2070,12 @@ export const register: Register = on => {
       const after = (n: string) => ` (Append "Decided: ${n}" to that task's decision.md in the muster runsDir${nextStep}. The pane wrote this message in English; reply in the language of my own earlier messages.)`
       return (
         <Box flexDirection="column" marginTop={1}>
-          <Text bold color="warning">{'  '}{d.question}</Text>
+          <Text bold {...colors.toDecide}>{'  '}{d.question}</Text>
           {lines(d.context, 4)}
           {d.options.map((o, i) => wrapCells(`${i + 1}. ${o}`, detailWidth - 1, 2).map((line, j) => <Text>{'     '}{j === 0 ? '' : '   '}{line}</Text>))}
           {d.recommend !== '' && lines(`→ ${d.recommend}`, 2)}
           {said !== undefined ? (
-            <Text color="success">{'     '}✓ sent: {said} · waiting for Claude</Text>
+            <Text {...colors.decided}>{'     '}✓ sent: {said} · waiting for Claude</Text>
           ) : (
             buttonRows(
               [
@@ -2004,13 +2094,13 @@ export const register: Register = on => {
               </Box>
             ))
           )}
-          <Text dimColor>{'     '}{key}{branchNote(t)}</Text>
+          <Text {...colors.muted}>{'     '}{key}{branchNote(t)}</Text>
         </Box>
       )
     }
     // Keep prose readable even when the pane spans the entire terminal.
     const decisionWidth = Math.max(10, Math.min(detailWidth, 90))
-    const AutoDecisionRow = ({ d, index, actor, status, mark, color }: ReturnType<typeof decisionHistory>['rows'][number]) => {
+    const AutoDecisionRow = ({ d, index, actor, status, mark, tone }: ReturnType<typeof decisionHistory>['rows'][number]) => {
       const key = decisionKey(d, index)
       const folded = folds[key] ?? true
       const choice = d.choice.replace(/\s+/g, ' ').trim() || 'Choice not recorded'
@@ -2033,7 +2123,7 @@ export const register: Register = on => {
         ]
         return fields.map(([label, value]) => value && (
           <Box marginTop={label === 'Action' || label === 'Task' ? 1 : 0}>
-            <Text><Text dimColor>{label}: </Text>{value.replace(/\s+/g, ' ')}</Text>
+            <Text><Text {...colors.muted}>{label}: </Text>{value.replace(/\s+/g, ' ')}</Text>
           </Box>
         ))
       }
@@ -2041,13 +2131,13 @@ export const register: Register = on => {
         <Box flexDirection="column" marginBottom={folded ? 0 : 1}>
           <Button key={key} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [key]: !folded }))}>
             <Text>
-              {'  '}{folded ? '▸' : '▾'} <Text color={color}>{mark}</Text> <Text dimColor>{meta}</Text><Text bold={!folded}>{title}</Text>
+              {'  '}{folded ? '▸' : '▾'} <Text {...colors[tone]}>{mark}</Text> <Text {...colors.muted}>{meta}</Text><Text bold={!folded}>{title}</Text>
             </Text>
           </Button>
           {!folded ? (
             <Box flexDirection="column" marginLeft={6} width={decisionWidth}>{details()}</Box>
           ) : d.outcome && status !== 'succeeded' && (
-            <Text dimColor>{'      '}{wrapCells(`Outcome: ${d.outcome.result.replace(/\s+/g, ' ')}`, decisionWidth, 1)[0]}</Text>
+            <Text {...colors.muted}>{'      '}{wrapCells(`Outcome: ${d.outcome.result.replace(/\s+/g, ' ')}`, decisionWidth, 1)[0]}</Text>
           )}
         </Box>
       )
@@ -2055,8 +2145,8 @@ export const register: Register = on => {
     // An answered question: what was asked and what the user chose (the button's name, else the Decided line).
     const DecidedRow = (item: InboxItem) => (
       <Box flexDirection="column" marginTop={1}>
-        <Text dimColor>{'    '}{item.decision.question}</Text>
-        <Text>{'     '}<Text color="success">✓ {sent[itemId(item)] ?? item.decision.decided}</Text><Text dimColor> · {item.key}</Text></Text>
+        <Text {...colors.muted}>{'    '}{item.decision.question}</Text>
+        <Text>{'     '}<Text {...colors.decided}>✓ {sent[itemId(item)] ?? item.decision.decided}</Text><Text {...colors.muted}> · {item.key}</Text></Text>
       </Box>
     )
     // Subagent rows: running first, then waiting; finished ones sit under their own fold.
@@ -2068,15 +2158,15 @@ export const register: Register = on => {
           const act = isAgentActive(a) ? (agentActs.get(a.id) ?? '') : ''
           return (
             <Box flexDirection="column" marginTop={1}>
-              <Text color={agentColor(a)}>
+              <Text {...colors[agentTone(a)]}>
                 {'  '}{agentMark(a)} {a.description}
               </Text>
-              <Text dimColor>
+              <Text {...colors.muted}>
                 {'    '}{Worker(a.type)} · {a.status}
               </Text>
               {act !== '' &&
                 wrapCells(act, detailWidth, MAX_LINES.command).map((line, i) => (
-                  <Text dimColor>
+                  <Text {...colors.muted}>
                     {'    '}
                     {i === 0 ? '$' : ' '} {line}
                   </Text>
@@ -2086,12 +2176,13 @@ export const register: Register = on => {
         })
     return (
       <Box flexDirection="column">
-        <Box flexDirection="row" gap={2}>
+        {preview ? picker : <Box flexDirection="row" gap={2} flexWrap="wrap">
           <Button key="expand-all" hotkey="e" plain onPress={setAll(false)}>Expand all</Button>
           <Button key="collapse-all" hotkey="c" plain onPress={setAll(true)}>Collapse all</Button>
           <Button key="refresh-quota" hotkey="r" plain onPress={() => void refreshWorkers(true)}>Refresh quota</Button>
-        </Box>
-        <Text dimColor>{e.props.isFocused ? '↑↓ scroll · Enter folds · r refreshes quota' : 'Click or ctrl+x tab here to scroll and fold'}</Text>
+          {picker}
+        </Box>}
+        {!preview && <Text {...colors.muted}>{e.props.isFocused ? '↑↓ scroll · Enter folds · r refreshes quota' : 'Click or ctrl+x tab here to scroll and fold'}</Text>}
         <Text> </Text>
         {AutoHeader()}
         {WorkersHeader()}
@@ -2099,13 +2190,13 @@ export const register: Register = on => {
         {(inbox.length > 0 || decided.length > 0) && (
           <Box flexDirection="column" marginBottom={1}>
             {inbox.length > 0 && <Button key="inbox" plain onPress={() => void update($, foldsAtom, old => ({ ...old, inbox: !isInboxFolded }))}>
-              {isInboxFolded ? '▸' : '▾'} <Text bold>⚖️ To decide · {inbox.length}</Text>
+              {isInboxFolded ? '▸' : '▾'} <Text bold {...colors.toDecide}>⚖️ To decide · {inbox.length}</Text>
             </Button>}
             {!isInboxFolded && inbox.map(InboxRow)}
             {!isInboxFolded && decided.length > 0 && (
               <Box marginTop={1}>
                 <Button key="inbox/decided" plain onPress={() => void update($, foldsAtom, old => ({ ...old, 'inbox/decided': !isDecidedFolded }))}>
-                  <Text dimColor>{'  '}{isDecidedFolded ? '▸' : '▾'} Decided · {decided.length}</Text>
+                  <Text {...colors.muted}>{'  '}{isDecidedFolded ? '▸' : '▾'} Decided · {decided.length}</Text>
                 </Button>
               </Box>
             )}
@@ -2115,16 +2206,16 @@ export const register: Register = on => {
         {auto && info && history && (
           <Box flexDirection="column" marginBottom={1}>
             <Button key="auto/decisions" plain onPress={() => void update($, foldsAtom, old => ({ ...old, 'auto/decisions': !autoFolded }))}>
-              <Text bold>{autoFolded ? '▸' : '▾'} <Text color="claude">∞</Text> Auto decisions · {fromSummary ? 'from summary' : decisionCount}</Text>
+              <Text bold>{autoFolded ? '▸' : '▾'} <Text {...colors.auto}>∞</Text> Auto decisions · {fromSummary ? 'from summary' : decisionCount}</Text>
             </Button>
-            {!autoFolded && decisionCount > 0 && <Text dimColor>{'  '}{history.actors} · {history.outcomes}</Text>}
+            {!autoFolded && decisionCount > 0 && <Text {...colors.muted}>{'  '}{history.actors} · {history.outcomes}</Text>}
             {!autoFolded && history.corrupt > 0 && (
-              <Text color="warning">{'  '}{history.corrupt} corrupt decision log {history.corrupt === 1 ? 'row' : 'rows'}</Text>
+              <Text {...colors.caution}>{'  '}{history.corrupt} corrupt decision log {history.corrupt === 1 ? 'row' : 'rows'}</Text>
             )}
             {!autoFolded && !info.active && auto.summary && (
               <Box flexDirection="column" marginLeft={2} marginTop={1}>
                 {wrapCells(auto.summary, bodyWidth - 10, MAX_LINES.summary).map((line, i) => (
-                  <Text>{i ? '        ' : <Text bold color={info.color}>Result: </Text>}{line}</Text>
+                  <Text>{i ? '        ' : <Text bold {...colors[info.tone]}>Result: </Text>}{line}</Text>
                 ))}
               </Box>
             )}
@@ -2135,7 +2226,7 @@ export const register: Register = on => {
             )}
             {!autoFolded && decisionCount > DECISION_PREVIEW && (
               <Button key={moreKey} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [moreKey]: !moreFolded }))}>
-                <Text dimColor>{'  '}{moreFolded ? '▸' : '▾'} More decisions · {decisionCount - DECISION_PREVIEW}</Text>
+                <Text {...colors.muted}>{'  '}{moreFolded ? '▸' : '▾'} More decisions · {decisionCount - DECISION_PREVIEW}</Text>
               </Button>
             )}
             {!autoFolded && !moreFolded && history.rows.slice(DECISION_PREVIEW).map(AutoDecisionRow)}
@@ -2143,7 +2234,7 @@ export const register: Register = on => {
               <Box flexDirection="column" marginTop={1}>
                 {auto.decisionNotes.length > notesPreview && (
                   <Button key={notesKey} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [notesKey]: !notesFolded }))}>
-                    <Text dimColor>{'  '}{notesFolded ? '▸' : '▾'} Summary notes · {auto.decisionNotes.length}</Text>
+                    <Text {...colors.muted}>{'  '}{notesFolded ? '▸' : '▾'} Summary notes · {auto.decisionNotes.length}</Text>
                   </Button>
                 )}
                 {auto.decisionNotes.slice(0, notesFolded ? notesPreview : undefined).map((note, index) => (
@@ -2160,7 +2251,7 @@ export const register: Register = on => {
         {agents.length > 0 && (
           <Box flexDirection="column" marginBottom={1}>
             <Button key="agents" plain onPress={() => void update($, foldsAtom, old => ({ ...old, agents: !isAgentsFolded }))}>
-              {isAgentsFolded ? '▸' : '▾'} Claude agents <Text dimColor>{countAgents(agents)}</Text>
+              {isAgentsFolded ? '▸' : '▾'} Claude agents <Text {...colors.muted}>{countAgents(agents)}</Text>
             </Button>
             {!isAgentsFolded && agentRows(agents.filter(isAgentActive))}
             {!isAgentsFolded && finishedAgents.length > 0 && (
@@ -2170,7 +2261,7 @@ export const register: Register = on => {
                   plain
                   onPress={() => void update($, foldsAtom, old => ({ ...old, 'agents/finished': !isFinishedAgentsFolded }))}
                 >
-                  <Text dimColor>{'  '}{isFinishedAgentsFolded ? '▸' : '▾'} Finished · {finishedAgents.length}</Text>
+                  <Text {...colors.muted}>{'  '}{isFinishedAgentsFolded ? '▸' : '▾'} Finished · {finishedAgents.length}</Text>
                 </Button>
               </Box>
             )}
@@ -2180,19 +2271,20 @@ export const register: Register = on => {
         {runs.map(run => (
           <Box flexDirection="column" marginBottom={1}>
             <Button key={`run:${run.name}`} plain onPress={toggle(run)}>
-              {isFolded(run) ? '▸' : '▾'} {run.name} <Text dimColor>{count(run)}</Text>
+              {isFolded(run) ? '▸' : '▾'} {run.name} <Text {...colors.muted}>{count(run)}</Text>
             </Button>
             {SumLine(run.tasks, '  Σ ')}
             {!isFolded(run) &&
               [...new Set(run.tasks.map(t => t.worker))].length > 1 &&
               [...new Set(run.tasks.map(t => t.worker))].map(w => {
                 const line = SumLine(run.tasks.filter(t => t.worker === w), '')
-                return line === null ? null : <Text dimColor>{'    '}{Worker(w)}: {line}</Text>
+                return line === null ? null : <Text {...colors.muted}>{'    '}{Worker(w)}: {line}</Text>
               })}
             {!isFolded(run) &&
-              SECTIONS.flatMap(([label, color], i) => {
+              SECTIONS.flatMap(section => {
+                const [label, tone] = section
                 const retried = retriedAttempts(run.tasks, attempts)
-                const tasks = label === 'Retried' ? retried : run.tasks.filter(t => !retried.includes(t) && SECTIONS.findIndex(([, , test]) => test(t)) === i)
+                const tasks = label === 'Retried' ? retried : run.tasks.filter(t => !retried.includes(t) && sectionFor(t) === section)
                 if (label === 'Queued') tasks.sort(startOrder)
                 // Place in its worker's line, for tasks only a slot holds back (not a dependency, not unlaunched).
                 const place = new Map<Task, number>()
@@ -2209,30 +2301,30 @@ export const register: Register = on => {
                 const header = (
                   <Box marginTop={1}>
                     <Button key={`section:${key}`} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [key]: !isSectionFolded }))}>
-                      <Text bold color={color}>{'  '}{isSectionFolded ? '▸' : '▾'} {label} · {tasks.length}</Text>
+                      <Text bold {...colors[tone]}>{'  '}{isSectionFolded ? '▸' : '▾'} {label} · {tasks.length}</Text>
                     </Button>
                   </Box>
                 )
                 if (isSectionFolded) return [header]
                 return [header, ...tasks.map(t => (
                 <Box flexDirection="column" marginTop={1}>
-                  <Text color={markColor(t)}>
+                  <Text {...colors[label === 'Retried' ? sectionFor(t)[1] : tone]}>
                     {'  '}{mark(t)} {t.title}
-                    {needsReview(t) && <Text color="warning"> · needs review</Text>}
-                    {needsFixes(t) && <Text color="error"> · needs fixes</Text>}
+                    {needsReview(t) && ' · needs review'}
+                    {needsFixes(t) && ' · needs fixes'}
                   </Text>
                   <Text>
-                    <Text dimColor>
+                    <Text {...colors.muted}>
                       {'    '}{t.id} · {Worker(t.worker)}{t.model ? ` · ${t.model}` : ''}{place.has(t) ? ` · ${t.status.replace(/^queued/, `queued #${place.get(t)}`)}` : rowStatus(t) ? ` · ${rowStatus(t)}` : ''}{t.after.length > 0 ? ` · after ${t.after.join(', ')}` : ''}
                     </Text>
-                    {isQueued(t) && <Text dimColor> · </Text>}
-                    {isQueued(t) && (t.priority !== 0 ? <Text color="warning" bold>P{t.priority}</Text> : <Text dimColor>P0</Text>)}
-                    <Text dimColor>{t.startedMs > 0 ? ` · ${fmtElapsed((t.finishedMs || now) - t.startedMs)}` : ''}{branchNote(t)}</Text>
+                    {isQueued(t) && <Text {...colors.muted}> · </Text>}
+                    {isQueued(t) && (t.priority !== 0 ? <Text {...colors.caution} bold>P{t.priority}</Text> : <Text {...colors.muted}>P0</Text>)}
+                    <Text {...colors.muted}>{t.startedMs > 0 ? ` · ${fmtElapsed((t.finishedMs || now) - t.startedMs)}` : ''}{branchNote(t)}</Text>
                   </Text>
                   {isFailed(t) &&
                     t.reason !== '' &&
                     wrapCells(t.reason, detailWidth, MAX_LINES.summary).map((line, i) => (
-                      <Text color="error">
+                      <Text {...colors.critical}>
                         {'    '}
                         {i === 0 ? '↳' : ' '} {line}
                       </Text>
@@ -2240,16 +2332,16 @@ export const register: Register = on => {
                   {isFailed(t) &&
                     t.logPath !== '' &&
                     wrapCells(`log ${t.logPath}`, detailWidth, MAX_LINES.command).map(line => (
-                      <Text dimColor>
+                      <Text {...colors.muted}>
                         {'    '}  {line}
                       </Text>
                     ))}
                   {t.usage !== null && (
-                    <Text dimColor>
+                    <Text {...colors.muted}>
                       {'    '}in {Tok(t.usage.input)}
                       {t.usage.input > 0 ? ` (${Math.round((t.usage.cached / t.usage.input) * 100)}% cached)` : ''} · out {Tok(t.usage.output)}
                       {t.usage.usd === null ? ' · no price' : <Text> · {Usd(t.usage.usd, t.usage.billing)}</Text>}
-                      {t.usage.peak && <Text bold color="error"> peak</Text>}
+                      {t.usage.peak && <Text bold {...colors.critical}> peak</Text>}
                       {isFinished(t) && t.ctx !== null && t.ctx.peak > 0 && (
                         <Text>
                           {' · peak ctx '}{Tok(t.ctx.peak)}
@@ -2259,26 +2351,26 @@ export const register: Register = on => {
                     </Text>
                   )}
                   {isFinished(t) && t.checkTiming !== null && (
-                    <Text dimColor>
+                    <Text {...colors.muted}>
                       {'    '}check waited {fmtElapsed(t.checkTiming.waitMs) || '0s'} · ran {fmtElapsed(t.checkTiming.runMs) || '0s'}
                     </Text>
                   )}
                   {isRunning(t) && t.pctText !== '' && (
                     <Text>
-                      {'    '}<Text bold color={workerColor(t.worker)}>▰ {t.pctText}</Text>
+                      {'    '}<Text bold {...workerStyle(colors, t.worker)}>▰ {t.pctText}</Text>
                       {t.step !== '' && ` ${t.step}`}
-                      <Text dimColor>{t.pct === 100 ? ' · finishing' : t.etaMs > 0 ? ` · ${fmtEta(t.etaMs)}` : ''}</Text>
+                      <Text {...colors.muted}>{t.pct === 100 ? ' · finishing' : t.etaMs > 0 ? ` · ${fmtEta(t.etaMs)}` : ''}</Text>
                     </Text>
                   )}
                   {isRunning(t) && t.ctx !== null && t.ctx.now > 0 && (() => {
                     const pct = t.ctx.window !== null ? Math.round((t.ctx.now / t.ctx.window) * 100) : null
                     return (
-                      <Text dimColor>
+                      <Text {...colors.muted}>
                         {'    '}ctx {Tok(t.ctx.now)}
                         {t.ctx.window !== null && (
                           <Text>
                             {' / '}{Tok(t.ctx.window)}{' '}
-                            <Text color={ctxPctColor(pct!)}>({pct}%)</Text>
+                            <Text {...colors[ctxPctTone(pct!)]}>({pct}%)</Text>
                           </Text>
                         )}
                       </Text>
@@ -2289,29 +2381,29 @@ export const register: Register = on => {
                     wrapCells(t.progress, detailWidth, MAX_LINES.progress).map((line, i) => (
                       <Text>
                         {'    '}
-                        {i === 0 ? <Text color="warning">↻</Text> : ' '} {line}
+                        {i === 0 ? <Text {...colors.running}>↻</Text> : ' '} {line}
                       </Text>
                     ))}
                   {isRunning(t) &&
                     t.lastCmd !== '' &&
                     wrapCells(t.lastCmd, detailWidth, MAX_LINES.command).map((line, i) => (
-                      <Text dimColor>
+                      <Text {...colors.muted}>
                         {'    '}
                         {i === 0 ? '$' : ' '} {line}
                       </Text>
                     ))}
                   {isRunning(t) && t.phase !== '' && (
-                    <Text dimColor>{'    '}{[t.phase, fmtElapsed(now - t.phaseMs)].filter(Boolean).join(' · ')}</Text>
+                    <Text {...colors.muted}>{'    '}{[t.phase, fmtElapsed(now - t.phaseMs)].filter(Boolean).join(' · ')}</Text>
                   )}
                   {isRunning(t) && t.phase === '' && t.logMs > 0 && now - t.logMs > QUIET_MS && (
-                    <Text color={now - t.logMs >= RED_QUIET_MS ? 'error' : undefined} dimColor={now - t.logMs < RED_QUIET_MS}>
+                    <Text {...(now - t.logMs >= RED_QUIET_MS ? colors.critical : colors.muted)}>
                       {'    '}no output for {fmtElapsed(now - t.logMs)}
                     </Text>
                   )}
                   {t.summary !== '' &&
                     isFinished(t) &&
                     wrapCells(t.summary, detailWidth, MAX_LINES.summary).map((line, i) => (
-                      <Text dimColor>
+                      <Text {...colors.muted}>
                         {'    '}
                         {i === 0 ? '↳' : ' '} {line}
                       </Text>
@@ -2340,6 +2432,7 @@ export const register: Register = on => {
     const auto = await read($, autoAtom)
     const showAuto = !!activeId(auto)
     if (e.props.hasSurvey || (!showAuto && active.length === 0 && activeAgents.length === 0 && asks === 0)) return next(e)
+    const colors = currentColors(await read($, themeAtom))
     const { Box, Text } = $.ui.resolve(e)
     const now = await $.clock.now()
     const info = showAuto && auto ? autoInfo(auto, runs, activeAgents, now) : null
@@ -2353,53 +2446,57 @@ export const register: Register = on => {
     const accepted = tasks.filter(isDone).length
     const filled = planned > 0 ? Math.floor((accepted / planned) * BAND_BAR) : 0
     const counts = ([
-      [isQueued, '○', 'queued', 'cyan'],
-      [isFailed, '✗', 'failed', 'red'],
-      [needsFixes, '!', 'fix', 'error'],
-      [needsReview, '◇', 'review', 'warning'],
-    ] as const).map(([test, sign, label, color]) => ({ n: tasks.filter(test).length, sign, label, color })).filter(c => c.n > 0)
+      [isQueued, '○', 'queued', 'queued'],
+      [isFailed, '✗', 'failed', 'failed'],
+      [needsFixes, '!', 'fix', 'needsFixes'],
+      [needsReview, '◇', 'review', 'needsReview'],
+    ] as const).map(([test, sign, label, tone]) => ({ n: tasks.filter(test).length, sign, label, tone })).filter(c => c.n > 0)
     const only = running.length === 1 ? running[0]! : undefined
     const parts = [
-      asks > 0 && <Text color="warning" bold>⚖️ {asks} to decide</Text>,
+      asks > 0 && <Text {...colors.toDecide} bold>⚖️ {asks} to decide</Text>,
       planned > 0 && (
         <Text>
-          <Text color="green">{'█'.repeat(filled)}</Text>
-          <Text dimColor>{'░'.repeat(BAND_BAR - filled)}</Text>
+          <Text {...colors.done}>{'█'.repeat(filled)}</Text>
+          <Text {...colors.muted}>{'░'.repeat(BAND_BAR - filled)}</Text>
           <Text> {accepted}/{planned}</Text>
         </Text>
       ),
       only && (
         <Text>
-          <Text color="yellow">◐ {only.title.length > 20 ? `${only.title.slice(0, 19)}…` : only.title}</Text>
+          <Text {...colors.running}>◐ {only.title.length > 20 ? `${only.title.slice(0, 19)}…` : only.title}</Text>
           <Text> </Text>
-          <Text bold color={workerColor(only.worker)}>{only.worker}</Text>
-          <Text dimColor> {fmtElapsed(now - only.startedMs)}</Text>
+          <Text bold {...workerStyle(colors, only.worker)}>{only.worker}</Text>
+          <Text {...colors.muted}> {fmtElapsed(now - only.startedMs)}</Text>
         </Text>
       ),
       running.length > 1 && (
         <Text>
-          <Text color="yellow">◐ running</Text>
-          <Text dimColor> ×{running.length}</Text>
+          <Text {...colors.running}>◐ running</Text>
+          <Text {...colors.muted}> ×{running.length}</Text>
         </Text>
       ),
       ...counts.map(c => (
         <Text>
-          <Text color={c.color} dimColor={!c.color}>{c.sign} {c.label}</Text>
-          <Text dimColor> ×{c.n}</Text>
+          <Text {...colors[c.tone]}>{c.sign} {c.label}</Text>
+          <Text {...colors.muted}> ×{c.n}</Text>
         </Text>
       )),
-      activeAgents.length > 0 && <Text color="cyan">◐ agents<Text dimColor> ×{activeAgents.length}</Text></Text>,
+      activeAgents.length > 0 && (
+        <Text {...(activeAgents.some(isAgentRunning) ? colors.running : colors.queued)}>
+          ◐ agents<Text {...colors.muted}> ×{activeAgents.length}</Text>
+        </Text>
+      ),
     ].filter(Boolean)
     return (
       <Box flexDirection="row" flexWrap="wrap">
-        {info && <Text bold color={info.prefixColor}>∞ auto</Text>}
+        {info && <Text bold {...colors[info.prefixTone]}>∞ auto</Text>}
         {auto && info && planned === 0 && <Text> · {auto.state.tasks_started}/{auto.state.max_tasks} · {info.remaining.replace(' ', '')} left</Text>}
         {info && parts.length > 0 && <Text> · </Text>}
-        {parts.length > 0 && <Text color="cyan" bold>⇉ muster </Text>}
+        {parts.length > 0 && <Text {...colors.brand} bold>⇉ muster </Text>}
         {parts.map((part, i) => (
           <Text>
             {part}
-            {i < parts.length - 1 && <Text dimColor> | </Text>}
+            {i < parts.length - 1 && <Text {...colors.muted}> | </Text>}
           </Text>
         ))}
       </Box>

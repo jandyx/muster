@@ -1802,9 +1802,57 @@ def detect():
             "config_exists": os.path.isfile(CONFIG)}
 
 
-KEYS = {"": {"runsDir", "ledger", "events", "slots", "minFreeGB", "minQuota", "workers", "routing", "only", "caps", "tiers", "preamble"},
+KEYS = {"": {"runsDir", "theme", "themes", "ledger", "events", "slots", "minFreeGB", "minQuota", "workers", "routing", "only", "caps", "tiers", "preamble"},
         "worker": {"type", "command", "args", "codexHome", "billing", "role", "balanceKeyFile", "balanceProvider", "contextWindow", "watchdog"},
         "route": {"match", "workers", "preamble", "tiers"}}
+
+
+# Keep this config contract in sync with hooks/theme.ts.
+THEME_ID = re.compile("[a-z][a-z0-9-]{0,31}")
+THEME_TOKENS = {
+    "plain", "text", "muted", "inactive", "selected", "brand", "running", "queued", "failed", "needsFixes",
+    "needsReview", "done", "toDecide", "decided", "auto", "waiting", "positive", "caution", "critical",
+    "metered", "subscription", "statsAccent", "statsHighlight",
+}
+THEME_COLORS = {
+    "text", "inverseText", "inactive", "subtle", "suggestion", "remember", "success", "error", "warning", "merged",
+    "claude", "permission", "planMode", "autoAccept", "promptBorder", "bashBorder", "ide", "cyan", "red", "green",
+}
+THEME_STATES = {
+    "default": {"running": "suggestion", "queued": "cyan", "needsReview": "warning", "toDecide": "merged"},
+    "light": {"running": "permission", "queued": "inactive", "needsReview": "warning", "toDecide": "merged"},
+    "dark": {"running": "suggestion", "queued": "inactive", "needsReview": "warning", "toDecide": "autoAccept"},
+}
+
+
+def theme_problem(theme):
+    if not isinstance(theme, dict):
+        return "expected a theme object"
+    for key in theme:
+        if key not in ("extends", "tokens", "workers"):
+            return f"unknown field {key!r}"
+    base = theme.get("extends", "default")
+    if not isinstance(base, str) or base not in THEME_STATES:
+        return "extends must be 'default', 'light' or 'dark'"
+    tokens = theme.get("tokens", {})
+    if not isinstance(tokens, dict):
+        return "tokens must be an object"
+    for token, color in tokens.items():
+        if token not in THEME_TOKENS:
+            return f"unknown token {token!r}"
+        if not isinstance(color, str) or color not in THEME_COLORS:
+            return f"tokens.{token} must be an allowed color name"
+    if "workers" in theme:
+        workers = theme["workers"]
+        if (not isinstance(workers, list) or len(workers) != 8
+                or not all(isinstance(c, str) and c in THEME_COLORS for c in workers) or len(set(workers)) != 8):
+            return "workers must contain 8 distinct allowed color names"
+    elif not tokens:
+        return "expected at least one token override or a workers palette"
+    states = THEME_STATES[base]
+    if len({tokens.get(key, color) for key, color in states.items()}) != len(states):
+        return "running, queued, needsReview and toDecide must have distinct colors after inheritance"
+    return None
 
 
 def doctor(cfg):
@@ -1821,6 +1869,21 @@ def doctor(cfg):
                 probs.append(f"{where}{k}: unknown key (expected one of {', '.join(sorted(KEYS[kind]))})")
 
     unknown("", cfg, "")
+    names = set(THEME_STATES)
+    themes = cfg.get("themes", {})
+    if not isinstance(themes, dict):
+        probs.append("themes: expected an object of name -> theme")
+    else:
+        for name, theme in themes.items():
+            if not isinstance(name, str) or not THEME_ID.fullmatch(name) or name in THEME_STATES or name == "constructor":
+                probs.append(f"themes: invalid or reserved name {name!r}, expected a non-reserved {THEME_ID.pattern}")
+            elif problem := theme_problem(theme):
+                probs.append(f"themes.{name}: {problem}")
+            else:
+                names.add(name)
+    selected = cfg.get("theme", "default")
+    if not isinstance(selected, str) or selected not in names:
+        probs.append("theme: expected one of " + ", ".join(sorted(names)))
     runs_ok = isinstance(cfg.get("runsDir", ""), str)
     if not runs_ok:
         probs.append("runsDir: expected a path string")

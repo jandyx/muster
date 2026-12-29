@@ -1130,6 +1130,45 @@ class Setup(unittest.TestCase):
                "caps": {"claude": 2}, "preamble": ["No secrets."]}
         self.assertEqual(M.doctor(cfg), [])
 
+    def test_doctor_validates_pane_theme(self):
+        cfg = {"workers": {"c": {"type": "claude", "command": sys.executable}},
+               "routing": [{"match": "*", "workers": ["c"]}]}
+        for theme in ("default", "light", "dark"):
+            self.assertEqual(M.doctor({**cfg, "theme": theme}), [], theme)
+        for theme in ("", "Dark", "custom", None, False, 1, ["dark"], {}):
+            self.assertIn("theme: expected", "\n".join(M.doctor({**cfg, "theme": theme})), repr(theme))
+
+    def test_doctor_checks_custom_themes_independently(self):
+        workers = ["merged", "suggestion", "claude", "planMode", "autoAccept", "ide", "remember", "permission"]
+        cfg = {"workers": {"c": {"type": "claude", "command": sys.executable}},
+               "routing": [{"match": "*", "workers": ["c"]}], "theme": "sea-1",
+               "themes": {"sea-1": {"extends": "light", "tokens": {"running": "ide"}},
+                          "w" * 32: {"workers": workers, "tokens": {}}}}
+        self.assertEqual(M.doctor(cfg), [])
+        for invalid in ([], None, "dark", False):
+            self.assertIn("themes: expected", "\n".join(M.doctor({**cfg, "themes": invalid})))
+        for name in ("default", "dark", "light", "constructor", "a" * 33, "A", "0a", "a_b", "a\n", ""):
+            self.assertEqual(len(M.doctor({**cfg, "themes": {**cfg["themes"], name: {"workers": workers}}})), 1, name)
+        for definition, reason in (
+            ([], "object"), ({"extra": 1}, "unknown"), ({}, "override"), ({"tokens": {}}, "override"),
+            ({"extends": "sea-1", "workers": workers}, "extends"), ({"extends": [], "workers": workers}, "extends"),
+            ({"tokens": None}, "tokens"), ({"tokens": {"workers": "ide"}}, "workers"),
+            ({"tokens": {"running": "#123456"}}, "running"), ({"tokens": {"done": "\x1b[31m"}}, "done"),
+            ({"tokens": {"done": []}}, "done"), ({"tokens": {"done": "unknown"}}, "done"),
+            ({"workers": workers[:-1]}, "workers"), ({"workers": ["green"] * 8}, "workers"),
+            ({"workers": [*workers[:-1], {}]}, "workers"), ({"workers": None}, "workers"),
+            ({"tokens": {"queued": "suggestion"}}, "distinct"),
+            ({"extends": "dark", "tokens": {"running": "autoAccept"}}, "distinct"),
+            ({"extends": "light", "tokens": {"needsReview": "inactive"}}, "distinct"),
+        ):
+            with self.subTest(definition=definition):
+                themes = {**cfg["themes"], "bad": definition}
+                problems = M.doctor({**cfg, "themes": themes})
+                self.assertEqual(len(problems), 1)
+                self.assertIn("themes.bad", problems[0])
+                self.assertIn(reason, problems[0])
+                self.assertIn("theme: expected", "\n".join(M.doctor({**cfg, "themes": themes, "theme": "bad"})))
+
     def test_doctor_validates_balance_key_file(self):
         secret = "sk-fake-never-printed-999"
         with tempfile.TemporaryDirectory() as d:
