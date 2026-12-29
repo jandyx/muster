@@ -68,27 +68,31 @@
 
 <span class="b">▾ <span class="auto">∞</span> Auto decisions · 2</span>
   <span class="dim">2 Agent · 2 succeeded</span>
-  <span class="b">▾ <span class="g">✓</span> 16:41 · Agent · Follow imports across packages</span>
-    <span class="dim">Question: </span>Which tests should run when a shared fixture changes?
-    <span class="dim">Choice: </span>Follow imports across packages
-    <span class="dim">Why: </span>A shared fixture can change tests outside its own package.
-    <span class="dim">Alternatives: </span>Run only the edited package or run every suite.
-    <span class="dim">Risk: </span>Dynamic imports can hide a dependency.
-    <span class="dim">Action: </span>Added an import graph and a fallback for dynamic imports.
-    <span class="dim">Status: </span>succeeded
-    <span class="dim">Outcome: </span>All 12 selection tests passed, including the shared fixture case.
-    <span class="dim">Evidence: </span>npm test -- tests/affected (12/12)
-    <span class="dim">Task: </span>20261117-1635-test-tiering/c
-    <span class="dim">Task status: </span>done
-    <span class="dim">Review: </span>20261117-1635-test-tiering/c/review.md · reviewed
-    <span class="dim">Check: </span>20261117-1635-test-tiering/c/check.txt
-    <span class="dim">Decided: </span>2026-11-17T16:41:00+00:00
-    <span class="dim">Outcome logged: </span>2026-11-17T16:53:00+00:00
-  <span class="b">▸ <span class="g">✓</span> 16:36 · Agent · Use recorded timings</span>
-    <span class="dim">Why: The last full run covered every suite on the same machine.</span>
+
+  <span class="g b">Result: </span>All three checks passed. The 20 slowest tests have tier assignments, and
+          test-affected follows shared fixtures across packages.
+
+  ▾ <span class="g">✓</span> <span class="dim">16:41  Agent  </span><span class="b">Follow imports across packages</span>
+      <span class="dim">Question: </span>Which tests should run when a shared fixture changes?
+      <span class="dim">Why: </span>A shared fixture can change tests outside its own package.
+      <span class="dim">Alternatives: </span>Run only the edited package or run every suite.
+      <span class="dim">Risk: </span>Dynamic imports can hide a dependency.
+
+      <span class="dim">Action: </span>Added an import graph and a fallback for dynamic imports.
+      <span class="dim">Status: </span>succeeded
+      <span class="dim">Outcome: </span>All 12 selection tests passed, including the shared fixture case.
+      <span class="dim">Evidence: </span>npm test -- tests/affected (12/12)
+
+      <span class="dim">Task: </span>20261117-1635-test-tiering/c
+      <span class="dim">Task status: </span>done
+      <span class="dim">Review: </span>20261117-1635-test-tiering/c/review.md · reviewed
+      <span class="dim">Check: </span>20261117-1635-test-tiering/c/check.txt
+      <span class="dim">Decided: </span>2026-11-17T16:41:00+00:00
+      <span class="dim">Outcome logged: </span>2026-11-17T16:53:00+00:00
+
+  ▸ <span class="g">✓</span> <span class="dim">16:36  Agent  </span>Use recorded timings
+
   <span class="dim">▸ Summary notes · 2</span>
-<span class="g">Result: Verified all three checks. The 20 slowest tests now have tier assignments, and
-test-affected follows shared fixtures across packages. Registry checks passed on the full…</span>
 
 ▸ 20261117-1635-test-tiering <span class="dim">3 done</span></pre>
       <div class="grow"></div>
@@ -116,11 +120,9 @@ test-affected follows shared fixtures across packages. Registry checks passed on
 
 <span class="b">▾ <span class="auto">∞</span> Auto decisions · 2</span>
   <span class="dim">2 Agent · 1 succeeded · 1 pending</span>
-  <span class="b">▸ <span class="y">○</span> 16:41 · Agent · Follow imports across packages</span>
-    <span class="dim">Why: A shared fixture can change tests outside its own package.</span>
-    <span class="dim">Risk: Dynamic imports can hide a dependency.</span>
-  <span class="b">▸ <span class="g">✓</span> 16:36 · Agent · Use recorded timings</span>
-    <span class="dim">Why: The last full run covered every suite on the same machine.</span>
+
+  ▸ <span class="y">○</span> <span class="dim">16:41  Agent  </span>Follow imports across packages
+  ▸ <span class="g">✓</span> <span class="dim">16:36  Agent  </span>Use recorded timings
 
 ▾ Claude agents <span class="dim">1 running · 0 done · 0 failed</span>
 

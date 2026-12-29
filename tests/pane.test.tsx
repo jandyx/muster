@@ -2373,6 +2373,8 @@ test('the decision history follows the inbox, folds and keeps corrupt lines sepa
   const buttons = (await ui.findAll({ type: 'Button' })).map(b => b.text).join('\n')
   expect(buttons).toMatch(/To decide · 1[\s\S]*▾ ∞ Auto decisions · 2/)
   expect(await ui.find({ text: /11:24.*Split work/ })).toBeDefined()
+  expect(await ui.find({ text: /Why: Isolate failures/ })).toBeUndefined()
+  await ui.press({ key: `auto/decision/${autoId}/row-0` })
   expect(await ui.find({ text: /Why: Isolate failures/ })).toBeDefined()
   expect(await ui.find({ text: /corrupt decision/ })).toBeDefined()
   expect(await ui.find({ text: /Verify again/ })).toBeDefined()
@@ -2383,7 +2385,7 @@ test('the decision history follows the inbox, folds and keeps corrupt lines sepa
   await ui.unmount()
 })
 
-test('Auto keeps the choice and reason visible and unfolds the matching action without adding an inbox item', async ($, on) => {
+test('Auto keeps decisions to one line and unfolds the matching rationale and action outside the inbox', async ($, on) => {
   const entry = {
     kind: 'decision', goal_id: autoId, at: '2026-11-05T11:24:00+08:00', task: 'run/check', decision_id: 'first',
     by: 'agent', question: 'How to recover?', choice: 'Switch workers', why: 'Repeated timeouts',
@@ -2402,9 +2404,11 @@ test('Auto keeps the choice and reason visible and unfolds the matching action w
   expect(await ui.find({ text: /To decide/ })).toBeUndefined()
   expect(await ui.find({ text: /Agent.*Switch workers/ })).toBeDefined()
   expect(await ui.find({ text: /User.*Keep the scope/ })).toBeDefined()
-  expect(await ui.find({ text: /Why: Repeated timeouts/ })).toBeDefined()
+  expect(await ui.find({ text: /Why:|Extra setup time/ })).toBeUndefined()
   expect(await ui.find({ text: /How to recover/ })).toBeUndefined()
   await ui.press({ key: `auto/decision/${autoId}/first` })
+  expect(await ui.find({ text: /Why: Repeated timeouts/ })).toBeDefined()
+  expect(await ui.find({ text: /Choice: Switch workers/ })).toBeUndefined()
   expect(await ui.find({ text: /Outcome: Not recorded/ })).toBeDefined()
   files[log] += JSON.stringify(outcome) + '\n'
   Object.assign(files, autoFiles({ status: 'complete', ended_at: autoStart + 1800 }))
@@ -2484,13 +2488,14 @@ test('Auto prioritizes exceptions, preserves evidence and matches task files to 
   expect(await ui.find({ text: /2 succeeded.*1 failed.*1 pending.*1 unverified/ })).toBeDefined()
   expect(await ui.find({ text: /corrupt decision/ })).toBeDefined()
   expect(await ui.find({ text: /Outcome: Timeout/ })).toBeDefined()
-  expect(await ui.find({ text: /Risk: Cost/ })).toBeDefined()
+  expect(await ui.find({ text: /Risk: Cost/ })).toBeUndefined()
   await ui.press({ key: `auto/decision/${autoId}/b` })
   expect(await ui.find({ text: /Evidence: run\/check\/check.txt/ })).toBeDefined()
   expect(await ui.find({ text: /Log: \/h\/errors\/check.txt/ })).toBeDefined()
   await ui.press({ key: `auto/decision/${autoId}/a` })
   expect(await ui.find({ text: /Log: \/h\/other/ })).toBeUndefined()
   await ui.press({ key: `auto/decision/${autoId}/d` })
+  expect(await ui.find({ text: /Risk: Cost/ })).toBeDefined()
   expect(await ui.find({ text: /Review: run\/build\/review.md · reviewed/ })).toBeDefined()
   expect(await ui.find({ text: /Check: run\/build\/check.txt/ })).toBeDefined()
   files[`${autoDir}/decisions.jsonl`] += JSON.stringify({ ...outcome, decision_id: 'c' }) + '\n'
@@ -2503,6 +2508,26 @@ test('Auto prioritizes exceptions, preserves evidence and matches task files to 
   expect(await buttons()).not.toContain('Split work')
   await ui.press({ key: `auto/more/${autoId}` })
   expect(await buttons()).toContain('Split work')
+  await ui.unmount()
+})
+
+test('Auto leads with the result and hangs long notes under their text in a narrow pane', async ($, on) => {
+  const files = autoFiles({ status: 'complete', ended_at: autoStart + 100 })
+  const choice = 'Share the stylesheet across the four pages'
+  const entry = { kind: 'decision', goal_id: autoId, at: '2026-11-05T11:24:00+08:00', by: 'user', decision_id: 'a', question: 'How?', choice, why: 'Consistency' }
+  files[`${autoDir}/decisions.jsonl`] = JSON.stringify(entry) + '\n'
+  files[`${autoDir}/summary.md`] = '## Result\nPages ready\n## Decisions\n- ' + '\u9875'.repeat(15) + 'end\n- Second note'
+  await mountAuto($, on, files)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: { ...PANE.props, bodyColumns: 36 } })
+  const rows = (await ui.findAll({ type: 'Text', text: /Pages ready|Share the/ })).map(row => row.text)
+  expect(rows[0]).toBe('Result: Pages ready')
+  expect(rows[1]).toMatch(/User +Share the.*…$/)
+  await ui.press({ key: `auto/decision/${autoId}/a` })
+  expect(await ui.find({ text: new RegExp(`Choice: ${choice}`) })).toBeDefined()
+  await ui.press({ key: `auto/notes/${autoId}` })
+  expect(await ui.find({ text: /^    • \u9875{15}$/ })).toBeDefined()
+  expect(await ui.find({ text: /^      end$/ })).toBeDefined()
+  expect(await ui.find({ text: /^    • Second note$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -2530,11 +2555,11 @@ test('Auto previews the result in two rows and folds it even with no decisions',
   ].join('\n')
   await mountAuto($, on, files)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const preview = async () => (await ui.findAll({ type: 'Text', text: /Result:|checks passed/ })).map(row => row.text)
+  const preview = async () => (await ui.findAll({ type: 'Text', text: /Result: Release|checks passed/ })).map(row => row.text)
   const rows = await preview()
   expect(rows).toHaveLength(2)
   expect(rows[0]).toMatch(/^Result: Release verified\./)
-  expect(rows[1]).toMatch(/…$/)
+  expect(rows[1]).toMatch(/^ {8}\S.*…$/)
   for (const row of rows) expect(row.length).toBeLessThanOrEqual(PANE.props.bodyColumns)
   expect(await ui.find({ text: /Auto goal summary|Full report|##/ })).toBeUndefined()
   await ui.press({ key: 'auto/decisions' })
@@ -2568,7 +2593,8 @@ test('ending hides the band prefix and freezes elapsed time and outcome colors e
     expect((await ui.find({ text: new RegExp(`^${word}$`) }))?.props.color).toBe(color)
     expect((await ui.find({ text: /^⏱ 3m08s$/ }))?.props.color).toBe('subtle')
     expect(await ui.find({ text: /left \(until/ })).toBeUndefined()
-    expect((await ui.find({ text: /^Result: All work accounted for$/ }))?.props.color).toBe(color)
+    expect(await ui.find({ text: /^Result: All work accounted for$/ })).toBeDefined()
+    expect((await ui.find({ text: /^Result: $/ }))?.props.color).toBe(color)
   }
   await band.unmount()
   await ui.unmount()
