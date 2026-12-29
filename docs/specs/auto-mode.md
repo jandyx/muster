@@ -360,6 +360,8 @@ what Claude may decide inside the goal's scope, not what it may do outside it.
     existing `fmtUsd` rules (`$` metered, `≈$` subscription, `≥` partial pricing, `-` none). Show `/budget`
     only when `budget_tokens` is set; prefix `≥` when a task of the goal has no recorded usage yet and show
     `unknown` when usage is unreadable. Main Claude tokens are not counted.
+  - Color names below describe the default preset. All presets resolve the same semantic tokens through
+    `hooks/theme.ts`. Changing presets preserves state, thresholds, emphasis and text.
   - State words: `Pursuing` (`claude` bold; active with a queued/running task or active subagent), `Waiting`
     (`suggestion`; active and the last cycle was a verified wait with a named live process), `Idle` (`warning`;
     active with no in-flight work and no verified wait), `Goal met` (`success` bold), `Needs you` (`error`
@@ -373,7 +375,7 @@ what Claude may decide inside the goal's scope, not what it may do outside it.
     ended.
   - `Acceptance`: normal, `success` at total/total. `tasks`: `warning` at ≥80%, `error` at the cap. `attempts`:
     dim by default, `warning` at ≥80%. `tokens`: `warning` at ≥80% of budget, `error` at the cap; `≥`, `unknown`
-    and partial cost in `warning`. Cost keeps the existing `usdColor` rule (`success` metered / `permission`
+    and partial cost in `warning`. Cost keeps the existing `priceTone` rule (`success` metered / `permission`
     subscription).
   - `no-progress` / `blocker`: dim at 0, normal at 1, `warning` at 2 (one away from blocked); `cycle:` dim;
     `decisions` label dim, count normal.

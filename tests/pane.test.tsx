@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
+import { themeCatalog, themeKey, themeLabel, themes } from '../hooks/theme'
 
 const R = '/h/.muster/runs'
 const files: Record<string, string> = {
@@ -311,6 +312,7 @@ test('the step a worker declares with its progress replaces its last note, and a
   expect((await ui.find({ type: 'Text', text: /▰ 0\/3/ }))?.text).toMatch(/▰ 0\/3 \(0%\) read the parser$/)
   // A bare 0/N is no reading, and with no step the last note stays.
   expect((await ui.find({ type: 'Text', text: /Looking around/ }))?.text).toMatch(/↻ Looking around\.$/)
+  expect((await ui.find({ type: 'Text', text: /^↻$/ }))?.props.color).toBe('suggestion')
   expect((await ui.find({ type: 'Text', text: /^\s+A · w1/ }))?.text).not.toMatch(/⎇/)
   expect((await ui.find({ type: 'Text', text: /^\s+B · w1/ }))?.text).toMatch(/⎇ feat\/b$/)
   await ui.unmount()
@@ -543,6 +545,7 @@ test('the pane lists the session\'s Claude agents, running first and finished fo
   expect((await ui.find({ type: 'Button', text: /Claude agents/ }))?.text).toMatch(/^▾ Claude agents 1 running · 1 done · 1 failed · 1 waiting$/)
   const rows = (await ui.findAll({ type: 'Text' })).map((r: any) => r.text as string).filter(t => /^\s*[✓…✗⊘○] /.test(t))
   expect(rows).toEqual(['  … Running the full OpenUICore test suite', '  ○ Searching OpenUI fixture and gallery references'])
+  expect((await ui.find({ type: 'Text', text: /… Running the full/ }))?.props.color).toBe('suggestion')
   expect((await ui.find({ type: 'Text', text: /executor-high · running/ }))?.text).toMatch(/oh-my-claudecode:executor-high · running/)
   // A finished agent folds away with its kind, until the person opens it.
   expect(await ui.find({ type: 'Text', text: /Older audit/ })).toBeUndefined()
@@ -597,6 +600,8 @@ test('the band counts the Claude agents still running', async ($, on) => {
   })
   const band = await $.ui.mount({ plugin: 'muster', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false } as any })
   expect((await band.find({ type: 'Text', text: /agents/ }))?.text).toMatch(/◐ agents ×1/)
+  const agents = await band.findAll({ type: 'Text', text: /^◐ agents ×1$/ })
+  expect(agents.map(row => row.props.color)).toContain('suggestion')
   await band.unmount()
 })
 
@@ -673,6 +678,11 @@ test('a done task with a recorded diff shows needs review until review.md approv
   expect(await line(/Bold label/)).not.toMatch(/needs review/)
   expect(await line(/Legacy task/)).not.toMatch(/needs review/)
   expect(await line(/Still going/)).not.toMatch(/needs review/)
+  const color = async (text: RegExp) => (await ui.find({ type: 'Text', text }))?.props.color
+  expect(await color(/▾ Running ·/)).toBe('suggestion')
+  expect(await color(/… Still going/)).toBe('suggestion')
+  expect(await color(/▾ Needs review ·/)).toBe('warning')
+  expect(await color(/◇ Fresh fix/)).toBe('warning')
   await ui.unmount()
 })
 
@@ -683,6 +693,7 @@ test('the band sums every run on one line and folds several running tasks into a
   }))
   const band = await $.ui.mount({ plugin: 'muster', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false } as any })
   expect((await band.find({ type: 'Text', text: /running/ }))?.text).toMatch(/◐ running ×3/)
+  expect((await band.find({ type: 'Text', text: /^◐ running$/ }))?.props.color).toBe('suggestion')
   expect(await band.find({ type: 'Text', text: /First long task/ })).toBeUndefined()
   expect((await band.find({ type: 'Text', text: /^✗ failed/ }))?.text).toMatch(/^✗ failed ×2/)
   expect((await band.find({ type: 'Text', text: /0\/5/ }))?.text).toMatch(/░{8} 0\/5/)
@@ -703,6 +714,8 @@ test('the band bar fills only for accepted work and leaves canceled tasks out', 
   await mountWith($, on, t)
   const band = await $.ui.mount({ plugin: 'muster', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false } as any })
   expect((await band.find({ type: 'Text', text: /1\/4/ }))?.text).toMatch(/█{2}░{6} 1\/4/)
+  expect((await band.find({ type: 'Text', text: /^◐ task live$/ }))?.props.color).toBe('suggestion')
+  expect((await band.find({ type: 'Text', text: /^◇ review$/ }))?.props.color).toBe('warning')
   await band.unmount()
 })
 
@@ -1465,7 +1478,7 @@ const choiceButtons = async ($: any, on: any, options: string[], bodyColumns: nu
   // Every button but the pane's own controls and the run's fold row.
   const labels = (await ui.findAll({ type: 'Button' }))
     .map((b: any) => b.text as string)
-    .filter((l: string) => !/^(Expand all|Collapse all|Refresh quota|Other…|Hide|[▸▾] )/.test(l))
+    .filter((l: string) => !/^(Expand all|Collapse all|Refresh quota|Theme |Other…|Hide|[▸▾] )/.test(l))
   await ui.unmount()
   return labels
 }
@@ -2632,4 +2645,184 @@ test('folders named like `.pagecache` or `_ghidra` inside a run are not tasks', 
   expect((await ui.find({ type: 'Text', text: /task A/ }))?.text).toMatch(/… task A/)
   expect(await ui.find({ type: 'Text', text: /pagecache|_ghidra/ })).toBeUndefined()
   await ui.unmount()
+})
+
+const themeCommand = { ...statsCommand, command: 'muster-theme' } as const
+
+test('every preset covers the same roles and distinguishes work, review and decisions', () => {
+  for (const palette of Object.values(themes)) {
+    expect(Object.keys(palette).sort()).toEqual(Object.keys(themes.default).sort())
+    expect(palette.workers).toHaveLength(8)
+    expect(new Set(palette.workers).size).toBe(8)
+    const states = [palette.running, palette.queued, palette.needsReview, palette.toDecide]
+    expect(new Set(states.map(s => s.color).filter(Boolean)).size).toBe(states.length)
+  }
+})
+
+test('a session theme recolors the pane, inbox, band and stats together without changing work', async ($, on) => {
+  const files = {
+    ...inboxTree(), ...autoFiles({ acceptance_done: 1, acceptance_total: 1 }),
+    ...tree(R, { live: {
+      build: { ...task('running', `pid=0\ngoal_id=${autoId}\n`), title: 'Building' },
+      review: { ...task('done', 'changes=1 file\n'), title: 'Check me' },
+      fix: task('done', 'changes=1 file\n'),
+      next: task('queued'),
+      broken: task('failed', 'last_error=Build broke\n'),
+    } }),
+    [`${R}/live/fix/review.md`]: 'Verdict: Needs fixes\n',
+    [`${R}/live/fix/decision.md`]: 'Question: Which suite?\nOptions:\n- All\nDecided: All\n',
+    [`${R}/live/fix/usage`]: '{"input":20,"output":5,"cached":18,"usd":1,"billing":"metered"}',
+    [`${R}/live/review/usage`]: '{"input":20,"output":5,"cached":18,"usd":2,"billing":"subscription"}',
+  }
+  const prompts = capturePrompts(on)
+  await mountAuto($, on, files, {
+    config: '{ // session default\n "theme": "light" }',
+    run: argv => processReport(argv.includes('stats') ? JSON.stringify(statsView) : ''),
+  })
+  await $.command.run(statsCommand)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'expand-all' })
+  const band = await $.ui.mount(autoBand)
+  const stats = await $.ui.mount(statsPane)
+  const picker = async () => (await pane.find({ type: 'Button', key: 'theme' }))?.text
+  const check = async (theme: keyof typeof themes) => {
+    const palette = themes[theme]
+    const { running, toDecide, auto, statsAccent } = palette
+    expect(await picker()).toBe(`Theme ${themeLabel(theme)} ▾`)
+    const color = async (text: RegExp) => (await pane.find({ type: 'Text', text }))?.props.color
+    expect(await color(/▾ Running ·/)).toBe(running.color)
+    expect(await color(/… Building/)).toBe(running.color)
+    expect(await color(/▾ Queued ·/)).toBe(palette.queued.color)
+    expect(await color(/▾ Failed ·/)).toBe(palette.failed.color)
+    expect(await color(/▾ Needs fixes ·/)).toBe(palette.needsFixes.color)
+    expect(await color(/◇ Check me/)).toBe(palette.needsReview.color)
+    expect(await color(/⚖️ To decide/)).toBe(toDecide.color)
+    expect(await color(/Which name should/)).toBe(toDecide.color)
+    expect(await color(/^✓ All$/)).toBe(palette.decided.color)
+    expect(await color(/^\$1\.00$/)).toBe(palette.metered.color)
+    expect(await color(/^≈\$2\.00$/)).toBe(palette.subscription.color)
+    expect(await color(/^Acceptance 1\/1/)).toBe(palette.positive.color)
+    const pursuing = await pane.find({ type: 'Text', text: /^Pursuing$/ })
+    expect(pursuing?.props.color).toBe(auto.color)
+    expect(pursuing?.props.bold).toBe(true)
+    expect((await band.find({ type: 'Text', text: /^◐ Building$/ }))?.props.color).toBe(running.color)
+    expect((await band.find({ type: 'Text', text: /^⚖️ 1 to decide$/ }))?.props.color).toBe(toDecide.color)
+    expect((await band.find({ type: 'Text', text: /^∞ auto$/ }))?.props.color).toBe(auto.color)
+    expect((await stats.find({ type: 'Text', text: /^All time$/ }))?.props.color).toBe(statsAccent.color)
+    const worker = await color(/^w1$/)
+    expect(worker).toBeDefined()
+    expect((await band.find({ type: 'Text', text: /^w1$/ }))?.props.color).toBe(worker)
+  }
+  await check('light')
+  await pane.press({ key: 'theme' })
+  await pane.press({ key: 'theme:dark' })
+  expect((await pane.find({ text: /^Pursuing$/ }))?.props.color).toBe(themes.dark.auto.color)
+  expect((await band.find({ text: /^∞ auto$/ }))?.props.color).toBe(themes.dark.auto.color)
+  expect((await stats.find({ type: 'Text', text: /^All time$/ }))?.props.color).toBe(themes.dark.statsAccent.color)
+  await pane.press({ key: 'cancel-theme' })
+  await check('light')
+  await pane.press({ key: 'theme' })
+  await pane.press({ key: 'theme:dark' })
+  await pane.press({ key: 'apply-theme' })
+  await check('dark')
+  expect((await $.command.run({ ...themeCommand, args: 'constructor' })).text).toMatch(/Usage/)
+  expect(await picker()).toBe('Theme Dark ▾')
+  await $.command.run({ ...themeCommand, args: 'default' })
+  await check('default')
+  expect(prompts).toEqual([])
+  await stats.unmount()
+  await band.unmount()
+  await pane.unmount()
+})
+
+test('Auto waits and frozen end states keep their meaning in every preset', async ($, on) => {
+  const files = autoFiles({ last_cycle_kind: 'verified_wait' })
+  const clock = await mountAuto($, on, files)
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (const theme of ['light', 'dark', 'default'] as const) {
+    await $.command.run({ ...themeCommand, args: theme })
+    expect((await pane.find({ text: /^Waiting$/ }))?.props.color).toBe(themes[theme].waiting.color)
+  }
+  Object.assign(files, autoFiles({ status: 'blocked', ended_at: autoStart + 188 }))
+  await clock.advance(5000)
+  for (const theme of ['light', 'dark', 'default'] as const) {
+    await $.command.run({ ...themeCommand, args: theme })
+    expect((await pane.find({ text: /^Needs you$/ }))?.props.color).toBe(themes[theme].critical.color)
+    expect((await pane.find({ text: /^⏱ 3m08s$/ }))?.props.color).toBe(themes[theme].inactive.color)
+  }
+  await pane.unmount()
+})
+
+test('an invalid configured theme falls back and the empty pane still offers a picker', async ($, on) => {
+  const opened: string[] = []
+  await mountWith($, on, {}, { config: '{"theme":"__proto__"}', opened })
+  expect((await $.command.run(themeCommand)).text).toContain('Muster theme: default')
+  expect(opened).toContain('muster')
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await pane.find({ text: /Choose a theme/ })).toBeDefined()
+  await pane.press({ key: 'theme:light' })
+  expect((await pane.find({ type: 'Text', text: /^… Running$/ }))?.props.color).toBe('permission')
+  await pane.press({ key: 'apply-theme' })
+  expect(await pane.find({ text: /Theme Light/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('chooser arrows wrap through custom entries and only Enter commits the preview', () => {
+  const names = ['default', 'light', 'dark', 'ocean']
+  const initial = { applied: 'default', preview: 'default' }
+  const last = themeKey(initial, { key: 'up' }, names)!
+  expect(last).toEqual({ applied: 'default', preview: 'ocean' })
+  expect(themeKey(last, { key: 'down' }, names)).toEqual(initial)
+  expect(themeKey(last, { key: 'escape' }, names)).toEqual({ applied: 'default', preview: null })
+  expect(themeKey(last, { key: 'return' }, names, 'theme:ocean')).toEqual({ applied: 'ocean', preview: null })
+  for (const focus of [undefined, 'cancel-theme', 'apply-theme', 'inbox']) {
+    expect(themeKey(last, { key: 'return' }, names, focus)).toBeUndefined()
+  }
+  expect(themeKey(last, { key: 'down', ctrl: true }, names)).toBeUndefined()
+  expect(themeKey({ applied: 'default', preview: null }, { key: 'return' }, names)).toBeUndefined()
+})
+
+test('custom definitions inherit independently and cannot replace presets or inject raw styles', () => {
+  const valid = { extends: 'dark', tokens: { running: 'ide', muted: 'text' } }
+  const catalog = themeCatalog({
+    ocean: valid, dark: valid, constructor: valid, 'bad id': valid, stale: { extends: 'ocean', tokens: { running: 'ide' } },
+    alias: { tokens: { running: 'warning' } }, malformed: { tokens: { done: '#ff0000' } },
+    typo: { tokens: { unknownRole: 'success' } }, empty: {}, broken: { workers: ['ide'] },
+    partial: { tokens: { running: 'ide' }, bad: true }, forged: { tokens: { done: 'blue\x1b[0m' } },
+    custom: { workers: [...themes.default.workers].reverse() },
+  })
+  expect([...catalog.keys()]).toEqual(['default', 'light', 'dark', 'ocean', 'custom'])
+  expect(catalog.get('ocean')).toEqual({ ...themes.dark, running: { color: 'ide' }, muted: { color: 'text' } })
+  expect(catalog.get('dark')?.running.color).toBe('suggestion')
+  expect(catalog.get('custom')?.workers).toEqual([...themes.default.workers].reverse())
+})
+
+test('bare muster-theme opens the radio menu and previews a configured theme even before any work', async ($, on) => {
+  const config = JSON.stringify({
+    theme: 'ocean',
+    themes: { ocean: { extends: 'dark', tokens: { running: 'ide', toDecide: 'permission' } }, bad: { tokens: null } },
+  })
+  await mountWith($, on, {}, { config })
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await $.command.run(themeCommand)).text).toContain('Muster theme: ocean')
+  const choices = async () => (await pane.findAll({ type: 'Button' })).map(b => b.text.trim()).filter(t => /[●○]/.test(t))
+  expect(await choices()).toEqual(['○ Default', '○ Light', '○ Dark', '› ● ocean'])
+  const running = async () => (await pane.find({ type: 'Text', text: /^… Running$/ }))?.props.color
+  expect(await running()).toBe('ide')
+  await pane.press({ key: 'theme:default' })
+  expect(await choices()).toEqual(['› ○ Default', '○ Light', '○ Dark', '● ocean'])
+  expect(await running()).toBe('suggestion')
+  await pane.press({ key: 'cancel-theme' })
+  expect(await pane.find({ text: /Theme ocean/ })).toBeDefined()
+  await $.command.run({ ...themeCommand, args: 'light' })
+  expect((await $.command.run({ ...themeCommand, args: 'bad' })).text).toMatch(/Usage: .*ocean$/)
+  await $.command.run(themeCommand)
+  await pane.press({ key: 'theme:ocean' })
+  await pane.press({ key: 'apply-theme' })
+  expect(await pane.find({ text: /Theme ocean/ })).toBeDefined()
+  expect(await pane.find({ text: /Choose a theme/ })).toBeUndefined()
+  await $.command.run({ ...themeCommand, args: 'default' })
+  await $.command.run({ ...themeCommand, args: 'ocean' })
+  expect(await pane.find({ text: /Theme ocean/ })).toBeDefined()
+  await pane.unmount()
 })

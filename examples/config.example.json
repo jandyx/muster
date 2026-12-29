@@ -1,5 +1,16 @@
 {
   "runsDir": "~/.muster/runs",
+  "theme": "default",
+  "themes": {
+    "ocean": {
+      "extends": "dark",
+      "tokens": {
+        "running": "ide",
+        "needsReview": "claude",
+        "toDecide": "permission"
+      }
+    }
+  },
   "workers": {
     "codex": {
       "type": "codex",

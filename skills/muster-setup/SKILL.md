@@ -34,6 +34,10 @@ From what you found, draft workers:
 
 Then draft `routing` with a `*` fallback, `caps` (`codex` 3, `claude` 5, `agy` 3) and `runsDir` (`~/.muster/runs`, or keep the existing one). `ledger` (defaults to `~/.muster/ledger.db`) and `events` (defaults to `~/.muster/events.jsonl`) are optional, both outside `runsDir`.
 
+Keep the top-level `theme` and `themes` unless the user asks to change Muster's colors. Set `theme` to `default` (also used when omitted), `light`, `dark` or an ID from `themes`. A config change takes effect at the next session start.
+
+For a custom palette, add an entry such as `"themes": {"ocean": {"extends": "dark", "tokens": {"running": "ide"}}}` and select it with `"theme": "ocean"`. Use an ID matching `[a-z][a-z0-9-]{0,31}`, excluding built-in names and `constructor`. Extend only a built-in preset (defaults to `default`). Provide at least one token override or a `workers` array of eight distinct colors. Use the named colors and tokens in `hooks/theme.ts`. Keep `running`, `queued`, `needsReview` and `toDecide` distinct after inheritance. Check all entries with `doctor`.
+
 Tiers are optional; add them only when the user wants cheaper or stronger runs for some tasks. Only `low`, `standard` and `high` exist, each with:
 - `args`: extra CLI arguments keyed by worker name or type (`codex`, `claude`, `agy`), the name winning; they follow the worker's own `args`. Model: `["--model", "<model>"]` for Claude Code and agy (agy effort: `["--effort", "high"]`); `["-c", "model=\"<model>\""]` for Codex, which refuses `-m` twice, so leave `-m` out of a Codex worker's own `args` when tiers should pick its model. Codex effort: `["-c", "model_reasoning_effort=\"medium\""]` (`low`, `medium`, `high`, `xhigh`).
 - `prefer`: workers that take the task first when several have a free slot, such as a cheap metered worker for `low`.
