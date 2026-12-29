@@ -110,7 +110,7 @@ The default deadline is 8 hours from start. It applies through queues, retries, 
 
 **Refusal comes first.** On `MUSTER_AUTO_REFUSED` (exit 3), never retry as provider, infrastructure or fix work, or fall back to ordinary muster. Read `auto status`, write the closing summary and report. Only the runner sets `time_limited`, `task_limited` or `budget_limited`. A limit refusal already ended the goal. Never overwrite that outcome or end a different goal. Refused tasks from ended or replaced goals stay refused on `run`, `wait` and `recheck`. A missing id can instead report `status=active`, which grants no permission to retry the refused launch.
 
-For an active goal you are ending, start the summary with `## Result` and one concise sentence in the user’s language. Under `## Decisions`, recap material choices, reasons, actions and outcomes from the log. Keep the verification details in separate sections. Write the summary to a temporary file and use:
+For an active goal you are ending, start the summary with `## Result` and one concise sentence in the user’s language. Under `## Decisions`, use one short bullet per material choice, covering the reason, action and outcome. Leave decision IDs in the log. Keep the verification details in separate sections. Write the summary to a temporary file and use:
 
 ```text
 python3 $MUSTER auto end <session> complete|blocked|stopped --goal-id <id> --reason "<one line>" --summary-file <path>

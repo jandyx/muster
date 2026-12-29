@@ -2008,13 +2008,15 @@ export const register: Register = on => {
         </Box>
       )
     }
+    // Keep prose readable even when the pane spans the entire terminal.
+    const decisionWidth = Math.max(10, Math.min(detailWidth, 90))
     const AutoDecisionRow = ({ d, index, actor, status, mark, color }: ReturnType<typeof decisionHistory>['rows'][number]) => {
       const key = decisionKey(d, index)
       const folded = folds[key] ?? true
       const choice = d.choice.replace(/\s+/g, ' ').trim() || 'Choice not recorded'
-      const title = `${d.at.slice(11, 16)} · ${actor} · ${choice}`
-      const preview = (label: string, value: string) =>
-        wrapCells(`${label}: ${value.replace(/\s+/g, ' ')}`, bodyWidth - 4, 2).map(line => <Text dimColor>{'    '}{line}</Text>)
+      const time = bodyWidth >= 40 ? `${d.at.slice(11, 16)}  ` : ''
+      const meta = `${time}${actor.padEnd(5)}  `
+      const title = wrapCells(choice, detailWidth - width(meta), 1)[0]
       const details = () => {
         const runName = d.task?.split('/')[0]
         const run = runs.find(r => r.name === runName)
@@ -2022,7 +2024,7 @@ export const register: Register = on => {
           t.goalId === d.goal_id && t.session === auto?.state.session_id)
         const review = task?.review
         const fields = [
-          ['Question', d.question], ['Choice', choice], ['Why', d.why], ['Alternatives', d.alternatives],
+          ['Question', d.question], ['Choice', title !== choice ? choice : undefined], ['Why', d.why], ['Alternatives', d.alternatives],
           ['Risk', d.risk], ['Action', d.outcome?.action], ['Status', status], ['Outcome', d.outcome?.result || 'Not recorded'],
           ['Evidence', d.outcome?.evidence], ['Task', d.task], ['Task status', task?.status],
           ['Review', review && review !== 'needs review' ? `${d.task}/review.md · ${review}` : review],
@@ -2030,18 +2032,23 @@ export const register: Register = on => {
           ['Decided', d.at], ['Outcome logged', d.outcome?.at],
         ]
         return fields.map(([label, value]) => value && (
-          <Text>{'    '}<Text dimColor>{label}: </Text>{value.replace(/\s+/g, ' ')}</Text>
+          <Box marginTop={label === 'Action' || label === 'Task' ? 1 : 0}>
+            <Text><Text dimColor>{label}: </Text>{value.replace(/\s+/g, ' ')}</Text>
+          </Box>
         ))
       }
       return (
-        <Box flexDirection="column">
+        <Box flexDirection="column" marginBottom={folded ? 0 : 1}>
           <Button key={key} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [key]: !folded }))}>
-            <Text bold>{'  '}{folded ? '▸' : '▾'} <Text color={color}>{mark}</Text> {wrapCells(title, detailWidth, 1)[0]}</Text>
+            <Text>
+              {'  '}{folded ? '▸' : '▾'} <Text color={color}>{mark}</Text> <Text dimColor>{meta}</Text><Text bold={!folded}>{title}</Text>
+            </Text>
           </Button>
-          {folded && preview('Why', d.why)}
-          {folded && d.risk?.trim() && preview('Risk', d.risk)}
-          {folded && d.outcome && status !== 'succeeded' && preview('Outcome', d.outcome.result)}
-          {!folded && details()}
+          {!folded ? (
+            <Box flexDirection="column" marginLeft={6} width={decisionWidth}>{details()}</Box>
+          ) : d.outcome && status !== 'succeeded' && (
+            <Text dimColor>{'      '}{wrapCells(`Outcome: ${d.outcome.result.replace(/\s+/g, ' ')}`, decisionWidth, 1)[0]}</Text>
+          )}
         </Box>
       )
     }
@@ -2114,25 +2121,40 @@ export const register: Register = on => {
             {!autoFolded && history.corrupt > 0 && (
               <Text color="warning">{'  '}{history.corrupt} corrupt decision log {history.corrupt === 1 ? 'row' : 'rows'}</Text>
             )}
-            {!autoFolded && history.rows.slice(0, DECISION_PREVIEW).map(AutoDecisionRow)}
+            {!autoFolded && !info.active && auto.summary && (
+              <Box flexDirection="column" marginLeft={2} marginTop={1}>
+                {wrapCells(auto.summary, bodyWidth - 10, MAX_LINES.summary).map((line, i) => (
+                  <Text>{i ? '        ' : <Text bold color={info.color}>Result: </Text>}{line}</Text>
+                ))}
+              </Box>
+            )}
+            {!autoFolded && decisionCount > 0 && (
+              <Box flexDirection="column" marginTop={1}>
+                {history.rows.slice(0, DECISION_PREVIEW).map(AutoDecisionRow)}
+              </Box>
+            )}
             {!autoFolded && decisionCount > DECISION_PREVIEW && (
               <Button key={moreKey} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [moreKey]: !moreFolded }))}>
                 <Text dimColor>{'  '}{moreFolded ? '▸' : '▾'} More decisions · {decisionCount - DECISION_PREVIEW}</Text>
               </Button>
             )}
             {!autoFolded && !moreFolded && history.rows.slice(DECISION_PREVIEW).map(AutoDecisionRow)}
-            {!autoFolded && auto.decisionNotes.length > notesPreview && (
-              <Button key={notesKey} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [notesKey]: !notesFolded }))}>
-                <Text dimColor>{'  '}{notesFolded ? '▸' : '▾'} Summary notes · {auto.decisionNotes.length}</Text>
-              </Button>
+            {!autoFolded && auto.decisionNotes.length > 0 && (
+              <Box flexDirection="column" marginTop={1}>
+                {auto.decisionNotes.length > notesPreview && (
+                  <Button key={notesKey} plain onPress={() => void update($, foldsAtom, old => ({ ...old, [notesKey]: !notesFolded }))}>
+                    <Text dimColor>{'  '}{notesFolded ? '▸' : '▾'} Summary notes · {auto.decisionNotes.length}</Text>
+                  </Button>
+                )}
+                {auto.decisionNotes.slice(0, notesFolded ? notesPreview : undefined).map((note, index) => (
+                  <Box flexDirection="column" marginTop={index ? 1 : 0}>
+                    {wrapCells(note, decisionWidth, notesFolded ? 4 : Infinity).map((line, i) => (
+                      <Text>{i ? '      ' : '    • '}{line}</Text>
+                    ))}
+                  </Box>
+                ))}
+              </Box>
             )}
-            {!autoFolded && auto.decisionNotes.slice(0, notesFolded ? notesPreview : undefined).map(note =>
-              notesFolded ? wrapCells(note, bodyWidth - 4, 4).map((line, i) => <Text>{i ? '    ' : '  • '}{line}</Text>)
-                : <Text>{'  • '}{note}</Text>)}
-            {!autoFolded && !info.active && auto.summary &&
-              wrapCells(`Result: ${auto.summary}`, bodyWidth, MAX_LINES.summary).map(line => (
-                <Text color={info.color}>{line}</Text>
-              ))}
           </Box>
         )}
         {agents.length > 0 && (

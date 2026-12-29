@@ -377,15 +377,16 @@ what Claude may decide inside the goal's scope, not what it may do outside it.
     subscription).
   - `no-progress` / `blocker`: dim at 0, normal at 1, `warning` at 2 (one away from blocked); `cycle:` dim;
     `decisions` label dim, count normal.
-  - `∞ Auto decisions · N` fold header bold with `∞` in `claude`; time, actor and choice bold, reason dim.
+  - `∞ Auto decisions · N` fold header bold with `∞` in `claude`; dim the time and actor. Bold the expanded choice.
     Outcome marks use the theme status colors. The ended `Result:` uses the final status color (`success`, `error`, `warning`,
     `subtle`).
 - **Auto decisions**: a foldable section below To decide (user items first): `▾ ∞ Auto decisions · N`, fold key
-  `auto/decisions`, included in Expand all / Collapse all; each entry previews time, actor, choice and reason.
+  `auto/decisions`, included in Expand all / Collapse all; each entry previews actor and choice on one line,
+  with the time at widths of at least 40 columns. Preview a recorded failed or unverified outcome on one more line.
   Show actor and outcome totals. Show the first five choices in priority order (failed, pending, unverified,
   succeeded with risk, then other successes), with a fold for the rest. Keep expanded rows bound to the choice
-  when priorities change. Expanded details include evidence and task references scoped to session and goal.
-  The closing result is limited to two lines. Keep summary notes folded beside logged choices. Without valid
+  when priorities change. Expand to see the rationale, risk, evidence and task references scoped to session and goal.
+  Show the closing result above the list in at most two lines. Keep summary notes folded beside logged choices. Without valid
   choices, preview two notes without counting or attributing them. Show answered inbox items under Decided
   even when To decide is empty. Replies to Auto tasks or during Auto record the answer only.
 - **Also**: `/muster-panel` text rows include auto status so a pane-less surface still shows it; new pane atom

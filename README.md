@@ -331,7 +331,7 @@ Inside a run, tasks are grouped as Running, Queued, Failed, Needs fixes, Needs r
 
 **To decide** lists what only you can settle, in your language: a question Claude wrote into the task's `decision.md`, with what each option leads to and which it recommends. The section hides when empty. Answered items stay under **Decided**. Picking an option sends it to Claude as your answer; **Other…** only fills the prompt box for your own. Reviewed work is not listed. In interactive mode Claude merges an approved task's `muster/*` branch into the branch it started from on its own, resolving conflicts itself, and records `Merged:` in `review.md`. The band shows `⚖️ N to decide` while anything waits there, even after its run has finished.
 
-**∞ Auto decisions** counts choices by actor and outcome. It shows five choices at first, with failures, pending outcomes, unverified results and risks ahead of routine successes. Select **More decisions** to see the rest. Expand a choice for the original question, alternatives, action, evidence and timestamps. Linked task status, review, check and failure log references come from the same session and goal.
+**∞ Auto decisions** counts choices by actor and outcome. It shows five choices at first, with failures, pending outcomes, unverified results and risks ahead of routine successes. Select **More decisions** to see the rest. Each choice takes one line. Failed or unverified actions also show a short outcome when available. Expand a choice for the full text, question, rationale, alternatives, risks, action, evidence and timestamps. Linked task status, review, check and failure log references come from the same session and goal.
 
 | Mark | Meaning |
 |---|---|
@@ -340,7 +340,7 @@ Inside a run, tasks are grouped as Running, Queued, Failed, Needs fixes, Needs r
 | ? | The outcome is unverified, missing after a stop or from an older record without a status. |
 | ✓ | The action succeeded, with evidence recorded. |
 
-The closing **Result** takes at most two lines. **Summary notes** keeps the report's own decision notes separate from the count. With no valid log, the pane previews up to two notes and labels them **from summary**. Fold **Auto decisions** to hide the whole section, or use `e` and `c` to expand and collapse all. The report and log stay in `<runsDir>/.auto-<session>/`. When another goal starts, the previous files are archived under `history/<goal_id>/` there.
+The closing **Result** appears above the choices and takes at most two lines. **Summary notes** keeps the report's own decision notes separate from the count. With no valid log, the pane previews up to two notes and labels them **from summary**. Fold **Auto decisions** to hide the whole section, or use `e` and `c` to expand and collapse all. The report and log stay in `<runsDir>/.auto-<session>/`. When another goal starts, the previous files are archived under `history/<goal_id>/` there.
 
 Finished runs fold to one line with their totals; a run with work left to review or fix stays open. A toast tells you when a task ends. Each worker keeps one color everywhere, and each task shows its model and reasoning effort when available.
 
